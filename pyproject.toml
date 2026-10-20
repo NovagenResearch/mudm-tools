@@ -79,7 +79,7 @@ features = ["pyo3/extension-module"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"mudm_tools.viewers" = ["**/*.html", "**/*.js", "**/*.mjs", "**/*.css"]
+"mudm_tools.viewers" = ["**/*.html", "**/*.js", "**/*.mjs", "**/*.css", "**/*.wasm", "**/*.json", "**/LICENSE", "**/THIRD_PARTY.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/"]
