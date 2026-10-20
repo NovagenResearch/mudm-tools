@@ -53,11 +53,15 @@ scene.add(dirLight2);
 // --- Scale Bar ---
 const scaleBar = new ScaleBar(canvas);
 
+// --- URL view parameters (e.g. ?smooth=1) ---
+const VIEW_PARAMS = new URLSearchParams(location.search);
+const SMOOTH = VIEW_PARAMS.get('smooth') === '1';
+
 // --- Axis Gizmo ---
 const axisGizmo = new AxisGizmo();
 
 // --- Tile Manager (baseUrl set after pyramid selection) ---
-let tileManager = new TileManager(scene, '/tiles/default/');
+let tileManager = new TileManager(scene, '/tiles/default/', { smooth: SMOOTH });
 
 // --- Tile-loading indicator (non-blocking) ---
 const _tileCounter = new TileLoadCounter();
@@ -430,6 +434,35 @@ colorBySelect.addEventListener('change', async () => {
     }
 });
 
+// --- Attribution label ---
+const attributionEl = document.getElementById('attribution');
+
+/** Show the descriptor's `attribution` (if any) in the fixed label; hide it otherwise. */
+function updateAttribution() {
+    const raw = tileManager?.descriptor?.attribution;
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    attributionEl.textContent = text;
+    attributionEl.hidden = !text;
+}
+
+/** Word-wrap `text` into lines no wider than maxW (ctx.font must be set); over-long words are broken by characters. */
+function wrapText(ctx, text, maxW) {
+    const lines = [];
+    let cur = '';
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+        const trial = cur ? cur + ' ' + word : word;
+        if (ctx.measureText(trial).width <= maxW) { cur = trial; continue; }
+        if (cur) { lines.push(cur); cur = ''; }
+        if (ctx.measureText(word).width <= maxW) { cur = word; continue; }
+        for (const ch of word) {
+            if (cur && ctx.measureText(cur + ch).width > maxW) { lines.push(cur); cur = ''; }
+            cur += ch;
+        }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+}
+
 // --- Screenshot ---
 function takeScreenshot() {
     // Render current frame to ensure buffer is fresh
@@ -472,6 +505,29 @@ function takeScreenshot() {
         ctx.shadowBlur = 3 * dpr;
         ctx.fillText(labelText, x + barPx * dpr / 2, y + 18 * dpr);
         ctx.shadowBlur = 0;
+    }
+
+    // Composite attribution label (bottom-right, word-wrapped like the DOM label)
+    if (!attributionEl.hidden && attributionEl.textContent) {
+        const dpr = renderer.getPixelRatio();
+        ctx.font = `${12 * dpr}px system-ui, sans-serif`;
+        const padX = 8 * dpr;
+        const maxW = Math.min(w - 24 * dpr, 0.4 * window.innerWidth * dpr);
+        const lines = wrapText(ctx, attributionEl.textContent, Math.max(maxW - 2 * padX, 20 * dpr));
+        const lineH = 16 * dpr;
+        const bh = lines.length * lineH + 8 * dpr;
+        let tw = 0;
+        for (const ln of lines) tw = Math.max(tw, ctx.measureText(ln).width);
+        const bw = tw + 2 * padX;
+        const bx = Math.max(12 * dpr, w - bw - 12 * dpr);
+        const by = Math.max(0, h - bh - 12 * dpr);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        lines.forEach((ln, i) => ctx.fillText(ln, bx + padX, by + 4 * dpr + lineH * (i + 0.5)));
+        ctx.textBaseline = 'alphabetic';
     }
 
     // Download
@@ -663,6 +719,8 @@ function onResize() {
     // Reposition info panel
     const infoEl = document.getElementById('info-panel');
     if (infoEl) infoEl.style.right = (overviewWidth + 12) + 'px';
+    const attrEl = document.getElementById('attribution');
+    if (attrEl) attrEl.style.right = (overviewWidth + 12) + 'px';
 
     // Reposition stats, scale bar, and legend
     const statsEl = document.getElementById('stats');
@@ -959,6 +1017,9 @@ async function loadPyramid(pyramid) {
     overviewPanel.setBounds(tileManager.root.box3, tileManager.maxZoom, baseUrl);
     syncOverviewRingMax();
     resetCamera();
+    // Opt-in (?select=all): after resetCamera so the spatial filter exists first.
+    if (VIEW_PARAMS.get('select') === 'all') featureSelector.selectAllVisible();
+    updateAttribution();
     overviewPanel.loadTiles().then(requestRender);   // repaint once z0 tiles arrive (render-on-demand)
     overviewPanel.setSelectedFeatures(featureSelector.selected);
 
@@ -988,7 +1049,7 @@ async function init() {
         if (defaultPyramid) {
             // Use the first pyramid from manifest
             baseUrl = `/tiles/${defaultPyramid.id}/`;
-            tileManager = new TileManager(scene, baseUrl);
+            tileManager = new TileManager(scene, baseUrl, { smooth: SMOOTH });
             // Fetch + parse features.json ONCE and share it with both consumers.
             const featuresData = await (await fetch(`/tiles/${defaultPyramid.id}/features.json`)).json();
             await tileManager.init(featuresData);
@@ -998,7 +1059,7 @@ async function init() {
         } else {
             // Fallback: no manifest, try legacy single-pyramid path
             baseUrl = '/tiles/';
-            tileManager = new TileManager(scene, baseUrl);
+            tileManager = new TileManager(scene, baseUrl, { smooth: SMOOTH });
             const featuresData = await (await fetch('/tiles/features.json')).json();
             await tileManager.init(featuresData);
             const { schema, facetStore } = facetContext(tileManager);
@@ -1018,6 +1079,9 @@ async function init() {
         overviewPanel.setBounds(tileManager.root.box3, tileManager.maxZoom, baseUrl);
         syncOverviewRingMax();
         resetCamera();
+        // Opt-in (?select=all): after resetCamera so the spatial filter exists first.
+        if (VIEW_PARAMS.get('select') === 'all') featureSelector.selectAllVisible();
+        updateAttribution();
         overviewPanel.loadTiles().then(requestRender);   // repaint once z0 tiles arrive (render-on-demand)
 
         // Populate color-by dropdown

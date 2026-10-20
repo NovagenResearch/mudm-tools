@@ -601,6 +601,11 @@ export class FeatureSelector {
 
     /** Select every feature currently passing search + filter (the "visible" set). */
     _selectAllVisible() {
+        this.selectAllVisible();
+    }
+
+    /** Public: select every feature currently passing search + filter. */
+    selectAllVisible() {
         for (const entry of this._filtered) {
             this.selected.add(entry.name);
         }

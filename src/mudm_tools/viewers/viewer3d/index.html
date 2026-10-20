@@ -349,6 +349,16 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Attribution label (descriptor `attribution`); right offset set in onResize */
+  #attribution {
+    position: fixed; bottom: 12px; right: 362px; z-index: 10;
+    max-width: 40%; padding: 4px 8px;
+    background: rgba(0,0,0,.55); color: #fff;
+    font: 12px system-ui, sans-serif; border-radius: 4px;
+    pointer-events: none;
+  }
+  #attribution[hidden] { display: none; }
+
   /* Loading */
   #loading {
     position: fixed; top: 50%; left: calc(150px + 50%);
@@ -433,8 +443,8 @@
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.171.0/examples/jsm/"
+    "three": "./js/vendor/three/build/three.module.js",
+    "three/addons/": "./js/vendor/three/examples/jsm/"
   }
 }
 </script>
@@ -539,6 +549,8 @@
   <h3 id="info-title">Region</h3>
   <table id="info-table"><tbody></tbody></table>
 </div>
+
+<div id="attribution" hidden></div>
 
 <div id="tile-loading" class="loading-pill" hidden>
   <span class="loading-pill__spinner" aria-hidden="true"></span>

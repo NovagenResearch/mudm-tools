@@ -552,8 +552,8 @@ mudm-serve --tiles-base out/ --port 8080
 
 The server serves `.glb` tiles with on-the-fly Brotli (quality 5) or gzip (compresslevel 6) `Content-Encoding`, cached per (file, encoding) up to 512 MB total. It also passes through the Neuroglancer precomputed format under `/neuroglancer/<pyramid_id>/`.
 
-!!! note "Internet access for viewer engines"
-    The 3D viewer fetches three.js `0.171.0`, the Draco decoder (gstatic `1.5.7`), and the meshopt decoder from CDNs at runtime, so the bundled viewers need network access to load their JS engines.
+!!! note "Offline use of the 3D viewer"
+    The 3D viewer vendors three.js, the Draco decoder and the meshopt decoder in the package, so it needs no network access. URL options: `?pyramid=<id>` opens that dataset, `?smooth=1` opts into smooth shading, `?select=all` selects every feature on open. The descriptor `attribution` is shown as plain text (HTML is not rendered). `scripts/vendor_viewer3d_libs.py` re-vendors three.js and Draco and rewrites `MANIFEST.json`.
 
 ### Viewer features
 

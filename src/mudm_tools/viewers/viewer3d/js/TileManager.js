@@ -68,8 +68,10 @@ class TileNode {
 }
 
 export class TileManager {
-    constructor(scene, baseUrl) {
+    constructor(scene, baseUrl, { smooth = false } = {}) {
         this.scene = scene;
+        /** Opt-in smooth shading (`?smooth=1`): compute vertex normals, no flat shading. */
+        this._smooth = !!smooth;
         this.baseUrl = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
         /** Parsed muDM TileModel descriptor (tilejson.json / tilejson3d.json), or null until init() loads it. */
         this.descriptor = null;
@@ -77,7 +79,7 @@ export class TileManager {
 
         // Configure Draco decoder for KHR_draco_mesh_compression GLBs
         const dracoLoader = new DRACOLoader();
-        dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+        dracoLoader.setDecoderPath('./js/vendor/draco/');
         dracoLoader.setDecoderConfig({ type: 'wasm' });
         this.loader.setDRACOLoader(dracoLoader);
 
@@ -1038,6 +1040,8 @@ export class TileManager {
         const m = sampleMaterial ? sampleMaterial.clone() : new THREE.MeshStandardMaterial();
         m.color.set('#ffffff');           // white base; instance color multiplies in
         m.vertexColors = false;           // BatchedMesh injects per-instance color itself
+        // GLTFLoader set flatShading because the GLBs carry no normals; smooth mode adds them.
+        if (this._smooth) { m.flatShading = false; m.needsUpdate = true; }
         if (this._opacity < 1) { m.transparent = true; m.opacity = this._opacity; m.depthWrite = false; }
         return m;
     }
@@ -1059,7 +1063,9 @@ export class TileManager {
         const pos = g.attributes.position;
         const m = child.matrixWorld;
         if (_isIdentityMatrix(m) && pos.array instanceof Float32Array && !pos.normalized) {
-            return g;   // already absolute f32 (raw / meshopt) — no work
+            // Smooth mode: every batched geometry must carry normals (BatchedMesh rejects mixed sets).
+            if (this._smooth && !g.attributes.normal) g.computeVertexNormals();
+            return g;   // already absolute f32 (raw / meshopt) — no copy
         }
         const n = pos.count;
         const arr = new Float32Array(n * 3);
@@ -1070,6 +1076,7 @@ export class TileManager {
         const baked = new THREE.BufferGeometry();
         baked.setAttribute('position', new THREE.BufferAttribute(arr, 3));
         if (g.index) baked.setIndex(g.index.clone());
+        if (this._smooth) baked.computeVertexNormals();
         return baked;
     }
 

@@ -15,6 +15,8 @@ import argparse
 import gzip as _gzip
 import mimetypes
 import os
+import sys
+import urllib.parse
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
@@ -56,8 +58,56 @@ class TileHandler(SimpleHTTPRequestHandler):
     viewer_dir: str = ""
     viewer_2d_dir: str = ""
 
-    def translate_path(self, path: str) -> str:
+    @staticmethod
+    def _clean_url_path(path: str) -> str:
+        """Drop query/fragment, percent-decode once, and treat backslashes as separators."""
         path = path.split("?", 1)[0].split("#", 1)[0]
+        return urllib.parse.unquote(path).replace("\\", "/")
+
+    def _root_for(self, path: str) -> str:
+        """Folder that the route for an already-cleaned URL path maps into."""
+        if path == "/tiles/pyramids.json" or path.startswith(("/neuroglancer/", "/tiles/")):
+            return self.tiles_base
+        if path == "/2d" or path.startswith("/2d/"):
+            return self.viewer_2d_dir
+        if path.startswith("/tiles2d/"):
+            return self.tiles2d_base
+        return self.viewer_dir
+
+    def _is_contained(self, url_path: str) -> bool:
+        """True when the URL maps to a location inside the folder its route serves."""
+        path = self._clean_url_path(url_path)
+        # A NUL cannot be opened. A '..' segment is refused outright: the OS resolves it after
+        # following a symlinked folder, so it could leave the root past the lexical check.
+        if "\x00" in path or ".." in path.split("/"):
+            return False
+        if path == "/tiles2d/datasets.json":
+            return True  # generated response; translate_path has a side effect here
+        root = self._root_for(path)
+        if not root:
+            return False
+        try:
+            target = os.path.normpath(self.translate_path(url_path))
+            norm_root = os.path.normpath(os.path.abspath(root))
+            # Lexical containment: a symlinked dataset folder inside the root is served.
+            return os.path.commonpath([target, norm_root]) == norm_root
+        except ValueError:
+            return False
+
+    def translate_path(self, path: str) -> str:
+        """Absolute, normalised file path for a URL, so the path checked is the path opened."""
+        fs_path = self._map_path(path)
+        if not fs_path:
+            return fs_path
+        norm = os.path.abspath(fs_path)
+        # Keep a trailing separator: the base handler answers 404 for a file path that ends in one.
+        if fs_path.endswith(("/", os.sep)) and not norm.endswith(os.sep):
+            norm += os.sep
+        return norm
+
+    def _map_path(self, path: str) -> str:
+        """File path for a URL path, per route (not yet normalised)."""
+        path = self._clean_url_path(path)
 
         # Tile manifest
         if path == "/tiles/pyramids.json":
@@ -113,7 +163,20 @@ class TileHandler(SimpleHTTPRequestHandler):
         rel = path.lstrip("/")
         return os.path.join(self.viewer_dir, rel)
 
+    def _refuse(self) -> None:
+        print(f"{self.command} {self.path} refused", file=sys.stderr)
+        self.send_error(404)
+
+    def do_HEAD(self):
+        if not self._is_contained(self.path):
+            self._refuse()
+            return
+        super().do_HEAD()
+
     def do_GET(self):
+        if not self._is_contained(self.path):
+            self._refuse()
+            return
         file_path = self.translate_path(self.path)
         if not file_path:
             return
@@ -181,8 +244,11 @@ class TileHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Serve muDM tile viewer")
+    parser.add_argument(
+        "--host", type=str, default="127.0.0.1", help="Bind address (default: 127.0.0.1)"
+    )
     parser.add_argument("--port", type=int, default=8080, help="Port (default: 8080)")
     parser.add_argument(
         "--tiles-base", type=str, required=True, help="Directory containing pyramids.json"
@@ -200,7 +266,11 @@ def main():
     parser.add_argument(
         "--viewer-dir", type=str, default=None, help="Custom viewer directory (overrides --viewer)"
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     tiles_base = os.path.abspath(args.tiles_base)
 
@@ -232,15 +302,15 @@ def main():
 
     comp = "Brotli" if _HAS_BROTLI else "gzip (install 'brotli' for better compression)"
     print(f"Compression: {comp}")
-    print(f"Viewer:      http://localhost:{args.port} ({args.viewer})")
+    print(f"Viewer:      http://{args.host}:{args.port} ({args.viewer})")
     if viewer_2d_dir:
-        print(f"2D Viewer:   http://localhost:{args.port}/2d/")
+        print(f"2D Viewer:   http://{args.host}:{args.port}/2d/")
     print(f"Tiles:       {tiles_base}")
     if TileHandler.tiles2d_base:
         print(f"2D Tiles:    {TileHandler.tiles2d_base}")
     print("Press Ctrl+C to stop")
 
-    server = HTTPServer(("", args.port), TileHandler)
+    server = HTTPServer((args.host, args.port), TileHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

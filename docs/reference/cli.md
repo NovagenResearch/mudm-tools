@@ -21,7 +21,7 @@ the wire.
 
 Serves your tiled output (3D Tiles GLB, 2D MVT/raster, and Neuroglancer
 precomputed) over HTTP and mounts a bundled web viewer at `/`. The process binds
-to all interfaces (host `""`) and blocks until you press <kbd>Ctrl</kbd>+<kbd>C</kbd>.
+to loopback (`127.0.0.1`) by default (use `--host 0.0.0.0` to expose it on the network) and blocks until you press <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
 === "Installed script"
 
@@ -45,6 +45,7 @@ to all interfaces (host `""`) and blocks until you press <kbd>Ctrl</kbd>+<kbd>C<
 
 ```text
 mudm-serve --tiles-base DIR
+           [--host HOST]
            [--port PORT]
            [--tiles2d-base DIR]
            [--viewer {3d,2d}]
@@ -56,7 +57,8 @@ mudm-serve --tiles-base DIR
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--tiles-base` | str | **required** | Directory containing `pyramids.json` and per-pyramid tile subdirs. Resolved to an absolute path. A `WARNING` is printed (not fatal) if no `pyramids.json` is found. |
-| `--port` | int | `8080` | TCP port to bind (`HTTPServer(("", port), ...)`). |
+| `--host` | str | `127.0.0.1` | Address to bind. The default serves only this machine; `0.0.0.0` exposes the server on every network interface. |
+| `--port` | int | `8080` | TCP port to bind (`HTTPServer((host, port), ...)`). |
 | `--tiles2d-base` | str | `""` | Directory of 2D datasets (each a subdir with `metadata.json`). Resolved to an absolute path only when non-empty; otherwise 2D tile serving is disabled. |
 | `--viewer` | str | `3d` | Which bundled viewer to serve at `/`. One of `3d` or `2d`. |
 | `--viewer-dir` | str | `None` | A custom viewer directory whose `index.html` is served at `/`. **Overrides `--viewer`.** |
@@ -84,14 +86,15 @@ The startup banner looks like this:
 
 ```text
 Compression: Brotli
-Viewer:      http://localhost:8080 (3d)
-2D Viewer:   http://localhost:8080/2d/
+Viewer:      http://127.0.0.1:8080 (3d)
+2D Viewer:   http://127.0.0.1:8080/2d/
 Tiles:       /abs/path/to/output
 2D Tiles:    /abs/path/to/output2d
 Press Ctrl+C to stop
 ```
 
-The first line reads `gzip (install 'brotli' for better compression)` when the
+The URLs show the `--host` and `--port` values. The first line reads
+`gzip (install 'brotli' for better compression)` when the
 optional `brotli` package is not installed. The `2D Viewer:` and `2D Tiles:`
 lines appear only when the 2D viewer is mounted and `--tiles2d-base` is set,
 respectively.
@@ -104,7 +107,9 @@ respectively.
 ### Routes
 
 `mudm-serve` maps request paths to files on disk. Query strings and fragments
-are stripped before matching.
+are stripped before matching. A request is refused with `404` when its decoded
+path contains a `..` segment or a NUL byte, or maps outside the folder its route
+serves. A dataset folder symlinked into `--tiles-base` is served.
 
 | Request path | Serves |
 | --- | --- |
@@ -169,11 +174,25 @@ Viewer assets are packaged inside the wheel at
 | 3D Tiles | `/` when `--viewer 3d` (default) | Three.js 0.171.0 (Draco + meshopt) | [3D Tiling guide](../guides/3d-tiling.md) |
 | 2D MVT + raster | `/` when `--viewer 2d`; also `/2d/` when `--viewer 3d` | Leaflet 1.9.4 + VectorGrid | [2D Tiling guide](../guides/2d-tiling.md) |
 
-!!! warning "Both viewers fetch their JS engine from a CDN"
-    The 3D viewer loads three.js, the Draco decoder, and the meshopt decoder
-    from CDNs at runtime; the 2D viewer loads Leaflet from unpkg (only
-    `Leaflet.VectorGrid` is vendored locally). Both bundled viewers therefore
-    require internet access to boot. Plan accordingly for air-gapped deployments.
+!!! note "Offline use"
+    The 3D viewer is self-contained: three.js, the Draco decoder, the meshopt
+    decoder and hyparquet are vendored in the package (see
+    `viewers/viewer3d/js/vendor/THIRD_PARTY.md`), so it needs no internet
+    access. The 2D viewer is unchanged and still loads Leaflet from unpkg
+    (only `Leaflet.VectorGrid` is vendored locally), so it needs internet
+    access to boot.
+
+### Viewer URL options (3D viewer)
+
+| Parameter | Effect |
+| --- | --- |
+| `?pyramid=<id>` | Open the dataset with this id from `pyramids.json`. |
+| `?smooth=1` | Opt in to smooth shading (flat shading is the default). |
+| `?select=all` | Select every feature when the dataset opens. |
+
+The `attribution` field of the dataset descriptor is shown as a plain-text
+label; HTML in it is not rendered. `scripts/vendor_viewer3d_libs.py` re-vendors
+three.js and Draco and rewrites `MANIFEST.json`.
 
 ### Examples
 

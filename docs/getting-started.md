@@ -321,10 +321,11 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 | `--tiles2d-base` | `""` | Directory of 2D datasets; empty disables 2D serving. |
 | `--viewer` | `3d` | Which bundled viewer to serve at `/` (`3d` or `2d`). |
 | `--viewer-dir` | `None` | Custom viewer directory; overrides `--viewer`. |
+| `--host` | `127.0.0.1` | Bind address (use `0.0.0.0` to expose the server on the network). |
 | `--port` | `8080` | TCP port to bind. |
 
 !!! note "Compression and offline use"
-    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). Both bundled viewers load their JS engines (Three.js / Leaflet) from CDNs at runtime, so they need internet access on first load.
+    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). The 3D viewer ships its JS engines (Three.js, Draco, meshopt) vendored and works offline; the 2D viewer still loads Leaflet from a CDN and needs internet access on first load.
 
 More on routes, the directory layouts each viewer expects, and Neuroglancer passthrough is in the **[Neuroglancer guide](guides/neuroglancer.md)** and the **[CLI reference](reference/cli.md)**.
 

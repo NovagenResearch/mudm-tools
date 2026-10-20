@@ -37,10 +37,20 @@ export class InfoPanel {
         this.title = document.getElementById('info-title');
         this.tableBody = document.querySelector('#info-table tbody');
 
+        // OrbitControls uses pointer events on this canvas; a drag that ends on the body
+        // still fires 'click', so remember where the press began and ignore moved clicks.
+        this._downX = null;
+        this._downY = null;
+        canvas.addEventListener('pointerdown', e => {
+            this._downX = e.clientX;
+            this._downY = e.clientY;
+        });
         canvas.addEventListener('click', e => this._onClick(e));
     }
 
     _onClick(event) {
+        if (this._downX !== null &&
+            Math.hypot(event.clientX - this._downX, event.clientY - this._downY) > 4) return;
         // Ignore if clicking on the panel itself
         if (this.panel.contains(event.target)) return;
 
@@ -109,8 +119,13 @@ export class InfoPanel {
         const order = DISPLAY_FIELDS.map(([k]) => k).filter(k => k in props);
         for (const k of Object.keys(props)) if (!order.includes(k)) order.push(k);
 
+        const title = this.title.textContent;
         for (const key of order) {
             const val = props[key];
+            // The title already shows name/acronym; the colour is shown by the viewer itself.
+            if (key === 'color') continue;
+            if (key === 'name' && val === title) continue;
+            if (key === 'acronym' && val === title) continue;
             if (val === undefined || val === null || typeof val === 'object') continue;
 
             const tr = document.createElement('tr');
@@ -118,13 +133,7 @@ export class InfoPanel {
             tdLabel.textContent = LABELS[key] || humanize(key);
             const tdVal = document.createElement('td');
 
-            if (key === 'color') {
-                const swatch = document.createElement('span');
-                swatch.className = 'color-swatch';
-                swatch.style.backgroundColor = val;
-                tdVal.appendChild(swatch);
-                tdVal.appendChild(document.createTextNode(val));
-            } else if (typeof val === 'number') {
+            if (typeof val === 'number') {
                 tdVal.textContent = val.toLocaleString();
             } else {
                 tdVal.textContent = val;
