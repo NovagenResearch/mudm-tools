@@ -30,6 +30,7 @@ export function tileModelToMetadata(tj) {
         id: a.title || a.channel, name: a.title || a.channel, channel: a.channel,
         path: a.href, image_size_px: a.image_size_px, max_zoom: a.max_zoom,
         tile_size: a.tile_size || 256, is_default: !!a.is_default,
+        description: a.description,  // the importer's per-channel detail (shown in the channel rows)
     }));
     const vec = assets.find((a) => a.role === "vector");
     const layers = (tj.vector_layers || []).map((l) => ({

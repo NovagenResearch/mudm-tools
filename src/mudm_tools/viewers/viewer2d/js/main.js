@@ -353,39 +353,46 @@ function _resetLoading() {
 // counts as resolved so an aborted tile can't strand the pill. When every wired layer has
 // fired `load` (fully idle) we zero the tallies to reconcile any tiles dropped without a
 // tileload/tileerror (fast pan-away).
+// A stack's channel layers count too, also a slice still loading to replace one (as setUrl's reload did).
+function _counted(layer) { return layer === rasterLayer || layer === vectorGridLayer || _isChannelLayer(layer); }
 function _wireTileCounting(layer) {
     layer.on("loading", () => {
-        if (layer !== rasterLayer && layer !== vectorGridLayer) return;
+        if (!_counted(layer)) return;
         _loadingLayers.add(layer);
     });
     layer.on("tileloadstart", () => {
-        if (layer !== rasterLayer && layer !== vectorGridLayer) return;
+        if (!_counted(layer)) return;
         _tilesRequested++; _pushLoading();
     });
     layer.on("tileload", () => {
-        if (layer !== rasterLayer && layer !== vectorGridLayer) return;
+        if (!_counted(layer)) return;
         _tilesResolved++; _pushLoading();
     });
     layer.on("tileerror", () => {
-        if (layer !== rasterLayer && layer !== vectorGridLayer) return;
+        if (!_counted(layer)) return;
         _tilesResolved++; _pushLoading();
     });
     layer.on("load", () => {
-        if (layer !== rasterLayer && layer !== vectorGridLayer) return;
-        _loadingLayers.delete(layer);
-        if (_loadingLayers.size === 0) { _tilesRequested = 0; _tilesResolved = 0; }
-        _pushLoading();
+        if (!_counted(layer)) return;
+        _releaseLoading(layer);
     });
+}
+// Also for a layer that will never fire `load` (a dropped or replaced slice): once nothing counted is still
+// loading, zeroing the tallies keeps the tiles it left unmatched from stranding the pill.
+function _releaseLoading(layer) {
+    _loadingLayers.delete(layer);
+    if (_loadingLayers.size === 0) { _tilesRequested = 0; _tilesResolved = 0; }
+    _pushLoading();
 }
 
 const BASE_URL = "";
 
 // --- 2.5D multichannel + Z-slice controls (inert unless metadata.depth + metadata.rasters) ---
-function _sliceTok() { return 'z' + String(window.__curZ || 0).padStart(3, '0'); }
-function _rasterUrl(id, m) {
+function _sliceTok(z) { return 'z' + String(z != null ? z : (window.__curZ || 0)).padStart(3, '0'); }
+function _rasterUrl(id, m, ci, z) {
     if (m && m.rasters && m.rasters.length) {
-        var ci = (window.__curCh | 0); if (ci < 0 || ci >= m.rasters.length) ci = 0;
-        return `${BASE_URL}/tiles2d/${id}/` + m.rasters[ci].path.replace('{d}', _sliceTok());
+        ci = ci | 0; if (ci < 0 || ci >= m.rasters.length) ci = 0;
+        return `${BASE_URL}/tiles2d/${id}/` + m.rasters[ci].path.replace('{d}', _sliceTok(z));
     }
     return `${BASE_URL}/tiles2d/${id}/raster/{z}/{x}/{y}.png`;
 }
@@ -393,6 +400,211 @@ function _vectorUrl(id, m) {
     var p = (m && m.vectors && m.vectors.path) || 'vectors/{z}/{x}/{y}.pbf';
     return `${BASE_URL}/tiles2d/${id}/` + (p.indexOf('{d}') >= 0 ? p.replace('{d}', _sliceTok()) : p);
 }
+// --- Stack channels: every checked channel is its own tile layer in its own pane, tinted by an SVG colour
+// matrix and screen-blended over the others, so several channels read as one additive overlay.
+const _TINTS = ['#ffffff', '#00ffff', '#ff00ff', '#ffff00', '#00ff00', '#ff0000', '#0000ff'];  // white, then the palette
+let _stack = null;          // { id, m } of the stack on show; null for a flat dataset
+let _chans = [];            // per raster asset of the stack: { on, tint (index into _TINTS), opacity 0-100, layer }
+let _rasterOpts = null;     // loadDataset's raster layer options; every channel layer starts from them
+let _rasterHidden = false;  // the layer panel's raster toggle, for a stack
+function _isStack(m) { return !!(m && m.depth && m.rasters); }
+function _chPaneName(i) { return 'ch-' + i; }
+function _chPane(i) {
+    const p = map.getPane(_chPaneName(i)) || map.createPane(_chPaneName(i));  // Leaflet keeps panes: reuse them
+    p.style.zIndex = String(100 + Math.min(i, 99));  // under the tile pane (200), so the vector grids stay on top
+    p.style.mixBlendMode = 'screen';
+    p.style.display = _rasterHidden ? 'none' : '';
+    return p;
+}
+// Leaflet fades each loaded tile in from opacity 0 over 200 ms, in JS on the tile's inline style (no CSS
+// transition to switch off). A channel's new slice is shown only once loaded, so the fade would only dim it:
+// channel layers carry `ch-layer`, and this rule keeps their tiles opaque. Added once per page.
+function _injectChannelStyle() {
+    if (document.getElementById('channel-style')) return;
+    const st = document.createElement('style');
+    st.id = 'channel-style';
+    st.textContent = '.ch-layer .leaflet-tile { opacity: 1 !important; }';
+    document.head.appendChild(st);
+}
+// One hidden <svg> holds a filter per channel. Not display:none, which can switch the filters off.
+function _injectTints(n) {
+    _injectChannelStyle();
+    const old = document.getElementById('channel-tints');
+    if (old) old.remove();
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('id', 'channel-tints');
+    svg.setAttribute('width', '0'); svg.setAttribute('height', '0'); svg.setAttribute('aria-hidden', 'true');
+    svg.style.position = 'absolute';
+    for (let i = 0; i < n; i++) {
+        const f = document.createElementNS(NS, 'filter');
+        f.setAttribute('id', 'tint-' + i);
+        f.setAttribute('color-interpolation-filters', 'sRGB');  // scale the stored grey, not linear light (no banding)
+        // An explicit region in user space: the default one is relative to the element's box, which is 0x0 on a
+        // Leaflet pane, and some browsers then paint nothing. Leaflet's layer points stay far inside this one.
+        f.setAttribute('filterUnits', 'userSpaceOnUse');
+        f.setAttribute('x', '-100000'); f.setAttribute('y', '-100000');
+        f.setAttribute('width', '200000'); f.setAttribute('height', '200000');
+        const cm = document.createElementNS(NS, 'feColorMatrix');
+        cm.setAttribute('type', 'matrix');
+        f.appendChild(cm);
+        svg.appendChild(f);
+    }
+    document.body.appendChild(svg);
+}
+function _applyTint(i) {
+    const hex = _TINTS[_chans[i].tint];
+    const rgb = [1, 3, 5].map(function (k) { return parseInt(hex.substr(k, 2), 16) / 255; });
+    const f = document.getElementById('tint-' + i);
+    // Grey in, colour out: the input's red (its grey value) scaled by the colour's r, g and b; alpha kept.
+    if (f) f.firstChild.setAttribute('values', rgb[0] + ' 0 0 0 0  ' + rgb[1] + ' 0 0 0 0  ' + rgb[2] + ' 0 0 0 0  0 0 0 1 0');
+    // White leaves grey as it is, so it gets no filter: a lone default channel renders exactly as before.
+    map.getPane(_chPaneName(i)).style.filter = hex === '#ffffff' ? '' : 'url(#tint-' + i + ')';
+}
+function _chUrl(i, z) { return _rasterUrl(_stack.id, _stack.m, i, z); }
+function _chNew(i) {
+    const l = L.tileLayer(_chUrl(i), L.extend({}, _rasterOpts,
+        { pane: _chPaneName(i), opacity: _chans[i].opacity / 100, className: 'ch-layer' }));
+    _wireTileCounting(l);
+    return l;
+}
+function _isChannelLayer(layer) {
+    if (_chans.some(function (c) { return c.layer === layer; })) return true;
+    if (_pending) { for (const l of _pending.layers.values()) { if (l === layer) return true; } }
+    return false;
+}
+function _chShow(i) {
+    const c = _chans[i];
+    c.on = true;
+    if (c.layer) return;
+    c.layer = _chNew(i);  // registered before addTo, so its first tiles already count for the pill
+    c.layer.addTo(map);
+    if (!_pending) _prefetch();  // with a step in flight, its landing prefetches
+}
+// Unchecking empties the channel's pane: the layer on show and a slice still loading.
+function _chHide(i) {
+    const c = _chans[i], gone = [];
+    c.on = false;
+    if (c.layer) { gone.push(c.layer); c.layer = null; }
+    if (_pending && _pending.layers.has(i)) {
+        gone.push(_pending.layers.get(i)); _pending.layers.delete(i); _pending.waiting.delete(i);
+    }
+    gone.forEach(function (l) { map.removeLayer(l); _releaseLoading(l); });
+    if (_pending) _landIfReady();  // the step in flight may have been waiting for this channel only
+    else _prefetch();
+}
+function _chOpacity(i, pct) {
+    _chans[i].opacity = pct;
+    [_chans[i].layer, _pending && _pending.layers.get(i)].forEach(function (l) { if (l) l.setOpacity(pct / 100); });
+}
+// Double-buffered slice step for all checked channels together. setUrl would clear every tile and refetch
+// from blank, a flicker on every slider step. Each checked channel gets a hidden layer for the target slice.
+// The moment every new layer has fired `load`, each channel swaps old for new in one synchronous step: no
+// frame shows neither, and none shows both (a channel below full opacity would brighten where they overlap).
+// Channel tiles skip Leaflet's fade-in (_injectChannelStyle), so they are fully opaque at `load`. A newer step
+// drops the one still pending.
+let _pending = null;              // the step in flight: { layers: Map(channel -> layer), waiting: Set(channel), timer }
+const _SLICE_FALLBACK_MS = 2000;  // `load` never comes when no tile is in view or a request hangs: land anyway
+function _dropPending() {
+    const p = _pending;
+    if (!p) return;
+    _pending = null;
+    clearTimeout(p.timer);
+    p.layers.forEach(function (l) { map.removeLayer(l); _releaseLoading(l); });  // they will never fire `load`
+}
+function _land() {
+    const p = _pending;
+    _pending = null;
+    clearTimeout(p.timer);
+    p.layers.forEach(function (l, i) {
+        const prev = _chans[i].layer;
+        _chans[i].layer = l;
+        l.getContainer().style.visibility = '';
+        if (prev) { map.removeLayer(prev); _releaseLoading(prev); }  // a pan may have left it mid-load
+    });
+    _prefetch();
+}
+// Every new layer has loaded, or the channels still waited for were unchecked.
+function _landIfReady() { if (_pending && _pending.waiting.size === 0) _land(); }
+function _swapStack() {
+    _dropPending();
+    const todo = [];
+    _chans.forEach(function (c, i) { if (c.on && c.layer && c.layer._url !== _chUrl(i)) todo.push(i); });
+    if (!todo.length) { _prefetch(); return; }  // stepped back to the slice on show: restore its neighbours
+    const p = { layers: new Map(), waiting: new Set(todo), timer: null };
+    _pending = p;
+    todo.forEach(function (i) {
+        const next = _chNew(i);
+        p.layers.set(i, next);
+        next.once('load', function () { if (_pending === p) { p.waiting.delete(i); _landIfReady(); } });
+        next.addTo(map);
+        next.getContainer().style.visibility = 'hidden';
+    });
+    // Only now that the new layers have asked for their tiles, so a prefetch still in flight can serve them.
+    _dropPrefetch();
+    p.timer = setTimeout(function () { if (_pending === p) _land(); }, _SLICE_FALLBACK_MS);
+}
+// Prefetch: hidden layers for the slices next to the one on show, so the next step's tiles come from the
+// browser's cache. They sit in a pane that is never drawn, are not counted for the loading pill, and are
+// dropped once the next step's layers exist, or at a dataset switch.
+const _PREFETCH_SPAN = 1;          // slices each side of the one on show; keep it at 2 or less, requests grow with it
+const _PREFETCH_MAX_CHANNELS = 4;  // with more checked channels than this, nothing is prefetched
+let _prefetched = [];
+function _dropPrefetch() {
+    _prefetched.forEach(function (l) { map.removeLayer(l); });
+    _prefetched = [];
+}
+function _prefetch() {
+    const want = [];
+    const on = _chans.map(function (c, i) { return c.on ? i : -1; }).filter(function (i) { return i >= 0; });
+    if (_stack && on.length && on.length <= _PREFETCH_MAX_CHANNELS) {
+        const z = window.__curZ || 0, last = (_stack.m.depth.slice_count || 1) - 1;
+        on.forEach(function (i) {
+            for (let d = -_PREFETCH_SPAN; d <= _PREFETCH_SPAN; d++) {
+                if (d && z + d >= 0 && z + d <= last) want.push(_chUrl(i, z + d));
+            }
+        });
+    }
+    // Keep the layers still wanted (no second request for a tile on its way), drop the rest, add the new ones.
+    const kept = _prefetched.filter(function (l) {
+        if (want.indexOf(l._url) >= 0) return true;
+        map.removeLayer(l);
+        return false;
+    });
+    if (want.length) {
+        const pane = map.getPane('ch-prefetch') || map.createPane('ch-prefetch');
+        pane.style.display = 'none';  // its tiles still load; they are just never drawn
+    }
+    want.forEach(function (u) {
+        if (kept.some(function (l) { return l._url === u; })) return;
+        const l = L.tileLayer(u, L.extend({}, _rasterOpts, { pane: 'ch-prefetch' }));
+        l.addTo(map);
+        kept.push(l);
+    });
+    _prefetched = kept;
+}
+// Dataset switch: nothing of the previous stack may stay. Leaflet cannot remove panes, so the channel panes
+// stay, emptied and with their styles cleared; the tint <svg> goes.
+function _dropStack() {
+    _dropPending();
+    _dropPrefetch();
+    _chans.forEach(function (c) { if (c.layer) map.removeLayer(c.layer); });
+    _chans = []; _stack = null; _rasterHidden = false;
+    for (let i = 0, p; (p = map.getPane(_chPaneName(i))); i++) {
+        p.style.filter = ''; p.style.mixBlendMode = ''; p.style.display = '';
+    }
+    const svg = document.getElementById('channel-tints');
+    if (svg) svg.remove();
+}
+// LayerPanel keeps the object it is given and calls setOpacity(0 or 1) on it. A flat dataset has one raster
+// layer; for a stack the toggle hides or shows every channel pane, and each channel keeps its own opacity.
+const _rasterHandle = {
+    setOpacity(o) {
+        if (rasterLayer) rasterLayer.setOpacity(o);
+        _rasterHidden = !o;
+        _chans.forEach(function (c, i) { const p = map.getPane(_chPaneName(i)); if (p) p.style.display = _rasterHidden ? 'none' : ''; });
+    },
+};
 let _zCtrl = null;   // the current dataset's Z/channel control (one at a time; replaced on every switch)
 function _init25DControls(m, map, id) {
     window._map = map;                          // debug / Playwright hook (all datasets)
@@ -400,7 +612,7 @@ function _init25DControls(m, map, id) {
     // second slider appears, and listeners looked up by id attach to the first one. Removing the control
     // removes its elements and their listeners, so the old closure can no longer drive the current layers.
     if (_zCtrl) { map.removeControl(_zCtrl); _zCtrl = null; }
-    if (!m || !m.depth || !m.rasters) return;   // no-op for normal single-plane 2D datasets
+    if (!_isStack(m)) return;                   // no-op for normal single-plane 2D datasets
     // Small-image edge case: _clamp_min_zoom_to_data can leave minZoom > maxZoom (a small image's fit
     // zoom exceeds the raster native max) → blank map. Give overzoom headroom so tiles render + zoom-in works.
     // Small-image fix: _clamp_min_zoom_to_data leaves the map at a fractional fit-zoom (e.g. 2.15) that
@@ -421,14 +633,22 @@ function _init25DControls(m, map, id) {
     map.setMinZoom(Math.max(0, _nat - 2));      // allow zoom-out (padding) in integer steps
     map.setMaxZoom(_dmax);                       // allow zoom-IN to the finest available tiles
     map.setZoom(Math.min(_nat, _dmax));          // start framed at the fit (never past the data max)
-    var nuc = m.rasters.findIndex(function (r) { return String(r.id) === '405'; });
-    window.__curCh = nuc >= 0 ? nuc : 0;                       // default to the nuclear (405) channel
     window.__curZ = Math.floor((m.depth.slice_count || 1) / 2); // start mid-stack (dense tissue)
+    // The default channel (the nuclear 405 one when present, else the first) starts checked and white, so the
+    // stack opens as it did with one grey channel; the other channels take the palette in order.
+    var nuc = m.rasters.findIndex(function (r) { return String(r.id) === '405'; });
+    var first = nuc >= 0 ? nuc : 0, rank = 0;
+    _stack = { id: id, m: m };
+    _chans = m.rasters.map(function (r, i) {
+        return { on: i === first, tint: i === first ? 0 : 1 + (rank++ % (_TINTS.length - 1)), opacity: 100, layer: null };
+    });
+    _injectTints(_chans.length);
+    _chans.forEach(function (c, i) { _chPane(i); _applyTint(i); });
     var refresh = function () {
         // Belt and braces: the control (and so these listeners) is removed on a switch, but a stale call
         // must still never point the current layers at this dataset's tiles.
         if (id !== currentDatasetId) return;
-        if (rasterLayer) rasterLayer.setUrl(_rasterUrl(id, m));
+        _swapStack();
         if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorUrl(id, m));
         if (window._cellExprGrid && window._cellExprGrid.setUrl) window._cellExprGrid.setUrl(_vectorUrl(id, m));
     };
@@ -436,16 +656,12 @@ function _init25DControls(m, map, id) {
     ctrl.onAdd = function () {
         var d = L.DomUtil.create('div', 'zslice-ctrl');
         d.style.cssText = 'background:rgba(0,0,0,0.65);color:#fff;padding:6px 8px;border-radius:4px;font:12px sans-serif;';
-        var opts = m.rasters.map(function (r, i) {
-            return '<option value="' + i + '"' + (i === window.__curCh ? ' selected' : '') + '>' + r.name + '</option>';
-        }).join('');
-        d.innerHTML = 'Channel <select id="ch-sel">' + opts + '</select><br>' +
-            'Z <input id="z-sl" type="range" min="0" max="' + ((m.depth.slice_count || 1) - 1) +
+        d.innerHTML = 'Z <input id="z-sl" type="range" min="0" max="' + ((m.depth.slice_count || 1) - 1) +
             '" value="' + window.__curZ + '" style="vertical-align:middle"> <span id="z-lab">' + window.__curZ + '</span>';
+        _chans.forEach(function (c, i) { d.appendChild(_chRow(m.rasters[i], i)); });
         L.DomEvent.disableClickPropagation(d);
         // Bind to this control's own elements, not document.getElementById: the ids are the same for every
         // dataset, and a lookup by id would find whichever control came first.
-        d.querySelector('#ch-sel').addEventListener('change', function (e) { window.__curCh = +e.target.value; refresh(); });
         d.querySelector('#z-sl').addEventListener('input', function (e) {
             window.__curZ = +e.target.value; d.querySelector('#z-lab').textContent = e.target.value; refresh();
         });
@@ -453,7 +669,46 @@ function _init25DControls(m, map, id) {
     };
     ctrl.addTo(map);
     _zCtrl = ctrl;
-    refresh();  // apply the mid-stack / 405 defaults
+    // setupVectorLayer built the grid before the mid-stack slice was chosen; it shows nothing yet, so setUrl
+    // costs no flicker here. The default channel's layer is created at that slice directly.
+    if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorUrl(id, m));
+    _chShow(first);
+}
+// One control row per channel: checkbox, colour swatch (click to cycle the colours), name and opacity slider.
+function _chRow(r, i) {
+    var c = _chans[i];
+    var live = function () { return _chans[i] === c; };  // a removed control's row must not drive a later stack
+    var row = L.DomUtil.create('div', 'ch-row');
+    row.dataset.ch = String(i);
+    row.style.cssText = 'display:flex;align-items:center;gap:5px;margin-top:4px;';
+    var on = L.DomUtil.create('input', 'ch-on', row);
+    on.type = 'checkbox'; on.checked = c.on;
+    var sw = L.DomUtil.create('span', 'ch-swatch', row);
+    sw.title = 'Click to change the colour';
+    sw.style.cssText = 'display:inline-block;width:12px;height:12px;border-radius:2px;cursor:pointer;' +
+        'border:1px solid rgba(255,255,255,0.6);background:' + _TINTS[c.tint];
+    var name = L.DomUtil.create('span', 'ch-name', row);
+    name.textContent = r.name != null ? r.name : String(i);  // descriptor text: never as HTML
+    // An asset's optional `description` (a per-channel detail) is the row's tooltip and, cut to about 40
+    // characters, a grey note after the name. Code points, not UTF-16 units, so the cut never splits one.
+    var desc = typeof r.description === 'string' ? r.description.trim() : '';
+    if (desc) {
+        row.title = desc;
+        var chars = Array.from(desc);
+        var note = L.DomUtil.create('span', 'ch-desc', row);
+        note.textContent = chars.length > 40 ? chars.slice(0, 39).join('') + '…' : desc;
+        note.style.cssText = 'color:#a0aec0;white-space:nowrap;';
+    }
+    var op = L.DomUtil.create('input', 'ch-op', row);
+    op.type = 'range'; op.min = '0'; op.max = '100'; op.value = String(c.opacity); op.title = 'Opacity';
+    op.style.width = '70px';
+    on.addEventListener('change', function () { if (!live()) return; if (on.checked) _chShow(i); else _chHide(i); });
+    sw.addEventListener('click', function () {
+        if (!live()) return;
+        c.tint = (c.tint + 1) % _TINTS.length; sw.style.background = _TINTS[c.tint]; _applyTint(i);
+    });
+    op.addEventListener('input', function () { if (live()) _chOpacity(i, +op.value); });
+    return row;
 }
 
 
@@ -495,8 +750,12 @@ async function loadDataset(datasetId) {
     const vm = await loadDescriptor(BASE_URL, datasetId);
     metadata = vm.meta;
 
-    if (rasterLayer) { map.removeLayer(rasterLayer); }
+    if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
+    _dropStack();  // the previous stack's channel layers, loading or fading out included, must not stay
     if (vectorGridLayer) { map.removeLayer(vectorGridLayer); }
+    // Again after the removals: a layer removed mid-load (a pan, or a channel checked during the awaits above)
+    // never fires `load`, and its tiles would keep the pill up.
+    _resetLoading();
     hiddenLayers.clear();
     hoveredFeatureId = null;
 
@@ -538,19 +797,20 @@ async function loadDataset(datasetId) {
     const rasterOnly = realLayers.length === 0;
     const vectorMaxZoom = rasterOnly ? rasterMaxZoom : Math.max(...realLayers.map(l => l.max_zoom));
     const mapMaxZoom = rasterOnly ? rasterMaxZoom + OVERZOOM : Math.max(rasterMaxZoom, vectorMaxZoom);
-    rasterLayer = L.tileLayer(
-        _rasterUrl(datasetId, metadata),
-        {
-            minZoom: 0,
-            maxNativeZoom: rasterMaxZoom,
-            maxZoom: rasterOnly ? mapMaxZoom : vectorMaxZoom,
-            tileSize: _rasterOf(metadata).tile_size || 256,
-            noWrap: true,
-            bounds: imageBounds,
-        }
-    );
-    _wireTileCounting(rasterLayer);
-    rasterLayer.addTo(map);
+    _rasterOpts = {
+        minZoom: 0,
+        maxNativeZoom: rasterMaxZoom,
+        maxZoom: rasterOnly ? mapMaxZoom : vectorMaxZoom,
+        tileSize: _rasterOf(metadata).tile_size || 256,
+        noWrap: true,
+        bounds: imageBounds,
+    };
+    // A stack gets one layer per checked channel from _init25DControls, once its zoom and slice are set.
+    if (!_isStack(metadata)) {
+        rasterLayer = L.tileLayer(_rasterUrl(datasetId, metadata), _rasterOpts);
+        _wireTileCounting(rasterLayer);
+        rasterLayer.addTo(map);
+    }
 
     map.fitBounds(dataBounds);
     // muDM-min-zoom: frame the tissue at the fractional data-fit zoom + floor minZoom there, so
@@ -568,7 +828,7 @@ async function loadDataset(datasetId) {
     } else {
         setupVectorLayer(datasetId, imageBounds, vectorMaxZoom);
     }
-    LayerPanel.init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId);
+    LayerPanel.init(metadata, _rasterHandle, vectorGridLayer, hiddenLayers, datasetId);
     _init25DControls(metadata, map, datasetId);
     _setupCellExpressionLayer(datasetId, imageBounds, vectorMaxZoom);  // facet-store join overlay + toggle
     _updateZoomUI();  // initialize the zoom readout + per-layer badges for the freshly-built panel
