@@ -38,8 +38,10 @@ export const LayerPanel = {
             else rasterLayer.setOpacity(0);
         });
 
-        // Vector layer toggles
+        // Vector layer toggles. A raster-only dataset passes no grid (null); a placeholder layer
+        // (min_zoom > max_zoom) can never show, so it gets no toggle.
         metadata.vectors.layers.forEach((layerDef) => {
+            if (layerDef.min_zoom > layerDef.max_zoom) return;
             this._addToggle(
                 container,
                 LAYER_LABELS[layerDef.id] || layerDef.id,
@@ -51,7 +53,7 @@ export const LayerPanel = {
                     } else {
                         hiddenLayers.add(layerDef.id);
                     }
-                    vectorGridLayer.restyleAll();
+                    if (vectorGridLayer && vectorGridLayer.restyleAll) vectorGridLayer.restyleAll();
                 },
                 layerDef.type === "point" ? "circle" : "square",
                 layerDef.min_zoom || 0
@@ -104,8 +106,9 @@ export const LayerPanel = {
 
     async _setupGeneFilter(vectorGridLayer, datasetId) {
         const select = document.getElementById("gene-filter");
+        select.style.display = "";  // undo the hide below: the panel is rebuilt for every dataset
         if (!vectorGridLayer) {
-            select.style.display = "none";
+            select.style.display = "none";  // a raster-only dataset has nothing to filter
             return;
         }
 
@@ -143,7 +146,7 @@ export const LayerPanel = {
         }
 
         select.addEventListener("change", () => {
-            vectorGridLayer.restyleAll();
+            if (vectorGridLayer && vectorGridLayer.restyleAll) vectorGridLayer.restyleAll();
         });
     },
 
@@ -162,7 +165,9 @@ export const LayerPanel = {
             let redrawTimer = null;
             const scheduleRedraw = () => {
                 if (redrawTimer) clearTimeout(redrawTimer);
-                redrawTimer = setTimeout(() => vectorGridLayer.restyleAll(), 150);
+                redrawTimer = setTimeout(() => {
+                    if (vectorGridLayer && vectorGridLayer.restyleAll) vectorGridLayer.restyleAll();
+                }, 150);
             };
 
             // Toggle all button

@@ -495,11 +495,19 @@ def _label_points(p: np.ndarray, inside: np.ndarray, lay: _Layout) -> np.ndarray
     return lab
 
 
+DEFAULT_BLUR_MM = 8.0  # default surface blur; 2 voxels at 4 mm removes the marching-cubes terracing rings
+
+
+def default_smooth_sigma(voxel_mm: float) -> float:
+    """Default ``smooth_sigma`` (voxels) for ``voxel_mm``: ``DEFAULT_BLUR_MM`` expressed in voxels."""
+    return DEFAULT_BLUR_MM / float(voxel_mm)
+
+
 def build_mannequin(
     params: ParameterSet = ANSUR2_FEMALE_MEAN,
     *,
     voxel_mm: float = 4.0,
-    smooth_sigma: float = 1.0,
+    smooth_sigma: float | None = None,
     arm_abduction_deg: float = 25.0,
     stance_half_width_mm: float = 110.0,
     blend_mm: float = 20.0,
@@ -509,7 +517,8 @@ def build_mannequin(
     ``voxel_mm`` is the isotropic grid step (4 mm for real builds, 8 mm in tests). Voxel centres lie
     on multiples of ``voxel_mm`` with a column at x = 0, so the grid is symmetric about the
     mid-sagittal plane; it spans the body plus 3 empty voxels on every side. ``smooth_sigma`` (in
-    voxels) blurs the whole-body indicator into ``field``. ``arm_abduction_deg`` opens the arms from
+    voxels) blurs the whole-body indicator into ``field``; the default is ``default_smooth_sigma``
+    (8 mm, i.e. 2.0 voxels at 4 mm and 1.0 at 8 mm). ``arm_abduction_deg`` opens the arms from
     the vertical; at the default 25 degrees they clear the chest below the axilla, at 20 degrees an
     8 mm grid already splits the upper-arm label and at 15 degrees the arms fuse with the chest.
     ``stance_half_width_mm`` is the |x| of each ankle joint centre. ``blend_mm`` is the smooth-union
@@ -525,6 +534,8 @@ def build_mannequin(
     for key, val in [("voxel_mm", voxel_mm), ("stance_half_width_mm", stance_half_width_mm)]:
         if not val > 0:
             raise ValueError(f"{key} must be > 0, got {val}")
+    if smooth_sigma is None:
+        smooth_sigma = default_smooth_sigma(voxel_mm)
     if not (blend_mm >= 0 and smooth_sigma >= 0):
         raise ValueError("blend_mm and smooth_sigma must be >= 0")
 

@@ -297,18 +297,18 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 
     ```bash
     mudm-serve --tiles-base out/
-    # Viewer:  http://localhost:8080 (3d)
+    # Viewer:      http://127.0.0.1:8080 (3d)
     ```
 
     The 3D viewer (Three.js) decodes both Draco and Meshopt GLBs, with level-of-detail streaming, a feature selector, color-by-attribute, slice planes, and a scale bar. When running `--viewer 3d` (the default), the 2D Leaflet viewer is also auto-mounted at `/2d/` if present.
 
 === "2D viewer"
 
-    Point `--tiles2d-base` at a directory of 2D datasets (each a subdir with `metadata.json`):
+    Point `--tiles2d-base` at a directory of 2D datasets (each a subdir with `tilejson.json` or `metadata.json`):
 
     ```bash
-    mudm-serve --tiles2d-base tiles/ --viewer 2d
-    # Viewer:  http://localhost:8080 (2d)
+    mudm-serve --tiles-base out/ --tiles2d-base tiles/ --viewer 2d
+    # Viewer:      http://127.0.0.1:8080 (2d)
     ```
 
     The 2D viewer (Leaflet) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar.
@@ -321,8 +321,10 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 | `--tiles2d-base` | `""` | Directory of 2D datasets; empty disables 2D serving. |
 | `--viewer` | `3d` | Which bundled viewer to serve at `/` (`3d` or `2d`). |
 | `--viewer-dir` | `None` | Custom viewer directory; overrides `--viewer`. |
-| `--host` | `127.0.0.1` | Bind address (use `0.0.0.0` to expose the server on the network). |
+| `--host` | `127.0.0.1` | Bind address (use `0.0.0.0` to expose the server on the network, plus `--allow-host` with the name or address that clients use). |
 | `--port` | `8080` | TCP port to bind. |
+| `--cors [ORIGIN]` | off | Send `Access-Control-Allow-Origin` (bare: `*`; or one exact origin) so a client on another origin, such as an external Neuroglancer, can read the files. The bundled viewers do not need it. |
+| `--allow-host NAME` | none | Also accept this name in the `Host` header (repeatable). Names other than `localhost`, `127.0.0.1`, `[::1]` and the `--host` address get `421`. |
 
 !!! note "Compression and offline use"
     `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). The 3D viewer ships its JS engines (Three.js, Draco, meshopt) vendored and works offline; the 2D viewer still loads Leaflet from a CDN and needs internet access on first load.

@@ -299,8 +299,25 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
 function _rasterOf(m){
   if (m && m.raster) return m.raster;
   const b = (m && m.bounds_um) || [0,0,1,1]; const upp = (m && m.um_per_px) || 1;
+  const sizeFromBounds = [Math.ceil((b[2]-b[0])/upp), Math.ceil((b[3]-b[1])/upp)];
   let mz = 0; (((m && m.vectors && m.vectors.layers) || [])).forEach(function(l){ mz = Math.max(mz, l.max_zoom||0); });
-  return {image_size_px:[Math.ceil((b[2]-b[0])/upp), Math.ceil((b[3]-b[1])/upp)], max_zoom:mz, tile_size:256, path:null};
+  // A z-stack or multichannel dataset carries `rasters` (no singular `raster`): its default asset (else the
+  // first) gives the native max zoom, size and tile size, so a raster-only stack is not sized by its vectors.
+  const rs = (m && m.rasters) || [];
+  const dflt = rs.find(function(r){ return r.is_default; }) || rs[0];
+  if (dflt) {
+    return {image_size_px: dflt.image_size_px || sizeFromBounds, max_zoom: (dflt.max_zoom != null ? dflt.max_zoom : mz),
+            tile_size: dflt.tile_size || 256, path: dflt.path};
+  }
+  return {image_size_px:sizeFromBounds, max_zoom:mz, tile_size:256, path:null};
+}
+// Over-zoom headroom for raster-only datasets: the map may zoom this many levels past the finest raster
+// tiles (Leaflet upscales them, see maxNativeZoom), so a small image (a 256 px slice) can be enlarged.
+const OVERZOOM = 3;
+// Vector layers whose min_zoom exceeds their max_zoom are placeholders (a descriptor may need a
+// vector_layers entry even when the dataset is raster-only): they get no tiles and set no zoom limit.
+function _realLayers(m){
+  return (((m && m.vectors && m.vectors.layers) || [])).filter(function(l){ return !(l.min_zoom > l.max_zoom); });
 }
 // viewer2d/js/main.js
 import { LayerPanel } from "./LayerPanel.js";
@@ -376,8 +393,13 @@ function _vectorUrl(id, m) {
     var p = (m && m.vectors && m.vectors.path) || 'vectors/{z}/{x}/{y}.pbf';
     return `${BASE_URL}/tiles2d/${id}/` + (p.indexOf('{d}') >= 0 ? p.replace('{d}', _sliceTok()) : p);
 }
+let _zCtrl = null;   // the current dataset's Z/channel control (one at a time; replaced on every switch)
 function _init25DControls(m, map, id) {
     window._map = map;                          // debug / Playwright hook (all datasets)
+    // Drop the previous dataset's control first, also when the new dataset is not a stack: otherwise a
+    // second slider appears, and listeners looked up by id attach to the first one. Removing the control
+    // removes its elements and their listeners, so the old closure can no longer drive the current layers.
+    if (_zCtrl) { map.removeControl(_zCtrl); _zCtrl = null; }
     if (!m || !m.depth || !m.rasters) return;   // no-op for normal single-plane 2D datasets
     // Small-image edge case: _clamp_min_zoom_to_data can leave minZoom > maxZoom (a small image's fit
     // zoom exceeds the raster native max) → blank map. Give overzoom headroom so tiles render + zoom-in works.
@@ -389,9 +411,12 @@ function _init25DControls(m, map, id) {
     // Finest zoom the tiles ACTUALLY support (from metadata), NOT the fit zoom. For a small image the fit
     // ≈ the native max so capping zoom-in at the fit was harmless; for a large one (merscope 89k×61k,
     // max_zoom 9) the fit is ~3 and capping there wrongly blocked zoom-in. Cap zoom-in at the data max.
-    var _dmax = 0;
-    (m.rasters || []).forEach(function (r) { _dmax = Math.max(_dmax, r.max_zoom || 0); });
-    (((m.vectors && m.vectors.layers) || [])).forEach(function (l) { _dmax = Math.max(_dmax, l.max_zoom || 0); });
+    // The raster max comes from the same source as loadDataset's rasterMaxZoom (the default raster asset via
+    // _rasterOf), so the map's max zoom can never exceed the raster layer's.
+    var _dmax = _rasterOf(m).max_zoom || 0;
+    var _real = _realLayers(m);
+    if (_real.length) { _real.forEach(function (l) { _dmax = Math.max(_dmax, l.max_zoom || 0); }); }
+    else { _dmax += OVERZOOM; }                 // raster-only stack: the same over-zoom loadDataset gave the raster layer
     if (!_dmax) { _dmax = _nat; }
     map.setMinZoom(Math.max(0, _nat - 2));      // allow zoom-out (padding) in integer steps
     map.setMaxZoom(_dmax);                       // allow zoom-IN to the finest available tiles
@@ -400,6 +425,9 @@ function _init25DControls(m, map, id) {
     window.__curCh = nuc >= 0 ? nuc : 0;                       // default to the nuclear (405) channel
     window.__curZ = Math.floor((m.depth.slice_count || 1) / 2); // start mid-stack (dense tissue)
     var refresh = function () {
+        // Belt and braces: the control (and so these listeners) is removed on a switch, but a stale call
+        // must still never point the current layers at this dataset's tiles.
+        if (id !== currentDatasetId) return;
         if (rasterLayer) rasterLayer.setUrl(_rasterUrl(id, m));
         if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorUrl(id, m));
         if (window._cellExprGrid && window._cellExprGrid.setUrl) window._cellExprGrid.setUrl(_vectorUrl(id, m));
@@ -415,13 +443,16 @@ function _init25DControls(m, map, id) {
             'Z <input id="z-sl" type="range" min="0" max="' + ((m.depth.slice_count || 1) - 1) +
             '" value="' + window.__curZ + '" style="vertical-align:middle"> <span id="z-lab">' + window.__curZ + '</span>';
         L.DomEvent.disableClickPropagation(d);
+        // Bind to this control's own elements, not document.getElementById: the ids are the same for every
+        // dataset, and a lookup by id would find whichever control came first.
+        d.querySelector('#ch-sel').addEventListener('change', function (e) { window.__curCh = +e.target.value; refresh(); });
+        d.querySelector('#z-sl').addEventListener('input', function (e) {
+            window.__curZ = +e.target.value; d.querySelector('#z-lab').textContent = e.target.value; refresh();
+        });
         return d;
     };
     ctrl.addTo(map);
-    document.getElementById('ch-sel').addEventListener('change', function (e) { window.__curCh = +e.target.value; refresh(); });
-    document.getElementById('z-sl').addEventListener('input', function (e) {
-        window.__curZ = +e.target.value; document.getElementById('z-lab').textContent = e.target.value; refresh();
-    });
+    _zCtrl = ctrl;
     refresh();  // apply the mid-stack / 405 defaults
 }
 
@@ -494,18 +525,25 @@ async function loadDataset(datasetId) {
     const northEast = map.unproject([imgW, 0], rasterMaxZoom);
     const imageBounds = L.latLngBounds(southWest, northEast);
 
-    const [bxMin, byMin, bxMax, byMax] = metadata.bounds_um;
+    // A descriptor without `bounds` (a raster-only dataset) spans its raster: size x um_per_px.
+    const [bxMin, byMin, bxMax, byMax] = metadata.bounds_um || [0, 0, imgW * umPerPx, imgH * umPerPx];
     const dataSW = map.unproject([bxMin / umPerPx, byMax / umPerPx], rasterMaxZoom);
     const dataNE = map.unproject([bxMax / umPerPx, byMin / umPerPx], rasterMaxZoom);
     const dataBounds = L.latLngBounds(dataSW, dataNE);
 
-    const vectorMaxZoom = Math.max(...metadata.vectors.layers.map(l => l.max_zoom));
+    // Raster-only (no real vector layer): the raster sets the limits and may be over-zoomed OVERZOOM levels
+    // past its native max (Leaflet upscales the maxNativeZoom tiles). With real vector layers the limits are
+    // unchanged. Neither path takes Math.max over an empty list, which would give -Infinity and no tiles.
+    const realLayers = _realLayers(metadata);
+    const rasterOnly = realLayers.length === 0;
+    const vectorMaxZoom = rasterOnly ? rasterMaxZoom : Math.max(...realLayers.map(l => l.max_zoom));
+    const mapMaxZoom = rasterOnly ? rasterMaxZoom + OVERZOOM : Math.max(rasterMaxZoom, vectorMaxZoom);
     rasterLayer = L.tileLayer(
         _rasterUrl(datasetId, metadata),
         {
             minZoom: 0,
             maxNativeZoom: rasterMaxZoom,
-            maxZoom: vectorMaxZoom,
+            maxZoom: rasterOnly ? mapMaxZoom : vectorMaxZoom,
             tileSize: _rasterOf(metadata).tile_size || 256,
             noWrap: true,
             bounds: imageBounds,
@@ -523,9 +561,13 @@ async function loadDataset(datasetId) {
     const _fitZoom = map.getBoundsZoom(dataBounds); map.options.zoomSnap = _zs;
     if (isFinite(_fitZoom)) { map.setMinZoom(_fitZoom); map.setZoom(_fitZoom); }
     map.setMaxBounds(dataBounds.pad(0.2));
-    map.setMaxZoom(Math.max(rasterMaxZoom, vectorMaxZoom));  // muDM-cap-maxzoom: block zoom past available tiles
+    map.setMaxZoom(mapMaxZoom);  // muDM-cap-maxzoom: block zoom past available tiles (plus over-zoom when raster-only)
 
-    setupVectorLayer(datasetId, imageBounds, vectorMaxZoom);
+    if (rasterOnly) {
+        vectorGridLayer = null;  // no vector tiles to fetch; LayerPanel hides the feature filter without a grid
+    } else {
+        setupVectorLayer(datasetId, imageBounds, vectorMaxZoom);
+    }
     LayerPanel.init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId);
     _init25DControls(metadata, map, datasetId);
     _setupCellExpressionLayer(datasetId, imageBounds, vectorMaxZoom);  // facet-store join overlay + toggle
@@ -541,7 +583,7 @@ function _updateZoomUI() {
     if (!map || !metadata) return;
     const z = Math.round(map.getZoom());
     const rmax = (_rasterOf(metadata) && _rasterOf(metadata).max_zoom) ||
-        Math.max(...metadata.vectors.layers.map((l) => l.max_zoom || 0));
+        Math.max(0, ...metadata.vectors.layers.map((l) => l.max_zoom || 0));  // 0, never -Infinity, with no layers
     const readout = document.getElementById("zoom-readout");
     if (readout) readout.textContent = `Zoom ${z} / ${rmax}`;
     document.querySelectorAll(".layer-badge").forEach((b) => {

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy import ndimage as ndi
 
-from mudm_tools.body.mannequin import REGIONS, Mannequin, build_mannequin
+from mudm_tools.body.mannequin import REGIONS, Mannequin, build_mannequin, default_smooth_sigma
 from mudm_tools.body.params import ANSUR2_FEMALE_MEAN
 
 P = ANSUR2_FEMALE_MEAN.values_mm
@@ -20,6 +20,14 @@ ORDER = [
 @pytest.fixture(scope="module")
 def m() -> Mannequin:
     return build_mannequin(voxel_mm=VOXEL)
+
+
+def test_default_blur_is_8_mm(m):
+    # 2.0 voxels at the default 4 mm (removes terracing rings), 1.0 voxel at 8 mm (keeps thin parts)
+    assert default_smooth_sigma(4.0) == 2.0
+    assert default_smooth_sigma(8.0) == 1.0
+    assert m.smooth_sigma == 1.0
+    assert build_mannequin(voxel_mm=VOXEL, smooth_sigma=1.5).smooth_sigma == 1.5
 
 
 def _z_centres(m: Mannequin) -> np.ndarray:
