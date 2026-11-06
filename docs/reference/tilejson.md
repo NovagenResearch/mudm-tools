@@ -80,6 +80,39 @@ It may contain the following properties:
 - `"unit"`: Representing the units of the corresponding axis of the geometries in the muDM object. It MUST be one of the following values: `"angstrom"`, `"attometer"`, `"centimeter"`, `"decimeter"`, `"degree"`, `"exameter"`, `"femtometer"`, `"foot"`, `"gigameter"`, `"hectometer"`, `"inch"`, `"kilometer"`, `"megameter"`, `"meter"`, `"micrometer"`, `"mile"`, `"millimeter"`, `"nanometer"`, `"parsec"`, `"petameter"`, `"picometer"`, `"pixel"`, `"radian"`, `"terameter"`, `"yard"`, `"yoctometer"`, `"yottameter"`, `"zeptometer"`, `"zettameter"`.
 - `"description"`: A string describing the axis.
 
+### 3D raster assets
+
+A 3D descriptor (`tilejson3d.json`) lists its files in `assets`, as muDM `Asset` objects: `role`, `href`, `media_type` and `title`, plus members particular to the kind of asset. A voxel volume is one `role: "raster"` asset per channel, the 3D twin of the 2D raster asset; with the media type `application/vnd.mudm.volume-bricks` its voxels are a multiscale pyramid of bricks, and it carries these members:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `media_type` | string | `application/vnd.mudm.volume-bricks`: the voxels are muDM bricks, and the members below apply. `application/vnd.mudm.volume-shard`: the same bricks, one shard file per zoom read by byte ranges; its `href` is `{z}` only, and there is no `mudm:range`. |
+| `href` | string | The brick template, with `{z}`, `{x}`, `{y}`, `{d}` (zoom, then brick indices along columns, rows and slices), e.g. `volume/intensity/{z}/{x}/{y}/{d}.bin.gz` (a shard: `volume/intensity/{z}.shard`); relative to the descriptor's folder, or a server path starting with `/`. |
+| `channel` | string | The channel's name, e.g. `intensity`. |
+| `is_default` | boolean | `true` on the channel meant to show first. |
+| `volume_size_vx` | `[int, int, int]` | Columns, rows and slices at full resolution, e.g. `[256, 256, 40]` (the 3D twin of `image_size_px`). |
+| `max_zoom` | int | The zoom of full resolution; each lower zoom halves every axis, and zoom 0 fits in one brick, e.g. `2`. |
+| `tile_size` | `[int, int, int]` | The brick in voxels, the same at every zoom, e.g. `[64, 64, 64]` (the 2D asset's integer, as a 3-list). |
+| `mudm:range` | string | Bricks media type only. The template of a zoom's brick index, with `{z}`, e.g. `volume/intensity/{z}/range.bin`: two bytes per brick, min then max. |
+| `mudm:window` | `[number, number]` | The input range that was mapped onto 0..255, e.g. `[0, 1200]`. |
+| `mudm:floor` | `int` | Optional: the writer zeroed the voxels below this uint8 value before bricking; informative, readers need not act on it. |
+
+The pyramid members (`volume_size_vx`, `max_zoom`, `tile_size`, and `mudm:range` on bricks only) are read only on the bricks and shard media types; the same volume may be listed again under another media type (an OME-Zarr store, say) for other readers, which take the asset whose media type they understand. The voxel-to-world matrix is the descriptor's `multiscale` `transformationMatrix` (4x4, from voxel index (column, row, slice) at full resolution to world). An asset MAY carry its own `multiscale`; when present it replaces the descriptor's `multiscale` for that asset, as in a descriptor that composes volumes with different matrices. The optional `mudm:volume` member is a group key: assets that share it are the channels of one volume (one matrix, one size), and assets without it are the descriptor's own volume. The brick layout, the zoom rule and the viewer's level choice are in the [3D tiling guide](../guides/3d-tiling.md#volume-datasets).
+
+### 2D raster and vector assets
+
+A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset. A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description`; a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
+
+A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PMTiles) v3 archive, read by HTTP byte ranges:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `href` | string | The archive path, e.g. `raster.pmtiles`, `vectors.pmtiles`; for a stack `raster/intensity/{d}.pmtiles`, one archive per slice with `{d}` the slice token. |
+| `media_type` | string | `application/vnd.pmtiles`. Readers that do not know it ignore the asset. A descriptor without `media_type` whose `href` ends in `.pmtiles` is read the same way. |
+| `mudm:tree` | string | The tile template the archive replaced, e.g. `raster/{z}/{x}/{y}.jpg`; the hint that lets a tool restore the tree. |
+
+Every other member of the asset is unchanged. The archive's tiles are the tree's files byte for byte; its header holds the tile type (PNG, JPEG or MVT) and no tile compression, and a vector archive's metadata carries `vector_layers`. See the [2D tiling guide](../guides/2d-tiling.md#single-file-packaging-pmtiles).
+
 ## General tiling requirements
 
 This specification is designed to be compatible with the [Vector Tile Specification](https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md) and the [TileJSON 3.0.0 specification](https://github.com/mapbox/tilejson-spec/blob/master/3.0.0/README.md). The Vector Tile Specification specifically requires vector tiles to be **agnostic of the global coordinate system** — each tile carries a relative coordinate system, and the mapping back to global coordinates is defined in the TileJSON (via `bounds`). Our ambitions in general are to follow the same principles.

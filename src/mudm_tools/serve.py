@@ -2,7 +2,8 @@
 """HTTP server for muDM tile viewers.
 
 Serves 3D Tiles (GLB) or 2D vector tiles (MVT/PBF) with on-the-fly
-Brotli/gzip compression. Bundles both the Three.js 3D viewer and the
+Brotli/gzip compression, concurrently (one thread per connection) and over
+keep-alive HTTP/1.1 connections. Bundles both the Three.js 3D viewer and the
 Leaflet 2D viewer as package data.
 
 Usage:
@@ -14,6 +15,10 @@ The bundled viewers load data from the same server, so no CORS header is sent un
 `--cors` asks for one, and every response says `Cross-Origin-Resource-Policy: same-origin`
 so that other sites cannot embed the files. Folders are never listed, and a request whose
 Host header is not an allowed name is refused (421) as a defence against DNS rebinding.
+
+Regular files answer a single `Range: bytes=...` request with 206 (or 416 when it cannot be
+satisfied), as an object store would, and every response says `Accept-Ranges: bytes`. A malformed
+or multi-range header gets the whole file; a ranged `.glb` is sent raw, not compressed.
 """
 
 import argparse
@@ -22,10 +27,12 @@ import ipaddress
 import mimetypes
 import os
 import re
+import threading
 import urllib.parse
 from http import HTTPStatus
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Literal
 
 try:
     import brotli
@@ -44,6 +51,8 @@ _VIEWERS_DIR = Path(__file__).resolve().parent / "viewers"
 _COMP_CACHE: dict[tuple, tuple[bytes, str]] = {}
 _CACHE_MAX_BYTES = 512 * 1024 * 1024
 _cache_total = 0
+# Guards every read and write of _COMP_CACHE and _cache_total (requests run in threads).
+_COMP_LOCK = threading.Lock()
 
 # Generated on request, not read from disk.
 _DATASETS_JSON = "/tiles2d/datasets.json"
@@ -130,6 +139,8 @@ def get_viewer_dir(name: str) -> Path:
 
 
 class TileHandler(SimpleHTTPRequestHandler):
+    # Keep-alive: every response must carry Content-Length (or close the connection).
+    protocol_version = "HTTP/1.1"
     tiles_base: str = ""
     tiles2d_base: str = ""
     viewer_dir: str = ""
@@ -320,7 +331,21 @@ class TileHandler(SimpleHTTPRequestHandler):
             return
         file_path = self.translate_path(self.path)
 
-        if path.endswith(".glb") and os.path.isfile(file_path):
+        range_header = self.headers.get("Range")
+        if range_header and os.path.isfile(file_path):
+            size = os.path.getsize(file_path)
+            spec = _parse_range(range_header, size)
+            if spec == "unsatisfiable":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if spec is not None:
+                self._serve_range(file_path, spec)
+                return
+
+        if not range_header and path.endswith(".glb") and os.path.isfile(file_path):
             accept = self.headers.get("Accept-Encoding", "")
             if (_HAS_BROTLI and "br" in accept) or "gzip" in accept:
                 self._serve_compressed(file_path, accept)
@@ -328,23 +353,52 @@ class TileHandler(SimpleHTTPRequestHandler):
 
         super().do_GET()
 
+    def _serve_range(self, file_path: str, spec: tuple[int, int]) -> None:
+        """206 with the inclusive byte range `spec`, streamed in 1 MiB reads."""
+        start, end = spec
+        length = end - start + 1
+        try:
+            f = open(file_path, "rb")
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            self.send_response(206)
+            self.send_header("Content-Type", self.guess_type(file_path))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
     def _serve_compressed(self, file_path: str, accept: str):
         global _cache_total
         can_br = _HAS_BROTLI and "br" in accept
         preferred = "br" if can_br else "gzip"
         cache_key = (file_path, preferred)
 
-        if cache_key in _COMP_CACHE:
-            comp_data, encoding = _COMP_CACHE[cache_key]
+        with _COMP_LOCK:
+            cached = _COMP_CACHE.get(cache_key)
+        if cached is not None:
+            comp_data, encoding = cached
         else:
-            raw = open(file_path, "rb").read()
+            with open(file_path, "rb") as f:
+                raw = f.read()
             if preferred == "br":
                 comp_data, encoding = brotli.compress(raw, quality=5), "br"
             else:
                 comp_data, encoding = _gzip.compress(raw, compresslevel=6), "gzip"
-            if _cache_total + len(comp_data) < _CACHE_MAX_BYTES:
-                _COMP_CACHE[cache_key] = (comp_data, encoding)
-                _cache_total += len(comp_data)
+            with _COMP_LOCK:
+                if cache_key not in _COMP_CACHE and _cache_total + len(comp_data) < _CACHE_MAX_BYTES:
+                    _COMP_CACHE[cache_key] = (comp_data, encoding)
+                    _cache_total += len(comp_data)
 
         self.send_response(200)
         self.send_header("Content-Type", "model/gltf-binary")
@@ -379,8 +433,9 @@ class TileHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     def end_headers(self):
-        """Add CORP, the CORS header (only with --cors) and Cache-Control, once per response."""
+        """Add CORP, Accept-Ranges, the CORS header (only with --cors) and Cache-Control, once per response."""
         self.send_header(*_CORP_HEADER)
+        self.send_header("Accept-Ranges", "bytes")
         if self.cors_origin:
             self.send_header("Access-Control-Allow-Origin", self.cors_origin)
         # self.path is unset when the request line could not be parsed.
@@ -390,6 +445,28 @@ class TileHandler(SimpleHTTPRequestHandler):
         elif path.endswith((".js", ".mjs", ".html", ".json", ".css")):
             self.send_header("Cache-Control", "no-cache")
         super().end_headers()
+
+
+def _parse_range(value: str, size: int) -> tuple[int, int] | None | Literal["unsatisfiable"]:
+    """Inclusive (first, last) of a single `bytes=` range, None to serve the whole file, or "unsatisfiable"."""
+    value = value.strip()
+    if not value.startswith("bytes="):
+        return None
+    m = re.fullmatch(r"(\d*)\s*-\s*(\d*)", value[len("bytes="):].strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return None
+    first, last = m.group(1), m.group(2)
+    if not first:  # suffix: the last n bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            return "unsatisfiable"
+        return (max(size - n, 0), size - 1)
+    a = int(first)
+    if last and int(last) < a:
+        return None
+    if a >= size:
+        return "unsatisfiable"
+    return (a, min(int(last), size - 1) if last else size - 1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -482,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CORS:        {args.cors}")
     print("Press Ctrl+C to stop")
 
-    server = HTTPServer((args.host, args.port), TileHandler)
+    server = ThreadingHTTPServer((args.host, args.port), TileHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

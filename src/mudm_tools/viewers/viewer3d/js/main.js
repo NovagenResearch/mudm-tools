@@ -10,6 +10,8 @@ import { FeatureSelector } from './FeatureSelector.js';
 import { InfoPanel } from './InfoPanel.js';
 import { PyramidSelector } from './PyramidSelector.js';
 import { SlicePlanePanel } from './SlicePlanePanel.js';
+import { VolumeSet } from './VolumeSet.js';
+import { VolumePanel } from './VolumePanel.js';
 import { OverviewPanel } from './OverviewPanel.js';
 import { ScaleBar } from './ScaleBar.js';
 import { AxisGizmo } from './AxisGizmo.js';
@@ -69,9 +71,33 @@ const _tileIndicator = new LoadingIndicator(document.getElementById('tile-loadin
 window._tileLoadCounter = _tileCounter;       // exposed for the Playwright gate
 window._tileLoadIndicator = _tileIndicator;
 
+// --- Volumes (datasets whose descriptor lists volume bricks assets; one layer per volume) ---
+// The fragment shader binds one 3D texture per visible slot and the occupancy atlas: the GPU's fragment texture-unit
+// count less one is the cap.
+// Each channel loads the finest level whose every axis fits the GPU's largest 3D texture and whose
+// voxels fit the byte budget; ?volumeBudget=<bytes> sets that budget (for checking the level choice).
+const gl = renderer.getContext();
+const volumeBudget = Number(VIEW_PARAMS.get('volumeBudget'));
+const volumeSet = new VolumeSet(scene, {
+    maxSlots: renderer.capabilities.maxTextures - 1,
+    max3DTextureSize: gl.getParameter(gl.MAX_3D_TEXTURE_SIZE),
+    levelBudgetBytes: Number.isInteger(volumeBudget) && volumeBudget > 0 ? volumeBudget : undefined,   // undefined: the default
+});
+const volumePanel = new VolumePanel(document.getElementById('volume-panel'), volumeSet, requestRender);
+volumeSet.onChange = requestRender;   // a finer level landed: repaint (the viewer renders on demand)
+
 // --- Slice Plane ---
+// The volumes clip themselves in their shader (renderer.clippingPlanes does not reach them): every
+// plane change is handed on to the set, which hands it to its shader.
 const sliceContainer = document.getElementById('slice-controls');
-const slicePlanePanel = new SlicePlanePanel(sliceContainer, { renderer, scene });
+const slicePlanePanel = new SlicePlanePanel(sliceContainer, {
+    renderer,
+    scene,
+    onChange: () => {
+        volumeSet.setClipPlane(slicePlanePanel.enabled ? slicePlanePanel.clipPlane : null);
+        requestRender();
+    },
+});
 
 // --- Info Panel ---
 const infoPanel = new InfoPanel(camera, scene, canvas);
@@ -809,6 +835,12 @@ function requestRender() { needsRender = true; }
 function _onViewChange() { _viewChanged = true; needsRender = true; }
 controls.addEventListener('change', _onViewChange);
 window.addEventListener('resize', requestRender);
+// Volumes step coarse while the camera moves (a drag, a wheel, damping) and fine once it rests:
+// _interacting spans the controls' start..end, _coarse is what the volume set was last told.
+let _interacting = false;
+let _coarse = false;
+controls.addEventListener('start', () => { _interacting = true; });
+controls.addEventListener('end', () => { _interacting = false; });
 // Catch-all for sidebar UI + overview interactions + keyboard shortcuts —
 // these mutate the scene/overview without moving the main camera. Capture phase
 // + a plain boolean flip → negligible cost. ('wheel' covers the overview's own
@@ -822,6 +854,12 @@ document.addEventListener('keydown', requestRender, true);
 function animate() {
     requestAnimationFrame(animate);
     const moved = controls.update();   // true while inertial damping is settling
+    const coarse = _interacting || moved;
+    if (coarse !== _coarse) {
+        _coarse = coarse;
+        volumeSet.setCoarse(coarse);
+        if (!coarse) needsRender = true;   // the motion has settled: one more frame, drawn fine
+    }
     const busy = tileManager._pendingLoads > 0 || tileManager._dirty;
     if (!(needsRender || moved || busy)) return;   // idle → skip the whole frame
 
@@ -936,9 +974,55 @@ function focusOverviewBox() {
     }
 }
 
+/**
+ * World box of what the dataset shows: the tiles' root box, the volumes' box (the union of every
+ * loaded volume), or their union; null when there is neither.
+ */
+function sceneBounds() {
+    const box = new THREE.Box3();
+    if (tileManager.root?.box3) box.union(tileManager.root.box3);
+    const volumeBox = volumeSet.box3;
+    if (volumeBox) box.union(volumeBox);
+    return box.isEmpty() ? null : box;
+}
+
+/**
+ * Show the current dataset's volumes when its descriptor lists any (TileManager.volumeAssets);
+ * otherwise drop the previous dataset's volumes and hide the panel. A volume that fails to load is
+ * logged and left out; the rest of the dataset stays usable. A dataset that lists only the flat
+ * volume sidecar (TileManager.volumeLegacy) shows the set's refusal in the panel.
+ */
+async function loadVolume(baseUrl) {
+    volumeSet.dispose();
+    volumePanel.hide();
+    if (tileManager.volumeAssets.length > 0 || tileManager.volumeLegacy) {
+        try {
+            await volumeSet.load(baseUrl, tileManager.volumeAssets, tileManager.descriptor, { legacy: tileManager.volumeLegacy });
+            // The clip plane reaches the set through the slice panel's onChange, which
+            // resetCamera fires (updateBounds) once the new bounds are known.
+            if (volumeSet.layers.length > 0) volumePanel.show();
+        } catch (err) {
+            console.error('Volume load failed:', err);
+            volumePanel.showError(err.message);
+            volumePanel.show();
+        }
+    }
+    requestRender();
+}
+
+/**
+ * Fill the overview: z0 tiles (or posters) for a tiled dataset; for a dataset without tiles,
+ * clear the previous content and show posters only when the dataset has them.
+ */
+function loadOverview() {
+    if (tileManager.root) return overviewPanel.loadTiles().then(requestRender);
+    overviewPanel._clearTiles();
+    return overviewPanel.loadPosters().then(requestRender);
+}
+
 function resetCamera() {
-    if (!tileManager.root?.box3) return;
-    const box = tileManager.root.box3;
+    const box = sceneBounds();
+    if (!box) return;
     const center = new THREE.Vector3();
     box.getCenter(center);
     const size = new THREE.Vector3();
@@ -1004,9 +1088,12 @@ async function loadPyramid(pyramid) {
     const featuresUrl = `/tiles/${pyramid.id}/features.json`;
 
     // Fetch + parse features.json ONCE and share it with both consumers
-    // (the payload can be hundreds of MB at 100k+ features).
-    const featuresData = await (await fetch(featuresUrl)).json();
-    await tileManager.switchPyramid(baseUrl, featuresData);
+    // (the payload can be hundreds of MB at 100k+ features). A volume-only dataset has none:
+    // a missing file is an empty collection.
+    const featResp = await fetch(featuresUrl);
+    const featuresData = featResp.ok ? await featResp.json() : { type: 'FeatureCollection', features: [] };
+    await tileManager.switchPyramid(baseUrl, featuresData, pyramid.tilejson);
+    await loadVolume(baseUrl);
     const idFieldsArr = tileManager.idFields ? [...tileManager.idFields] : [];
     const { schema, facetStore } = facetContext(tileManager);
     await featureSelector.init(featuresData, idFieldsArr, schema, facetStore);
@@ -1014,13 +1101,15 @@ async function loadPyramid(pyramid) {
     // Set up the overview (bounds + crosshair snapped to the mid-zoom tile center) BEFORE
     // framing, so resetCamera centers the main view on the overview's selection box.
     overviewPanel.setFeatureIndex(tileManager.featureIndex);
-    overviewPanel.setBounds(tileManager.root.box3, tileManager.maxZoom, baseUrl);
+    // The overview grids on the tiles' root box, as TileManager does; the volumes' box only without tiles.
+    const overviewBounds = tileManager.root?.box3 ?? volumeSet.box3;
+    if (overviewBounds) overviewPanel.setBounds(overviewBounds, tileManager.maxZoom, baseUrl);
     syncOverviewRingMax();
     resetCamera();
     // Opt-in (?select=all): after resetCamera so the spatial filter exists first.
     if (VIEW_PARAMS.get('select') === 'all') featureSelector.selectAllVisible();
     updateAttribution();
-    overviewPanel.loadTiles().then(requestRender);   // repaint once z0 tiles arrive (render-on-demand)
+    loadOverview();   // repaints once the overview content arrives (render-on-demand)
     overviewPanel.setSelectedFeatures(featureSelector.selected);
 
     // Reset color-by state for new pyramid
@@ -1050,9 +1139,11 @@ async function init() {
             // Use the first pyramid from manifest
             baseUrl = `/tiles/${defaultPyramid.id}/`;
             tileManager = new TileManager(scene, baseUrl, { smooth: SMOOTH });
-            // Fetch + parse features.json ONCE and share it with both consumers.
-            const featuresData = await (await fetch(`/tiles/${defaultPyramid.id}/features.json`)).json();
-            await tileManager.init(featuresData);
+            // Fetch + parse features.json ONCE and share it with both consumers. A volume-only
+            // dataset has none: a missing file is an empty collection.
+            const featResp = await fetch(`/tiles/${defaultPyramid.id}/features.json`);
+            const featuresData = featResp.ok ? await featResp.json() : { type: 'FeatureCollection', features: [] };
+            await tileManager.init(featuresData, defaultPyramid.tilejson);
             const idFieldsArr = tileManager.idFields ? [...tileManager.idFields] : [];
             const { schema, facetStore } = facetContext(tileManager);
             await featureSelector.init(featuresData, idFieldsArr, schema, facetStore);
@@ -1065,6 +1156,7 @@ async function init() {
             const { schema, facetStore } = facetContext(tileManager);
             await featureSelector.init(featuresData, [], schema, facetStore);
         }
+        await loadVolume(baseUrl);
 
         // The GPU-budget slider is the single source of truth. Sync the freshly-created
         // TileManager's maxGpuMB from it on load so the constructor default (1024) can no
@@ -1076,13 +1168,15 @@ async function init() {
         // BEFORE framing, so resetCamera centers the main view on the overview's
         // selection box rather than the raw volume center.
         overviewPanel.setFeatureIndex(tileManager.featureIndex);
-        overviewPanel.setBounds(tileManager.root.box3, tileManager.maxZoom, baseUrl);
+        // The overview grids on the tiles' root box, as TileManager does; the volumes' box only without tiles.
+        const overviewBounds = tileManager.root?.box3 ?? volumeSet.box3;
+        if (overviewBounds) overviewPanel.setBounds(overviewBounds, tileManager.maxZoom, baseUrl);
         syncOverviewRingMax();
         resetCamera();
         // Opt-in (?select=all): after resetCamera so the spatial filter exists first.
         if (VIEW_PARAMS.get('select') === 'all') featureSelector.selectAllVisible();
         updateAttribution();
-        overviewPanel.loadTiles().then(requestRender);   // repaint once z0 tiles arrive (render-on-demand)
+        loadOverview();   // repaints once the overview content arrives (render-on-demand)
 
         // Populate color-by dropdown
         populateColorByDropdown(tileManager.featureIndex, tileManager.idFields);

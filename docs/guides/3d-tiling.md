@@ -571,6 +571,108 @@ The server serves `.glb` tiles with on-the-fly Brotli (quality 5) or gzip (compr
 - **Screenshot:** PNG download with the scale bar composited in.
 - **Keyboard shortcuts:** `R` reset camera, `A` select all visible, `Esc` clear + hide info, `S` screenshot, `F` focus/fit selected.
 
+### Volume datasets
+
+A dataset can carry a voxel volume instead of (or beside) mesh tiles. The viewer draws it by ray casting on 3D textures.
+
+**The descriptor.** A volume is one 3D raster asset per channel in the dataset's descriptor: `role: "raster"` with the media type `application/vnd.mudm.volume-bricks`, the 3D twin of the 2D raster asset. The descriptor's `multiscale` holds the coordinate system: its `transformationMatrix` is the 4x4 row-major matrix from voxel index (column, row, slice) at full resolution to world units, last row `[0, 0, 0, 1]`. The viewer places the volume with it as given, so oblique and mirrored volumes land where they belong. `bounds3d` is the world box of the descriptor's volumes (and mesh tiles, if any), `maxzoom` stays the mesh tiles' range (0 without them), and `mudm:frame` names the anatomical frame of the world axes, in words. The viewer reads the descriptor named by the pyramid entry's `tilejson` field first, then `tilejson.json`, then `tilejson3d.json`. A dataset with a bricks asset and no `tileset.json` loads volume-only: no tiles, and a missing `features.json` counts as an empty feature list.
+
+```json
+{
+  "tilejson": "3.0.0",
+  "tiles": [],
+  "name": "example series",
+  "maxzoom": 0,
+  "bounds3d": [-115.45, -115.45, -41.0, 114.95, 114.95, 39.0],
+  "meters_per_unit": 0.001,
+  "multiscale": {
+    "axes": [{"name": "x", "type": "space", "unit": "millimeter"},
+             {"name": "y", "type": "space", "unit": "millimeter"},
+             {"name": "z", "type": "space", "unit": "millimeter"}],
+    "transformationMatrix": [[0.9, 0, 0, -115.0], [0, 0.9, 0, -115.0], [0, 0, 2.0, -40.0], [0, 0, 0, 1]]
+  },
+  "mudm:frame": "LPS",
+  "vector_layers": [{"id": "default", "fields": {}}],
+  "assets": [
+    {
+      "role": "raster",
+      "href": "volume/intensity/{z}/{x}/{y}/{d}.bin.gz",
+      "media_type": "application/vnd.mudm.volume-bricks",
+      "channel": "intensity", "title": "intensity", "is_default": true,
+      "volume_size_vx": [256, 256, 40],
+      "max_zoom": 2,
+      "tile_size": [64, 64, 64],
+      "mudm:range": "volume/intensity/{z}/range.bin",
+      "mudm:window": [0, 1200]
+    }
+  ]
+}
+```
+
+| Asset member | Meaning |
+|---|---|
+| `href` | the brick template, with `{z}`, `{x}`, `{y}`, `{d}`; relative to the dataset folder, or a server path starting with `/` |
+| `media_type` | `application/vnd.mudm.volume-bricks` |
+| `channel`, `title`, `description` | the channel's name, its label and its detail |
+| `is_default` | `true` on the channel meant to show first (the writer marks the first channel, the one the viewer starts on) |
+| `volume_size_vx` | `[columns, rows, slices]` at full resolution |
+| `max_zoom` | the zoom of full resolution |
+| `tile_size` | `[bx, by, bz]`, the brick in voxels |
+| `mudm:range` | the template of a level's brick index, with `{z}`; resolved like `href` |
+| `mudm:window` | `[low, high]`, the input range that was mapped onto 0..255 |
+| `mudm:floor` | optional: the writer zeroed the voxels below this uint8 value; informative to readers |
+| `multiscale` | optional: this asset's own coordinate system; it replaces the descriptor's for this asset |
+| `mudm:volume` | optional group key: assets that share it are the channels of one volume (one matrix, one size); assets without it are the descriptor's own volume |
+
+A second channel is a second asset with its own `href`, `mudm:range`, `mudm:window` and `is_default: false`. Level sizes and voxel spacing are not stored: they follow from `volume_size_vx`, the zoom rule below and the matrix's column norms.
+
+**Per-asset coordinate systems.** A descriptor that composes volumes with different matrices, such as a scene of several series or a series split into stacks, gives each such asset its own `multiscale` and a `mudm:volume` key: a member series' id, or a stack's name. The viewer groups the assets by that key in the descriptor's order and takes each group's matrix from its first asset's `multiscale`, else from the descriptor's.
+
+**The bricks.** Each channel is a pyramid of levels cut into bricks under muDM's `{z}/{x}/{y}/{d}` addressing; a reader takes the template from the asset and never hard-codes the path.
+
+```
+<dataset>/
+  tilejson3d.json                     the descriptor
+  volume/{c}/{z}/{x}/{y}/{d}.bin.gz   one brick: raw uint8 voxels, gzipped
+  volume/{c}/{z}/range.bin            per brick of that level: min and max, one byte each
+```
+
+- **Zoom:** `max_zoom` is full resolution; zoom `z` is downsampled by `2 ** (max_zoom - z)` on every axis, to `ceil(size / 2 ** (max_zoom - z))` voxels per axis. Each level is the mean of the next finer level's 2x2x2 blocks (an odd axis padded by repeating its last voxel). Zoom 0 is the coarsest level and fits in one brick: `max_zoom` is the smallest zoom count for which it does. Example: 256 x 256 x 40 voxels in 64-voxel bricks has `max_zoom` 2: zoom 2 is 256 x 256 x 40 in 4 x 4 x 1 bricks, zoom 1 is 128 x 128 x 20 in 2 x 2 x 1, zoom 0 is 64 x 64 x 10 in one.
+- **Bricks:** `tile_size` voxels, the same at every level. Brick `(x, y, d)` of a level holds that level's voxels `[x*bx, min((x+1)*bx, nx))` along columns and likewise along rows (`y`) and slices (`d`); an edge brick is cropped, not padded, so its decoded size is the product of its extent. Bytes: uint8, column fastest, then row, then slice; gzip.
+- **`range.bin`:** two bytes per brick of the level, min then max, bricks in order column fastest, then row, then slice. A brick whose max is 0 holds only zeros and is not fetched.
+- **Geometry:** with `s = 2 ** (max_zoom - z)`, a level's voxel `j` is centred at full-resolution index `s * j + (s - 1) / 2`, so the level's matrix is `M · [[s,0,0,(s-1)/2], [0,s,0,(s-1)/2], [0,0,s,(s-1)/2], [0,0,0,1]]` with `M` the volume's matrix. Every level covers the volume's world box.
+- **Serving:** `mudm-serve` serves the bricks and `range.bin` as plain files (no `Content-Encoding`); the viewer decompresses each brick itself with the browser's `DecompressionStream`.
+
+`mudm_tools.tiling3d.write_volume_tiles(dataset_dir, channels, windows=..., brick=(64, 64, 64), subdir="volume")` writes every channel's levels, bricks and ranges from uint8 cubes shaped `(slices, rows, columns)` and returns the asset dicts; the caller adds `description` (and, for a stack or a scene member, `multiscale` and `mudm:volume`) and writes the descriptor. `read_volume_level` assembles a level back into a cube, and `volume_matrix` returns an asset's matrix (its own, else the descriptor's).
+
+**Single-file packaging.** A volume's bricks may instead be stored as one shard file per channel and level, `<subdir>/<channel>/<z>.shard`, which the viewer reads with HTTP byte ranges (a level takes a few requests instead of one per brick). The asset has the media type `application/vnd.mudm.volume-shard`, an `href` with only `{z}` (`volume/intensity/{z}.shard`) and no `mudm:range`; every other member is as for bricks. A shard holds a 24-byte header (the magic `mudmshrd`, the version `1`, three reserved zero bytes, then the brick grid `gx`, `gy`, `gd` as little-endian uint32), a directory of one 14-byte entry per brick (offset from the file start as uint64, length as uint32, then min and max, in the order of `range.bin`), and then the same gzip streams as the per-file bricks, in that order. A length of 0 means the brick is not stored and is all zero. The server must answer `Range` requests with `206` (`mudm-serve` does); the viewer groups the bricks it wants into runs of at most 8 MiB, reading through gaps of at most 4096 bytes, and one run is one request. Write a shard volume with `write_volume_tiles(..., shard=True)`, or convert a written dataset in place with `mudm-pack --3d <dataset dir>` (`--unpack` converts back; `mudm_tools.tiling3d.pack_volume` and `unpack_volume` are the same as functions). Both layouts stay valid. Choose shards for a static host or an object store, where hundreds of small brick files are slow to list, copy and request; behind an object store or CDN its CORS rule must allow the `Range` request header and expose `Content-Range`, `Content-Length` and `ETag`. Only a dataset's own relative assets are converted: a descriptor that copies another dataset's assets with absolute hrefs (a scene or a session) is left unchanged, so rebuild it after packing its members.
+
+**Level choice and loading.** Each volume loads one level, the finest whose every axis fits the GPU's largest 3D texture (`MAX_3D_TEXTURE_SIZE`) and whose voxel count fits a budget of 128 MiB per channel; zoom 0 when no finer level fits. The choice is made once per load, not per frame. A channel shows its zoom 0, one brick, as soon as it arrives; the chosen level's bricks are then fetched, at most six at a time, and assembled into one texture that replaces the coarse one. Bricks whose maximum (from `range.bin`, or the shard's directory) cannot show under the ramp are not fetched: those at or below the ramp's low value (both modes apply the ramp). When the ramp's low is lowered under a skipped brick's maximum, that brick is fetched into the loaded level in place, without a reload, and the console logs `[VolumeLayer] <channel>: <n> bricks refilled`. A volume whose chosen level is zoom 0 loads in one step. The browser console logs every level that lands (`[VolumeLayer] <channel>: zoom <z> of <max_zoom>`), and the URL option `?volumeBudget=<bytes>` sets the budget, for checking the level choice. A brick that is missing or whose decoded size differs from its extent fails that level: the channel keeps its coarse level and the console names the brick. A dataset whose descriptor lists only an older `role: "volume"` asset is not drawn; the panel says to re-import it with the tiled writer.
+
+**Other encodings.** The descriptor separates what a volume is (axes, matrix, size, channels, windows) from how its bytes are fetched (the asset's `href` and `media_type`). The same volume may therefore be listed twice: once as bricks for the viewer, once in an archival or interoperable encoding for other tools. A reader takes the asset whose media type it understands and ignores the rest, and reads the pyramid members (`max_zoom`, `tile_size`, `volume_size_vx`, `mudm:range`) only on the bricks media type. The viewer ignores raster assets of other media types.
+
+```json
+{
+  "role": "raster",
+  "href": "volume/intensity.ome.zarr",
+  "media_type": "application/vnd.ome.zarr",
+  "channel": "intensity", "title": "intensity (OME-Zarr)"
+}
+```
+
+**The panel.** A "Volume" panel below the slice plane controls appears for such datasets:
+
+- **Channels:** one row per channel, as in the 2D viewer: a checkbox, a colour swatch and an opacity slider.
+- **Mode:** *Maximum intensity* (the brightest sample along each ray) or *Ramp* (front-to-back compositing).
+- **Ramp low / high:** values up to *low* are transparent; from *high* on, the channel's colour at its opacity.
+- **Opacity:** scales the alpha of both modes, for every channel.
+
+**Channel rows.** As many channels show together as the GPU binds textures in one draw less one for the occupancy atlas (its fragment texture-unit count less one, fifteen on most machines), across the whole scene (all volumes count). The first channel starts on in white; the others start off with the 2D viewer's palette colours in order (cyan, magenta, yellow, green, red, blue). A click on a swatch moves that channel to the next colour; a checkbox beyond that is refused, snaps back, and the panel says how many may show. A channel's bricks are fetched the first time it is switched on (its checkbox waits for zoom 0) and kept until another dataset is shown. Visible channels add up: in *Ramp* each step sums the channels' tinted samples (of every volume the step lies in) before compositing, in *Maximum intensity* each channel's brightest sample is tinted and the colours are summed. One channel on in white looks as a single-channel volume always did.
+
+**Several volumes.** A descriptor may describe several volumes (several `mudm:volume` groups); the viewer draws them all in one scene, each with its own box, matrix, level and channels. An `href` (and a `mudm:range`) that starts with `/` is a server path and is used as it is, so a dataset can show volumes kept in other dataset folders (`/tiles/<dataset>/volume/<channel>/{z}/{x}/{y}/{d}.bin.gz`); any other is relative to the dataset folder (for example `volume/<stack>/{z}/{x}/{y}/{d}.bin.gz` for the stacks of one series, each stack one channel named after it). The panel names each volume by the descriptor's `name` (for its own volume) or by the group's first asset's `title`; without one, by the name of the folder that holds `volume/`. It groups the channel rows under each volume's name in the descriptor's order: the first volume's first channel starts on, every other channel starts off (the other volumes fetch nothing at load, and a channel's bricks when it is first switched on), and the channel limit holds for the scene as a whole. Mode, ramp, opacity and the slice plane apply to every volume. A volume that fails to load is logged and left out; the others still show. Framing and the slice plane bounds use the union of all the boxes. All volumes are drawn in one pass: one box over the union of their boxes, and one ray per pixel that, at each step, samples every visible channel of every volume it is inside, each through the matrix of the level its texture holds. Where volumes overlap, their samples are composited in true depth order, so the picture does not change as the camera orbits. A ray steps only through the volumes it crosses, at the finest of their sample steps (half the smallest voxel extent of the level each one shows, so nothing one or two voxels thick falls between samples; coarser only when the stretch of the ray through them is longer than 1024 such steps); while the camera moves (a drag, a wheel, the damping after) it steps at the volumes' reference steps instead, a few voxels, so orbiting stays fluid, and the frame after the motion settles is drawn fine again; in *Ramp* each volume's opacity is corrected from the step taken to its own reference step (its full-resolution diagonal / 256, the same for every level), so neither the level shown, the motion, nor switching another volume on changes how a volume looks. The march skips empty space: for the level in each channel's texture the viewer keeps a small occupancy grid, a texel per cell of eight voxels with the cell's maximum, dilated by one cell, all of them in one atlas; the march checks it once per cell it enters, and where every volume's cell holds nothing above the ramp's low (in *Maximum intensity*, nothing above what the ray has already seen in that volume), nothing is read and the ray jumps to the nearest exit of those cells, so the air around a body, and in *Maximum intensity* everything behind the brightest structure, costs almost nothing and the picture is unchanged (such cells draw nothing). In *Ramp* the check runs only while a fair share of the cells lie at or below the low; otherwise it would cost more than it saves.
+
+The slice plane cuts the volume as well: the volume's shader skips the samples behind the plane. The volume is not pickable (clicks and hover pass through it). Framing (`R`) and the slice plane bounds use the union of the tiles' box and the volumes' boxes; the overview keeps the tiles' box (its grid is the tiles' grid) and uses the volumes' box only when there are no tiles.
+
 !!! note "Neuroglancer is server-only"
     The bundled viewer contains no Neuroglancer client code. `/neuroglancer/` is a server passthrough route that serves the precomputed files for an *external* Neuroglancer client. See [Neuroglancer Export](neuroglancer.md).
 

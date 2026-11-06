@@ -187,3 +187,33 @@ body {
     animation: loading-pill-spin 0.8s linear infinite;
 }
 @keyframes loading-pill-spin { to { transform: rotate(360deg); } }
+
+/* Top left, under the zoom control (its lower edge is at most 74px), and never down to the Feature Info panel:
+   that one sits 12px above the bottom and is at most 45vh tall, so its top is at or below 55vh - 12px; this one
+   ends at or above 80px + (55vh - 100px) = 55vh - 20px, whatever the window's height. */
+#properties-panel {
+    position: absolute;
+    top: 80px;
+    left: 12px;
+    z-index: 1000;
+    background: rgba(26, 32, 44, 0.92);
+    border: 1px solid #4a5568;
+    border-radius: 8px;
+    padding: 10px 14px;
+    min-width: 180px;
+    max-width: min(300px, calc(100vw - 24px));
+    max-height: calc(55vh - 100px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    backdrop-filter: blur(8px);
+}
+#properties-panel[hidden] { display: none; }
+.properties-section {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #a0aec0;
+    font-weight: 600;
+    margin: 8px 0 2px;
+}
+.properties-section:first-child { margin-top: 0; }

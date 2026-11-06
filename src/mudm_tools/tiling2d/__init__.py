@@ -9,6 +9,15 @@ from .parquet_reader import read_parquet
 from .parquet_writer import generate_parquet
 from .pbf_reader import read_pbf
 from .pbf_writer import generate_pbf
+from .pmtiles_archive import (
+    PMTILES_MEDIA_TYPE,
+    TILE_TYPES,
+    archive_header,
+    pack_dataset,
+    read_archive_tile,
+    unpack_dataset,
+    write_archive,
+)
 
 try:
     from mudm_tools._rs import CartesianProjector2D, StreamingTileGenerator2D  # noqa: F401
@@ -19,6 +28,13 @@ except ImportError:
 
 __all__ = [
     "RUST_AVAILABLE",
+    "PMTILES_MEDIA_TYPE",
+    "TILE_TYPES",
+    "archive_header",
+    "pack_dataset",
+    "read_archive_tile",
+    "unpack_dataset",
+    "write_archive",
     "generate_parquet",
     "read_parquet",
     "generate_pbf",

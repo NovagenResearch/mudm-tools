@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>muDM 2D Viewer</title>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/style.css?v=26" />
 </head>
 <body>
     <div id="map"></div>
@@ -35,6 +35,12 @@
         </div>
     </div>
 
+    <!-- Dataset properties panel (hidden unless the dataset carries properties) -->
+    <div id="properties-panel" hidden>
+        <div class="panel-title">Properties</div>
+        <div id="properties-content"></div>
+    </div>
+
     <!-- Tile loading indicator (non-blocking) -->
     <div id="tile-loading" class="loading-pill" hidden>
         <span class="loading-pill__spinner" aria-hidden="true"></span>
@@ -43,6 +49,7 @@
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="js/Leaflet.VectorGrid.bundled.js"></script>
-    <script type="module" src="js/main.js?v=23"></script>
+    <script src="js/vendor/pmtiles.js"></script>
+    <script type="module" src="js/main.js?v=27"></script>
 </body>
 </html>

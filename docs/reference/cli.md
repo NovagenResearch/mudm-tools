@@ -60,7 +60,7 @@ mudm-serve --tiles-base DIR
 | --- | --- | --- | --- |
 | `--tiles-base` | str | **required** | Directory containing `pyramids.json` and per-pyramid tile subdirs. Resolved to an absolute path. A `WARNING` is printed (not fatal) if no `pyramids.json` is found. |
 | `--host` | str | `127.0.0.1` | Address to bind. The default serves only this machine; `0.0.0.0` plus `--allow-host <name or address clients use>` exposes the server on every network interface (see [Access control](#access-control)). |
-| `--port` | int | `8080` | TCP port to bind (`HTTPServer((host, port), ...)`). |
+| `--port` | int | `8080` | TCP port to bind (`ThreadingHTTPServer((host, port), ...)`: concurrent, keep-alive HTTP/1.1). |
 | `--tiles2d-base` | str | `""` | Directory of 2D datasets (each a subdir with `tilejson.json` or `metadata.json`). Resolved to an absolute path only when non-empty; otherwise 2D tile serving is disabled. |
 | `--viewer` | str | `3d` | Which bundled viewer to serve at `/`. One of `3d` or `2d`. |
 | `--viewer-dir` | str | `None` | A custom viewer directory whose `index.html` is served at `/`. **Overrides `--viewer`.** |

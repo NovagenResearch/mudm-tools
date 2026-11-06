@@ -1,12 +1,13 @@
 """Tests for mudm-serve: loopback default, path containment, CORS, listings and the Host check.
 
-No sockets are opened.
+No sockets are opened, except by the one keep-alive test, which binds a loopback port.
 """
 
 import gzip
 import io
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -128,7 +129,7 @@ def test_main_binds_given_host(monkeypatch, served):
         def serve_forever(self):
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(serve, "HTTPServer", FakeServer)
+    monkeypatch.setattr(serve, "ThreadingHTTPServer", FakeServer)
     argv = ["--tiles-base", str(served.tiles), "--viewer-dir", str(served.root / "viewer")]
     assert serve.main([*argv, "--host", "0.0.0.0", "--port", "9999"]) == 0
     assert recorded == [("0.0.0.0", 9999)]
@@ -242,7 +243,7 @@ def _run_main(monkeypatch, served, *extra):
         def serve_forever(self):
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(serve, "HTTPServer", FakeServer)
+    monkeypatch.setattr(serve, "ThreadingHTTPServer", FakeServer)
     argv = ["--tiles-base", str(served.tiles), "--viewer-dir", str(served.root / "viewer")]
     assert serve.main([*argv, *extra]) == 0
 
@@ -585,3 +586,145 @@ def test_unparsable_request_line_gets_400(served):
     assert raw.split(b"\r\n", 1)[0].split()[1] == b"400"
     assert _header(raw, "Cross-Origin-Resource-Policy") == ["same-origin"]
     assert _header(raw, "Access-Control-Allow-Origin") == []
+
+
+# --- Concurrent keep-alive server -------------------------------------------------------------
+
+
+def test_handler_speaks_http_1_1():
+    assert serve.TileHandler.protocol_version == "HTTP/1.1"
+    assert serve.ThreadingHTTPServer.__name__ == "ThreadingHTTPServer"
+
+
+def test_keep_alive_serves_two_requests_on_one_connection(served):
+    """One HTTP/1.1 connection: the file twice, then a refusal (which closes it, as send_error does). With reconnects off, HTTP/1.0 would fail the second request."""
+    import http.client, threading
+    server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.TileHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.connect()
+        conn.auto_open = 0   # a closed connection raises on the next request instead of reconnecting
+        for path, status in (("/tiles/ds/features.json", 200), ("/tiles/ds/features.json", 200), ("/../secret.txt", 404)):
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == status
+            assert resp.getheader("Content-Length") is not None
+            if status == 200:
+                assert not resp.will_close   # HTTP/1.0, or Connection: close, would end the connection here
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_compressed_cache_is_locked():
+    src = (Path(serve.__file__)).read_text(encoding="utf-8")
+    assert "_COMP_LOCK = threading.Lock()" in src
+    body = src[src.index("def _serve_compressed("):src.index("def _serve_2d_datasets_json(")]
+    assert "with _COMP_LOCK:" in body
+
+
+# --- byte ranges ---------------------------------------------------------------------------------
+
+_RANGE_BYTES = b"0123456789"
+
+
+def _range_file(served) -> str:
+    (served.tiles / "ds" / "blob.bin").write_bytes(_RANGE_BYTES)
+    return "/tiles/ds/blob.bin"
+
+
+def test_range_first_bytes(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=0-3")])
+    assert status == 206
+    assert _split(raw)[1] == b"0123"
+    assert _header(raw, "Content-Range") == ["bytes 0-3/10"]
+    assert _header(raw, "Content-Length") == ["4"]
+    assert _header(raw, "Accept-Ranges") == ["bytes"]
+
+
+def test_range_open_end(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=4-")])
+    assert status == 206
+    assert _split(raw)[1] == b"456789"
+    assert _header(raw, "Content-Range") == ["bytes 4-9/10"]
+    assert _header(raw, "Content-Length") == ["6"]
+
+
+def test_range_suffix(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=-3")])
+    assert status == 206
+    assert _split(raw)[1] == b"789"
+    assert _header(raw, "Content-Range") == ["bytes 7-9/10"]
+
+
+def test_range_end_is_clamped(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=8-99")])
+    assert status == 206
+    assert _split(raw)[1] == b"89"
+    assert _header(raw, "Content-Range") == ["bytes 8-9/10"]
+
+
+def test_range_unsatisfiable(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=10-")])
+    assert status == 416
+    assert _header(raw, "Content-Range") == ["bytes */10"]
+    assert _header(raw, "Content-Length") == ["0"]
+    assert _split(raw)[1] == b""
+
+
+def test_multi_range_served_whole(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", "bytes=0-1,3-4")])
+    assert status == 200
+    assert _split(raw)[1] == _RANGE_BYTES
+    assert _header(raw, "Content-Range") == []
+
+
+def test_head_advertises_ranges(served):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, "HEAD")
+    assert status == 200
+    assert _header(raw, "Accept-Ranges") == ["bytes"]
+    assert _split(raw)[1] == b""
+
+
+def test_range_on_glb_is_raw(served):
+    (served.tiles / "ds" / "3dtiles" / "t.glb").write_bytes(b"glTF" + bytes(64))
+    status, raw = _request(
+        serve.TileHandler,
+        "/tiles/ds/t.glb",
+        headers=[("Accept-Encoding", "gzip"), ("Range", "bytes=0-1")],
+    )
+    assert status == 206
+    assert _header(raw, "Content-Encoding") == []
+    assert _split(raw)[1] == b"gl"
+
+
+def test_range_ignored_for_datasets_json(served):
+    status, raw = _request(
+        serve.TileHandler, "/tiles2d/datasets.json", headers=[("Range", "bytes=0-1")]
+    )
+    assert status == 200
+    assert _header(raw, "Content-Range") == []
+
+
+@pytest.mark.parametrize("value", ["bytes=a-b", "bytes=5-2", "items=0-1", "bytes=0-1,", "bytes=-"])
+def test_malformed_range_served_whole(served, value):
+    url = _range_file(served)
+    status, raw = _request(serve.TileHandler, url, headers=[("Range", value)])
+    assert status == 200
+    assert _split(raw)[1] == _RANGE_BYTES
+
+
+def test_range_on_missing_file_is_404(served):
+    status, _ = _request(serve.TileHandler, "/tiles/ds/nope.bin", headers=[("Range", "bytes=0-1")])
+    assert status == 404

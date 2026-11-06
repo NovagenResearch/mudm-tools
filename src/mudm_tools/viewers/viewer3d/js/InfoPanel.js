@@ -22,6 +22,7 @@ const DISPLAY_FIELDS = [
     ['parent_name', 'Parent'],
     ['vertex_count', 'Vertices'],
     ['face_count', 'Faces'],
+    ['link', 'Link'],
 ];
 
 export class InfoPanel {
@@ -108,7 +109,7 @@ export class InfoPanel {
 
     _showPanel(props) {
         this.title.textContent = props.name || props.acronym || 'Unknown';
-        this.tableBody.innerHTML = '';
+        this.tableBody.replaceChildren();
 
         // No whitelist — display ALL metadata. DISPLAY_FIELDS is used only to give
         // known fields friendly labels and a preferred order; every other field is
@@ -133,7 +134,15 @@ export class InfoPanel {
             tdLabel.textContent = LABELS[key] || humanize(key);
             const tdVal = document.createElement('td');
 
-            if (typeof val === 'number') {
+            if (key === 'link' && typeof val === 'string' && val.startsWith('/') && !val.startsWith('//')) {
+                // Same-origin path only; created as an element, never parsed from HTML.
+                const a = document.createElement('a');
+                a.href = val;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                a.textContent = 'Open';
+                tdVal.appendChild(a);
+            } else if (typeof val === 'number') {
                 tdVal.textContent = val.toLocaleString();
             } else {
                 tdVal.textContent = val;

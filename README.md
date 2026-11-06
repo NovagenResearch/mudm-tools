@@ -28,6 +28,7 @@ print(mudm_tools.RUST_AVAILABLE)  # True with prebuilt wheel
 - **GeoParquet/Arrow**: Import and export via Apache Arrow
 - **glTF/GLB export**: 3D mesh export with optional Draco compression
 - **Neuroglancer**: Precomputed format for browser-based 3D visualization
+- **Single-file packaging**: `mudm-pack --2d [--keep-tree] [--stacks] <dataset dir>...` packs a 2D raster or vector tile tree into one PMTiles archive read by HTTP byte ranges, and `mudm-pack --2d --unpack <dataset dir>...` restores it; `mudm-pack --3d <dataset dir>...` turns a volume's brick files into one shard file per channel and level, read by HTTP byte ranges, and `mudm-pack --3d --unpack <dataset dir>...` restores the bricks
 - **Multiple output formats**: PBF (MVT), 3D Tiles (GLB), tiled Parquet (ZSTD), Neuroglancer precomputed
 
 ## Quick start

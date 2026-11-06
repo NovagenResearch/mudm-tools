@@ -52,6 +52,10 @@ export function tileModelToMetadata(tj) {
             feature_label_plural: tj["mudm:feature_label_plural"] || undefined,
         },
     };
+    // dataset-level summary values (shown by the properties panel); only an object is carried over
+    if (tj["mudm:properties"] && typeof tj["mudm:properties"] === "object") {
+        meta.properties = tj["mudm:properties"];
+    }
     const dflt = rasters.find((r) => r.is_default) || rasters[0];
     // singular `raster` for the common single-channel, non-2.5D case (the viewer's simple path); `rasters`
     // for multichannel / 2.5D (drives the channel selector). Carry the channel as the toggle `label`.
@@ -125,6 +129,7 @@ export function metadataToViewModel(meta) {
     return {
         name: meta.name,
         platform: meta.platform || null,
+        properties: meta.properties || null,
         umPerPx: meta.um_per_px,
         boundsUm: meta.bounds_um || null,
         zoomMin: 0,

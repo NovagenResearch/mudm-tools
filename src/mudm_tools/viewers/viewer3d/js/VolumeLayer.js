@@ -1,0 +1,716 @@
+/**
+ * Volume layer — one volume: its channels' bricks, their textures, its placement and the
+ * channels' state. It draws nothing itself: the VolumeSet's one ray march samples every layer's
+ * visible channels (see VolumeSet.js).
+ *
+ * A volume is one 3D raster asset per channel (`role: "raster"`, media type
+ * `application/vnd.mudm.volume-bricks` or `application/vnd.mudm.volume-shard`), all of one size: `volume_size_vx` [nx, ny, nz]
+ * (columns, rows, slices at full resolution), `max_zoom` (the zoom of full resolution),
+ * `tile_size` [bx, by, bz] (the brick in voxels), `href` (the brick template, with {z}, {x}, {y},
+ * {d}), `mudm:range` (the template of a level's brick index, with {z}) and `mudm:window` (the
+ * input range that was mapped onto 0..255). A shard asset has no `mudm:range`: its `href` has only
+ * {z} and names one file per level, `<z>.shard`: a 24-byte header (magic `mudmshrd`, version 1, three
+ * reserved zero bytes, the brick grid gx, gy, gd as uint32 little-endian), a directory of 14-byte
+ * entries per brick in range.bin order (offset from the file start as uint64, length as uint32, min,
+ * max), then the gzipped bricks in that order; it is read with HTTP byte ranges (the directory, then
+ * runs of wanted bricks); a length of 0 means all zero. The caller gives the matrix: 4x4 row-major, from
+ * voxel index (column, row, slice) at full resolution to world (the asset's own `multiscale`, else
+ * the descriptor's).
+ *
+ * Levels: zoom max_zoom is full resolution; each lower zoom halves every axis (levelSize, rounding
+ * up), and zoom 0 is one brick. Brick (x, y, d) of a level holds the level's voxels
+ * [x*bx, min((x+1)*bx, nx)) along columns, and likewise along rows (y, by, ny) and slices (d, bz,
+ * nz): uint8, column fastest, then row, then slice, cropped at the edges, gzipped. A level's
+ * `range.bin` holds two bytes per brick, min then max, bricks x fastest, then y, then d.
+ *
+ * Loading: load() chooses one level for the whole volume (chooseZoom: the finest that fits the
+ * GPU's 3D texture size and the byte budget). A channel's first enable fetches zoom 0, one brick,
+ * and shows it at once; when the chosen level is finer, its bricks are then fetched in the
+ * background (at most IN_FLIGHT at a time; a brick whose max is below max(1, skipBelow) is not
+ * fetched and stays 0), assembled into one texture that replaces the preview, and `onChange` is
+ * called. skipBelow is the set's (setSkipBelow, from its ramp: bricks that cannot show);
+ * when it is lowered, the bricks of an assembled level that now reach it are fetched into that
+ * level in place and the texture is re-uploaded (a refill, one at a time per channel, after any
+ * assembly still running). A channel's texture is kept until dispose(). The set owns visibility
+ * (its slots, at most maxSlots across the scene) and records it here through markVisible(); tint
+ * and opacity changes, a level that lands and a refill call `onChange`, which the set installs to
+ * repack its slots.
+ *
+ * Coordinate convention: voxel (i, j, k) of a level is centred at index (i, j, k) of that level,
+ * so the level spans -0.5 .. n - 0.5 on each of its index axes; affineOf(name) takes the index of
+ * the level in that channel's texture to world (levelMatrix), and `box3` is the full-resolution
+ * index box carried to world (axis-aligned around it).
+ */
+import * as THREE from 'three';
+
+/**
+ * Channel tints, 0..1 RGB: white, then the 2D viewer's channel palette in its order
+ * (#ffffff, #00ffff, #ff00ff, #ffff00, #00ff00, #ff0000, #0000ff).
+ */
+export const PALETTE = [[1, 1, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 1, 0], [1, 0, 0], [0, 0, 1]];
+
+/** The most brick fetches (or shard runs) in flight while a level is assembled. */
+const IN_FLIGHT = 6;
+
+/** The cell, in voxels along each axis, of the occupancy grid a level's texture gets (occupancyOf). */
+const OCC_CELL = 8;
+
+/** The media type of a shard asset (one file per channel and level, read by byte ranges). */
+export const SHARD_MEDIA_TYPE = 'application/vnd.mudm.volume-shard';
+
+/** A shard's header and directory entry sizes, and its magic. */
+const SHARD_HEADER_BYTES = 24;
+const SHARD_ENTRY_BYTES = 14;
+const SHARD_MAGIC = 'mudmshrd';
+
+/** The longest span (bytes) one shard run may cover. */
+const RUN_BYTES = 8 * 1024 * 1024;
+
+/** Skipped bricks in between that a shard run still reads through (bytes at most), instead of splitting the run. */
+const SKIP_FETCH_BYTES = 4096;
+
+/** The level choice's limits when the caller gives none: voxels (bytes) per channel, and the largest 3D texture axis. */
+const DEFAULT_LEVEL_BUDGET = 134217728;   // 128 MiB
+const DEFAULT_MAX_3D_TEXTURE_SIZE = 2048;
+
+/**
+ * The size [nx, ny, nz] of the level at `zoom`: each axis of the full-resolution size divided by
+ * 2 ** (maxZoom - zoom), rounded up.
+ * @param {number[]} size - [nx, ny, nz] at full resolution (zoom maxZoom)
+ * @param {number} maxZoom
+ * @param {number} zoom - 0 .. maxZoom
+ * @returns {number[]}
+ */
+export function levelSize(size, maxZoom, zoom) {
+    const f = 2 ** (maxZoom - zoom);
+    return size.map(n => Math.ceil(n / f));
+}
+
+/**
+ * The zoom to load: from maxZoom down, the first level with every axis at most max3DTextureSize
+ * and at most levelBudgetBytes voxels (one byte each). Zoom 0, one brick, is the floor: it is the
+ * answer when no finer level fits.
+ * @param {number[]} size - [nx, ny, nz] at full resolution
+ * @param {number} maxZoom
+ * @param {{max3DTextureSize: number, levelBudgetBytes: number}} limits
+ * @returns {number}
+ */
+export function chooseZoom(size, maxZoom, { max3DTextureSize, levelBudgetBytes }) {
+    for (let zoom = maxZoom; zoom > 0; zoom--) {
+        const [nx, ny, nz] = levelSize(size, maxZoom, zoom);
+        if (Math.max(nx, ny, nz) <= max3DTextureSize && nx * ny * nz <= levelBudgetBytes) return zoom;
+    }
+    return 0;
+}
+
+/**
+ * Voxel index to world for the level `levelsDown` zooms below full resolution: M · S with
+ * s = 2 ** levelsDown, h = (s - 1) / 2 and S = [[s,0,0,h], [0,s,0,h], [0,0,s,h], [0,0,0,1]], so the
+ * level's voxel j is centred at full-resolution index s * j + h (the middle of the s voxels it
+ * averages). levelsDown 0 gives M itself.
+ * @param {THREE.Matrix4} matrix4 - M, full resolution's voxel index to world
+ * @param {number} levelsDown - maxZoom - zoom
+ * @returns {THREE.Matrix4} a new matrix
+ */
+export function levelMatrix(matrix4, levelsDown) {
+    const s = 2 ** levelsDown;
+    const h = (s - 1) / 2;
+    const scale = new THREE.Matrix4().set(   // row-major arguments
+        s, 0, 0, h,
+        0, s, 0, h,
+        0, 0, s, h,
+        0, 0, 0, 1,
+    );
+    return matrix4.clone().multiply(scale);   // M · S
+}
+
+/** A brick or range template with its {z}, {x}, {y} and {d} filled in. */
+function fillTemplate(template, z, [x, y, d] = [0, 0, 0]) {
+    const values = { z, x, y, d };
+    return template.replace(/\{([zxyd])\}/g, (_, key) => String(values[key]));
+}
+
+/**
+ * The maximum of each c x c x c cell of a level's voxels (column fastest, then row, then slice):
+ * grid [gx, gy, gd] (the cells along each axis, rounded up), cell [c, c, c] and max, a Uint8Array
+ * with each cell's maximum, x fastest, then y, then d. One pass over the bytes.
+ */
+export function cellMaxima(bytes, [nx, ny, nz], c) {
+    const gx = Math.ceil(nx / c), gy = Math.ceil(ny / c), gd = Math.ceil(nz / c);
+    const max = new Uint8Array(gx * gy * gd);
+    let i = 0;
+    for (let z = 0; z < nz; z++) {
+        const slab = Math.floor(z / c) * gy;
+        for (let y = 0; y < ny; y++) {
+            const row = (slab + Math.floor(y / c)) * gx;
+            for (let x0 = 0; x0 < nx; x0 += c) {
+                const at = row + x0 / c;   // x0 is a multiple of c
+                const end = Math.min(x0 + c, nx);
+                let m = max[at];
+                for (let x = x0; x < end; x++) {
+                    const v = bytes[i++];
+                    if (v > m) m = v;
+                }
+                max[at] = m;
+            }
+        }
+    }
+    return { grid: [gx, gy, gd], cell: [c, c, c], max };
+}
+
+export class VolumeLayer {
+    constructor() {
+        /** Called after a tint or opacity change, when a finer level lands and after a refill of skipped bricks; the VolumeSet sets it to repack its slots. */
+        this.onChange = null;
+        /** The zoom of full resolution (the assets' max_zoom); 0 when none is loaded. */
+        this.maxZoom = 0;
+        /** The brick [bx, by, bz] in voxels (the assets' tile_size); null when none is loaded. */
+        this.brick = null;
+        /** The level chosen at load (chooseZoom), the one every channel ends at. */
+        this.zoom = 0;
+        /**
+         * The fetch threshold, a uint8 value (setSkipBelow; the set's, from its ramp): a
+         * level's brick is fetched only when its max is at least max(1, skipBelow), so 0 fetches every
+         * brick whose max is above 0. A display setting: kept across loads and dispose().
+         */
+        this.skipBelow = 0;
+        this._size = null;       // [nx, ny, nz] at full resolution
+        this._base = null;       // the URL the templates resolve against
+        this._affine = null;     // THREE.Matrix4, full resolution's voxel index -> world
+        this._box3 = null;
+        this._token = 0;         // bumped by dispose(): a fetch that finds it changed drops its result
+        this._channels = [];     // per channel, in asset order: {name, href, range, shard, window, visible, tint, opacity}
+        this._textures = new Map();   // channel name -> Data3DTexture of its current level; freed by dispose()
+        this._levels = new Map();     // channel name -> the zoom its texture holds
+        this._pending = new Map();    // channel name -> the promise of its zoom-0 texture, while it loads
+        // channel name -> its assembled level, kept for refills: {zoom, bytes (the texture's own array),
+        // ranges (the level's range.bin, or the shard's min and max), entries (a shard's directory,
+        // {offset, length} per brick; null for bricks), skipped (the indices of the bricks not fetched)}; none while
+        // the texture is the zoom-0 preview
+        this._loaded = new Map();
+        // channel name -> the promise of its level work in flight (the assembly, then each refill
+        // chained after it), so a refill never runs beside other work on that level; never rejects
+        this._assembling = new Map();
+        // channel name -> {texture, occ}: the cell maxima of the level in its texture (occupancyOf), for the
+        // set's empty-space skipping; dropped when the texture is replaced or its bytes are refilled
+        this._occupancy = new Map();
+    }
+
+    /**
+     * Load a volume, replacing any volume loaded before, and choose its level (chooseZoom) once.
+     * Eager (the default): the first channel's zoom 0 is fetched too (its chosen level follows in
+     * the background) and the channel starts on in white. Not eager: nothing is fetched and every
+     * channel starts off. The other channels start off, their tints the palette's next colours in
+     * order; every opacity starts at 1. A failed eager fetch rejects and leaves the layer empty.
+     * @param {string} baseUrl - the URL the assets' `href` and `mudm:range` templates resolve against
+     * @param {Array<object>} assets - the volume's bricks assets, one channel each, in order; the first gives the size
+     * @param {number[][]} matrix - 4x4 row-major, voxel index (column, row, slice) at full resolution to world
+     * @param {{eager?: boolean, paletteOffset?: number, levelBudgetBytes?: number, max3DTextureSize?: number}} [options]
+     *   paletteOffset: the palette index of the first channel's default tint; levelBudgetBytes: the most voxels
+     *   (bytes) one channel's level may hold; max3DTextureSize: the GPU's largest 3D texture axis
+     */
+    async load(baseUrl, assets, matrix, { eager = true, paletteOffset = 0, levelBudgetBytes = DEFAULT_LEVEL_BUDGET,
+                                          max3DTextureSize = DEFAULT_MAX_3D_TEXTURE_SIZE } = {}) {
+        this.dispose();
+        const token = this._token;
+        const first = assets?.[0];
+        if (!first) throw new Error('the volume lists no channel');
+        const size = first.volume_size_vx;
+        const brick = first.tile_size;
+        if (!Array.isArray(size) || size.length !== 3 || !Array.isArray(brick) || brick.length !== 3
+            || !Number.isInteger(first.max_zoom)) {
+            throw new Error('the bricks asset lacks volume_size_vx, max_zoom or tile_size');
+        }
+        this._base = new URL(baseUrl, location.href);
+        this._size = [...size];
+        this.maxZoom = first.max_zoom;
+        this.brick = [...brick];
+        this.zoom = chooseZoom(this._size, this.maxZoom, { max3DTextureSize, levelBudgetBytes });
+        this._channels = assets.map((asset, i) => ({
+            name: asset.channel,
+            href: asset.href,
+            range: asset['mudm:range'],
+            shard: asset.media_type === SHARD_MEDIA_TYPE,
+            window: asset['mudm:window'],
+            visible: eager && i === 0,
+            tint: [...PALETTE[(paletteOffset + i) % PALETTE.length]],
+            opacity: 1,
+        }));
+        this._place(matrix);
+        if (!eager) return;
+        try {
+            await this.loadTexture(first.channel);   // zoom 0 now; the chosen level follows in the background
+        } catch (err) {
+            if (token === this._token) this.dispose();
+            throw err;
+        }
+    }
+
+    /** The loaded volume's channels in asset order (copies): [{name, visible, tint, opacity}]. */
+    get channels() {
+        return this._channels.map(c => ({ name: c.name, visible: c.visible, tint: [...c.tint], opacity: c.opacity }));
+    }
+
+    /**
+     * Record a channel's visible flag. The VolumeSet's call: it owns the slots that draw the
+     * visible channels and keeps this flag in step with them. Returns false for an unknown name.
+     * @param {string} name @param {boolean} on
+     */
+    markVisible(name, on) {
+        const ch = this._channel(name);
+        if (!ch) return false;
+        ch.visible = !!on;
+        return true;
+    }
+
+    /** @param {string} name @param {number[]} rgb - [r, g, b], each 0..1 */
+    setChannelTint(name, rgb) {
+        const ch = this._channel(name);
+        if (!ch) return;
+        ch.tint = [rgb[0], rgb[1], rgb[2]];
+        this.onChange?.();
+    }
+
+    /** @param {string} name @param {number} o - 0..1 */
+    setChannelOpacity(name, o) {
+        const ch = this._channel(name);
+        if (!ch) return;
+        ch.opacity = o;
+        this.onChange?.();
+    }
+
+    /** The channel's texture once its zoom 0 is in (later its chosen level), else null. */
+    texture(name) {
+        return this._textures.get(name) ?? null;
+    }
+
+    /**
+     * Set the fetch threshold (skipBelow). A level assembled from now on fetches the bricks whose max
+     * is at least max(1, value). A threshold that rises changes nothing loaded; one that falls refills
+     * every channel whose assembled level skipped bricks that now reach it (_refill). A channel whose
+     * level is still being assembled (the assembly keeps the threshold it started with) or refilled
+     * gets its refill chained after that work, which then fetches what the threshold of that moment
+     * needs. A channel with only its preview, or none, needs nothing: its assembly reads the value.
+     * @param {number} value - 0..255 (the set passes 256 when nothing can show)
+     */
+    setSkipBelow(value) {
+        this.skipBelow = value;
+        const token = this._token;
+        for (const { name } of this._channels) {
+            const running = this._assembling.get(name);
+            if (running) {
+                this._chain(name, running.then(() => (token === this._token ? this._refill(name) : undefined)));
+            } else if (this._wanted(name).length > 0) {
+                this._chain(name, this._refill(name));
+            }
+        }
+    }
+
+    // --- Levels: zoom 0 at once, then the chosen level in the background ---
+
+    /**
+     * Assemble one channel's level `zoom` from its bricks and put it in the channel's texture.
+     * Fetches the level's directory (range.bin, or the shard's), then every brick whose max is at least max(1, skipBelow), the
+     * threshold read once at the start (the others stay 0, as the empty level starts; a brick whose
+     * max is 0 is all 0), through _fetchInto. On success the level is kept for refills (_loaded:
+     * its bytes, range.bin and the bricks skipped under that threshold). Never rejects: a failure
+     * keeps the texture there was and logs one line; a dispose meanwhile drops the result.
+     * @param {string} name
+     * @param {number} zoom - 1 .. maxZoom
+     */
+    async _assembleLevel(name, zoom) {
+        const token = this._token;
+        const threshold = Math.max(1, this.skipBelow);   // read once: a later change refills after this lands
+        const ch = this._channel(name);
+        if (!ch) return;
+        try {
+            const [nx, ny, nz] = levelSize(this._size, this.maxZoom, zoom);
+            const [bx, by, bz] = this.brick;
+            const gx = Math.ceil(nx / bx);   // the level's brick grid
+            const gy = Math.ceil(ny / by);
+            const gd = Math.ceil(nz / bz);
+            const { ranges, entries } = await this._fetchDirectory(ch, zoom);
+            if (token !== this._token) return;   // disposed or replaced meanwhile: dropped
+            if (ranges.length !== 2 * gx * gy * gd) throw new Error(`range.bin for zoom ${zoom} has the wrong size`);
+            const todo = [];      // [x, y, d] of the bricks to fetch
+            const skipped = [];   // the indices of the bricks not fetched
+            for (let d = 0; d < gd; d++) {
+                for (let y = 0; y < gy; y++) {
+                    for (let x = 0; x < gx; x++) {
+                        // Brick index (d * gy + y) * gx + x; its max is the second of its two bytes.
+                        const index = (d * gy + y) * gx + x;
+                        if (ranges[2 * index + 1] >= threshold) todo.push([x, y, d]);
+                        else skipped.push(index);
+                    }
+                }
+            }
+            const out = new Uint8Array(nx * ny * nz);   // a brick not fetched stays 0
+            await this._fetchInto(ch, zoom, todo, out, token, entries);
+            if (token !== this._token) return;   // disposed or replaced meanwhile: dropped
+            this._setLevel(name, zoom, out);
+            this._loaded.set(name, { zoom, bytes: out, ranges, entries, skipped });   // out is the texture's own array
+            this.onChange?.();
+        } catch (err) {
+            if (token === this._token) console.error(`[VolumeLayer] level ${zoom} of ${name} failed: ${err?.message ?? err}`);
+        }
+    }
+
+    /**
+     * Fetch the bricks of the channel's assembled level that were skipped and now reach the
+     * threshold (_wanted) into that level's own array, in place (each brick's region is 0 until
+     * then), re-upload the texture (needsUpdate), drop them from the skipped list, log their count
+     * and call onChange. Runs after any other work on the level (setSkipBelow chains it), and
+     * fetches only what the threshold of the moment it starts needs. Never rejects: a failure logs
+     * one line and leaves the level as it was (the texture is not re-uploaded and every brick stays
+     * on the skipped list, so a later refill fetches them again); a dispose meanwhile drops the result.
+     * @param {string} name
+     */
+    async _refill(name) {
+        const token = this._token;
+        const ch = this._channel(name);
+        const level = this._loaded.get(name);
+        const wanted = this._wanted(name);
+        if (!ch || !level || wanted.length === 0) return;
+        try {
+            const [nx, ny] = levelSize(this._size, this.maxZoom, level.zoom);
+            const gx = Math.ceil(nx / this.brick[0]);   // the level's brick grid, as the assembly had it
+            const gy = Math.ceil(ny / this.brick[1]);
+            // Brick index (d * gy + y) * gx + x back to [x, y, d].
+            const bricks = wanted.map(index => [index % gx, Math.floor(index / gx) % gy, Math.floor(index / (gx * gy))]);
+            await this._fetchInto(ch, level.zoom, bricks, level.bytes, token, level.entries);
+            if (token !== this._token) return;   // disposed or replaced meanwhile: dropped
+            const fetched = new Set(wanted);
+            level.skipped = level.skipped.filter(index => !fetched.has(index));
+            this._textures.get(name).needsUpdate = true;   // level.bytes is its array: upload it again
+            this._occupancy.delete(name);                  // its cell maxima changed with the bytes
+            console.info(`[VolumeLayer] ${name}: ${wanted.length} bricks refilled`);
+            this.onChange?.();
+        } catch (err) {
+            if (token === this._token) console.error(`[VolumeLayer] refill of ${name} failed: ${err?.message ?? err}`);
+        }
+    }
+
+    /**
+     * The channel's texture: cached, or its zoom 0 fetched once (callers during the fetch share
+     * it); when the chosen level is finer, it is then assembled in the background and replaces this
+     * texture when it lands. Resolves null for an unknown name, or when the volume was disposed or
+     * replaced meanwhile; a failed zoom-0 fetch rejects (a later call tries again).
+     * @param {string} name
+     * @returns {Promise<THREE.Data3DTexture|null>}
+     */
+    loadTexture(name) {
+        const ch = this._channel(name);
+        if (!ch) return Promise.resolve(null);
+        const cached = this._textures.get(name);
+        if (cached) return Promise.resolve(cached);
+        let pending = this._pending.get(name);
+        if (!pending) {
+            const token = this._token;
+            const dims = levelSize(this._size, this.maxZoom, 0);   // zoom 0 is one brick: its extent is the level
+            const first = ch.shard
+                ? this._fetchDirectory(ch, 0).then(async ({ entries }) => {   // a shard: its directory, then the one brick by range
+                    const out = new Uint8Array(dims[0] * dims[1] * dims[2]);
+                    await this._fetchInto(ch, 0, [[0, 0, 0]], out, token, entries);
+                    return out;
+                })
+                : this._fetchBrick(ch, 0, [0, 0, 0], dims);
+            pending = first.then(
+                bytes => {
+                    if (token !== this._token) return null;   // disposed or replaced meanwhile: dropped
+                    this._pending.delete(name);
+                    const texture = this._setLevel(name, 0, bytes);
+                    // Not awaited; never rejects. Kept as the channel's work in flight: a refill chains after it.
+                    if (this.zoom > 0) this._chain(name, this._assembleLevel(name, this.zoom));
+                    return texture;
+                },
+                err => {
+                    if (token === this._token) this._pending.delete(name);   // a later enable tries again
+                    throw err;
+                },
+            );
+            this._pending.set(name, pending);
+        }
+        return pending;
+    }
+
+    /**
+     * [nx, ny, nz] of the level in the channel's texture (zoom 0 while the preview shows, then the
+     * chosen level); zoom 0's for a channel with no texture yet; null when none is loaded.
+     * @param {string} name
+     */
+    dimsOf(name) {
+        if (!this._size) return null;
+        return levelSize(this._size, this.maxZoom, this._levels.get(name) ?? 0);
+    }
+
+    /**
+     * Voxel index of the level in the channel's texture to world (levelMatrix), a new matrix;
+     * zoom 0's for a channel with no texture yet; null when none is loaded.
+     * @param {string} name
+     */
+    affineOf(name) {
+        if (!this._affine) return null;
+        return levelMatrix(this._affine, this.maxZoom - (this._levels.get(name) ?? 0));
+    }
+
+    /**
+     * The occupancy of the level in the channel's texture, for the set's empty-space skipping: the
+     * maximum of each OCC_CELL-voxel cell of its bytes (cellMaxima: grid [gx, gy, gd], cell [c, c, c]
+     * in that level's index units, max a Uint8Array x fastest, then y, then d), computed once per
+     * texture and again after a refill changed the bytes. Null when the channel has no texture.
+     * @param {string} name
+     * @returns {{grid: number[], cell: number[], max: Uint8Array}|null}
+     */
+    occupancyOf(name) {
+        const texture = this._textures.get(name);
+        if (!texture) return null;
+        const cached = this._occupancy.get(name);
+        if (cached && cached.texture === texture) return cached.occ;
+        const occ = cellMaxima(texture.image.data, this.dimsOf(name), OCC_CELL);
+        this._occupancy.set(name, { texture, occ });
+        return occ;
+    }
+
+    /** [nx, ny, nz] at full resolution (a copy), or null when none is loaded. */
+    get size() {
+        return this._size ? [...this._size] : null;
+    }
+
+    /** Voxel index (column, row, slice) at full resolution to world, as a copy; null when none is loaded. */
+    get affine() {
+        return this._affine ? this._affine.clone() : null;
+    }
+
+    /** World-space box of the volume (every level covers it), or null when none is loaded. */
+    get box3() {
+        return this._box3 ? this._box3.clone() : null;
+    }
+
+    /** Free every channel texture and forget the volume (skipBelow stays). The layer can load again. */
+    dispose() {
+        this._token++;
+        for (const texture of this._textures.values()) texture.dispose();
+        this._textures.clear();
+        this._levels.clear();
+        this._pending.clear();   // their fetches, and any level being assembled or refilled, see the new token and drop their bytes
+        this._loaded.clear();
+        this._assembling.clear();
+        this._occupancy.clear();
+        this._channels = [];
+        this._size = null;
+        this._base = null;
+        this._affine = null;
+        this._box3 = null;
+        this.maxZoom = 0;
+        this.brick = null;
+        this.zoom = 0;
+    }
+
+    // --- Internals ---
+
+    _channel(name) {
+        return this._channels.find(c => c.name === name) ?? null;
+    }
+
+    /** Record `promise` as the channel's latest work in flight; the entry goes when it settles, unless later work replaced it. */
+    _chain(name, promise) {
+        this._assembling.set(name, promise);
+        const settled = () => {
+            if (this._assembling.get(name) === promise) this._assembling.delete(name);
+        };
+        promise.then(settled, settled);
+    }
+
+    /** The indices of the bricks the channel's assembled level skipped whose max is now at least max(1, skipBelow); none without one. */
+    _wanted(name) {
+        const level = this._loaded.get(name);
+        if (!level) return [];
+        const threshold = Math.max(1, this.skipBelow);
+        return level.skipped.filter(index => level.ranges[2 * index + 1] >= threshold);
+    }
+
+    /**
+     * Fetch the bricks `bricks` ([x, y, d] each) of level `zoom` and copy each into `out`, that
+     * level's voxels (column fastest, then row, then slice): IN_FLIGHT workers each take the next
+     * brick, decode it, check its length against its cropped extent and copy it row by row. Stops
+     * taking bricks when the token is no longer `token` (a dispose; the caller checks it after).
+     * Rejects with the first worker's failure, once every worker has stopped (the others stop after the brick
+     * they have in flight), so nothing writes into `out` after it settles.
+     * With `entries` (a shard's directory) the bricks, in directory order, are grouped into runs and
+     * each worker takes the next run: one ranged fetch, its bytes cut per brick.
+     */
+    async _fetchInto(ch, zoom, bricks, out, token, entries = null) {
+        const [nx, ny, nz] = levelSize(this._size, this.maxZoom, zoom);
+        const [bx, by, bz] = this.brick;
+        const gx = Math.ceil(nx / bx);
+        const gy = Math.ceil(ny / by);
+        const place = (x, y, d, bytes, [ex, ey, ed]) => {
+            const x0 = x * bx, y0 = y * by, d0 = d * bz;   // the brick's first voxel in the level
+            // Brick row (j, k) is ex voxels at (k * ey + j) * ex; in the level it starts at
+            // voxel (x0, y0 + j, d0 + k), offset ((d0 + k) * ny + (y0 + j)) * nx + x0.
+            for (let k = 0; k < ed; k++) {
+                for (let j = 0; j < ey; j++) {
+                    const from = (k * ey + j) * ex;
+                    out.set(bytes.subarray(from, from + ex), ((d0 + k) * ny + (y0 + j)) * nx + x0);
+                }
+            }
+        };
+        const extentOf = (x, y, d) => [
+            Math.min(x * bx + bx, nx) - x * bx,   // its extent, cropped at the edges
+            Math.min(y * by + by, ny) - y * by,
+            Math.min(d * bz + bz, nz) - d * bz,
+        ];
+        let next = 0;   // the next entry of the work list a worker takes
+        let work;       // bricks, or (with entries) the runs of bricks
+        let doOne;
+        if (entries) {
+            work = this._runs(bricks, entries, gx, gy);
+            doOne = async (run) => {
+                const first = entries[run[0].index], last = entries[run[run.length - 1].index];
+                const start = first.offset, end = last.offset + last.length - 1;
+                const resp = await fetch(new URL(fillTemplate(ch.href, zoom), this._base), { headers: { Range: `bytes=${start}-${end}` } });
+                if (resp.status !== 206) throw new Error(resp.ok ? 'range requests not supported' : `shard ${zoom} not found`);
+                const buffer = new Uint8Array(await resp.arrayBuffer());
+                if (buffer.length < end - start + 1) throw new Error(`shard ${zoom} truncated`);
+                for (const { x, y, d, index } of run) {
+                    const { offset, length } = entries[index];
+                    const slice = buffer.subarray(offset - start, offset - start + length);
+                    const raw = await new Response(new Blob([slice]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+                    const extent = extentOf(x, y, d);
+                    const bytes = new Uint8Array(raw);
+                    if (bytes.length !== extent[0] * extent[1] * extent[2]) throw new Error(`brick ${zoom}/${x}/${y}/${d} has the wrong size`);
+                    place(x, y, d, bytes, extent);
+                }
+            };
+        } else {
+            work = bricks;
+            doOne = async ([x, y, d]) => {
+                const extent = extentOf(x, y, d);
+                place(x, y, d, await this._fetchBrick(ch, zoom, [x, y, d], extent), extent);
+            };
+        }
+        const worker = async () => {
+            while (next < work.length && token === this._token) {
+                try {
+                    await doOne(work[next++]);
+                } catch (err) {
+                    next = work.length;   // the other workers stop after the item they have in flight
+                    throw err;
+                }
+            }
+        };
+        const results = await Promise.allSettled(Array.from({ length: Math.min(IN_FLIGHT, work.length) }, () => worker()));
+        const failed = results.find(r => r.status === 'rejected');
+        if (failed) throw failed.reason;
+    }
+
+    /**
+     * Group the wanted bricks (in directory order) into runs of [{x, y, d, index}]: a run extends
+     * while the bytes skipped between consecutive wanted bricks stay at or under SKIP_FETCH_BYTES and
+     * the run's span at or under RUN_BYTES; zero-length bricks (not stored: all zero) are left out.
+     */
+    _runs(bricks, entries, gx, gy) {
+        const runs = [];
+        let run = null, start = 0, end = 0;
+        for (const [x, y, d] of bricks) {
+            const index = (d * gy + y) * gx + x;
+            const { offset, length } = entries[index];
+            if (length === 0) continue;
+            if (run && offset - end <= SKIP_FETCH_BYTES && offset + length - start <= RUN_BYTES) {
+                run.push({ x, y, d, index });
+            } else {
+                run = [{ x, y, d, index }];
+                runs.push(run);
+                start = offset;
+            }
+            end = offset + length;
+        }
+        return runs;
+    }
+
+    /**
+     * One channel's level directory: {ranges, entries}. Bricks: the level's range.bin (two bytes per
+     * brick, min then max) and entries null. Shard: the first bytes of `<z>.shard` by a ranged fetch
+     * (24 + 14 n of them, n the level's brick count), checked for magic and grid; ranges holds each
+     * entry's min and max as range.bin gives them, entries each one's {offset, length}.
+     */
+    async _fetchDirectory(ch, zoom) {
+        if (!ch.shard) {
+            if (!ch.range) throw new Error(`range.bin not found for zoom ${zoom}`);
+            const resp = await fetch(new URL(fillTemplate(ch.range, zoom), this._base));
+            if (!resp.ok) throw new Error(`range.bin not found for zoom ${zoom}`);
+            return { ranges: new Uint8Array(await resp.arrayBuffer()), entries: null };
+        }
+        const [nx, ny, nz] = levelSize(this._size, this.maxZoom, zoom);
+        const [gx, gy, gd] = [Math.ceil(nx / this.brick[0]), Math.ceil(ny / this.brick[1]), Math.ceil(nz / this.brick[2])];
+        const n = gx * gy * gd;
+        const resp = await fetch(new URL(fillTemplate(ch.href, zoom), this._base), { headers: { Range: `bytes=0-${24 + 14 * n - 1}` } });
+        if (resp.status !== 206) throw new Error(resp.ok ? 'range requests not supported' : `shard ${zoom} not found`);
+        const buffer = await resp.arrayBuffer();
+        if (buffer.byteLength < SHARD_HEADER_BYTES + SHARD_ENTRY_BYTES * n) throw new Error(`shard ${zoom} truncated`);
+        const view = new DataView(buffer);
+        let magic = '';
+        for (let i = 0; i < 8; i++) magic += String.fromCharCode(view.getUint8(i));
+        if (magic !== SHARD_MAGIC || view.getUint8(8) !== 1) throw new Error(`shard ${zoom} is not a shard`);
+        if (view.getUint32(12, true) !== gx || view.getUint32(16, true) !== gy || view.getUint32(20, true) !== gd) {
+            throw new Error(`shard ${zoom} has the wrong grid`);
+        }
+        const ranges = new Uint8Array(2 * n);
+        const entries = new Array(n);
+        for (let i = 0; i < n; i++) {
+            const at = SHARD_HEADER_BYTES + SHARD_ENTRY_BYTES * i;
+            entries[i] = { offset: Number(view.getBigUint64(at, true)), length: view.getUint32(at + 8, true) };
+            ranges[2 * i] = view.getUint8(at + 12);
+            ranges[2 * i + 1] = view.getUint8(at + 13);
+        }
+        return { ranges, entries };
+    }
+
+    /** Fetch one gzipped brick and check its length against its extent [ex, ey, ed]. */
+    async _fetchBrick(ch, zoom, [x, y, d], [ex, ey, ed]) {
+        const where = `${zoom}/${x}/${y}/${d}`;
+        const resp = await fetch(new URL(fillTemplate(ch.href, zoom, [x, y, d]), this._base));
+        if (!resp.ok) throw new Error(`brick ${where} not found`);
+        const buffer = await new Response(resp.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        if (bytes.length !== ex * ey * ed) throw new Error(`brick ${where} has the wrong size`);
+        return bytes;
+    }
+
+    /**
+     * Put a level's bytes in the channel's texture (the one it replaces is freed, and any level kept
+     * for refills with it; the assembly keeps its own after) and log the level.
+     */
+    _setLevel(name, zoom, bytes) {
+        const texture = this._makeTexture(bytes, levelSize(this._size, this.maxZoom, zoom));
+        this._loaded.delete(name);
+        this._occupancy.delete(name);
+        this._textures.get(name)?.dispose();
+        this._textures.set(name, texture);
+        this._levels.set(name, zoom);
+        console.info(`[VolumeLayer] ${name}: zoom ${zoom} of ${this.maxZoom}`);
+        return texture;
+    }
+
+    _makeTexture(bytes, [nx, ny, nz]) {
+        const texture = new THREE.Data3DTexture(bytes, nx, ny, nz);
+        texture.format = THREE.RedFormat;
+        texture.type = THREE.UnsignedByteType;
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.unpackAlignment = 1;
+        texture.needsUpdate = true;
+        return texture;
+    }
+
+    /** The full-resolution matrix (row-major, as Matrix4.set takes it) and the world box. */
+    _place(matrix) {
+        const [nx, ny, nz] = this._size;
+        this._affine = new THREE.Matrix4().set(...matrix.flat());
+        // Voxel-index space (see the header): the box spans -0.5 .. n - 0.5 on each axis.
+        this._box3 = new THREE.Box3(
+            new THREE.Vector3(-0.5, -0.5, -0.5),
+            new THREE.Vector3(nx - 0.5, ny - 0.5, nz - 0.5),
+        ).applyMatrix4(this._affine);
+    }
+}

@@ -214,7 +214,7 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   const _ovFloor = Math.max(3, (((metadata.vectors.layers || []).find(function(l){ return l.id === _layer; }) || {}).min_zoom) || 0);
   const _ovMinZoom = Math.min(maxZoom, _ovFloor);
   window._cellExprGrid = L.vectorGrid.protobuf(
-    _vectorUrl(datasetId, metadata),
+    _vectorTemplate(_vectorUrl(datasetId, metadata)),
     // getFeatureId populates tile._features so the join-by-cell_id recolor can repaint.
     { vectorTileLayerStyles: _styles, interactive:false, rendererFactory: L.canvas.tile, maxZoom: maxZoom, minZoom: _ovMinZoom, bounds: imageBounds,
       getFeatureId: function(f){ return (f.properties && f.properties.cell_id != null) ? 'ce_' + f.properties.cell_id : null; } }
@@ -322,6 +322,8 @@ function _realLayers(m){
 // viewer2d/js/main.js
 import { LayerPanel } from "./LayerPanel.js";
 import { InfoPanel } from "./InfoPanel.js";
+import { PropertiesPanel } from "./PropertiesPanel.js";
+import { matchingIds } from "./FeatureGroup.js";
 import { loadDescriptor } from "./descriptor.js";
 import { TileLoadCounter } from "./TileLoadCounter.mjs";
 import { LoadingIndicator } from "./LoadingIndicator.js";
@@ -334,6 +336,7 @@ let hiddenLayers = new Set();
 let hoveredFeatureId = null;
 let geneColorMap = null;  // { gene_name → hex color }
 let currentDatasetId = null;
+let datasetLoad = 0;  // bumped by every loadDataset: a load whose token is no longer the latest drops its results
 
 // --- Tile-loading indicator (non-blocking) ---
 const _tileCounter = new TileLoadCounter();
@@ -400,6 +403,58 @@ function _vectorUrl(id, m) {
     var p = (m && m.vectors && m.vectors.path) || 'vectors/{z}/{x}/{y}.pbf';
     return `${BASE_URL}/tiles2d/${id}/` + (p.indexOf('{d}') >= 0 ? p.replace('{d}', _sliceTok()) : p);
 }
+// --- PMTiles archives: a tile pyramid packed in one file, read by HTTP byte ranges (vendored `pmtiles` reader).
+function _isArchive(url) { return /\.pmtiles(\?|$)/.test(url); }
+const _archives = new Map();
+function _archiveFor(url) {
+    let a = _archives.get(url);
+    if (!a) { a = new pmtiles.PMTiles(url); _archives.set(url, a); }
+    return a;
+}
+// Raster layers: an archive URL gets the reader's layer, anything else a plain tile-template layer.
+function _rasterLayerFor(url, opts) {
+    const layer = _isArchive(url) ? pmtiles.leafletRasterLayer(_archiveFor(url), opts) : L.tileLayer(url, opts);
+    if (_isArchive(url)) {
+        // The vendored layer calls `done` before the image has loaded; Leaflet's `load` (which the stack swap waits for) must follow the pixels.
+        const make = layer.createTile;
+        layer.createTile = function (coords, done) {
+            return make.call(this, coords, function (err, el) {
+                if (err || !el || !el.src || el.complete) return done(err, el);
+                el.addEventListener('load', function () { done(undefined, el); }, { once: true });
+                el.addEventListener('error', function () { done(undefined, el); }, { once: true });
+            });
+        };
+    }
+    layer._mudmUrl = url;
+    return layer;
+}
+// Vector layers: the bundled VectorGrid fetches `{z}/{x}/{y}` templates with the global fetch, so a
+// `pmtiles://<archive>/{z}/{x}/{y}` template is answered here from the archive; other URLs pass untouched.
+const PMTILES_SCHEME = 'pmtiles://';
+function _installArchiveFetch() {
+    if (window._mudmArchiveFetch) return;
+    window._mudmArchiveFetch = true;
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async function (input, init) {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!url.startsWith(PMTILES_SCHEME)) return realFetch(input, init);
+        const parts = url.slice(PMTILES_SCHEME.length).split('/');
+        const tail = parts.splice(-3);
+        const zxy = tail.map(function (t) { return /^\d+$/.test(t) ? parseInt(t, 10) : NaN; });
+        if (tail.length < 3 || zxy.some(Number.isNaN)) return new Response(null, { status: 404 });
+        let result;
+        try {
+            result = await _archiveFor(parts.join('/')).getZxy(zxy[0], zxy[1], zxy[2]);
+        } catch (e) {
+            console.warn('PMTiles archive unreadable:', e);
+            return new Response(null, { status: 404 });
+        }
+        if (!result) return new Response(null, { status: 404 });
+        return new Response(result.data, { status: 200, headers: { 'Content-Type': 'application/x-protobuf' } });
+    };
+}
+_installArchiveFetch();
+function _vectorTemplate(url) { return _isArchive(url) ? PMTILES_SCHEME + url + '/{z}/{x}/{y}' : url; }
 // --- Stack channels: every checked channel is its own tile layer in its own pane, tinted by an SVG colour
 // matrix and screen-blended over the others, so several channels read as one additive overlay.
 const _TINTS = ['#ffffff', '#00ffff', '#ff00ff', '#ffff00', '#00ff00', '#ff0000', '#0000ff'];  // white, then the palette
@@ -463,7 +518,7 @@ function _applyTint(i) {
 }
 function _chUrl(i, z) { return _rasterUrl(_stack.id, _stack.m, i, z); }
 function _chNew(i) {
-    const l = L.tileLayer(_chUrl(i), L.extend({}, _rasterOpts,
+    const l = _rasterLayerFor(_chUrl(i), L.extend({}, _rasterOpts,
         { pane: _chPaneName(i), opacity: _chans[i].opacity / 100, className: 'ch-layer' }));
     _wireTileCounting(l);
     return l;
@@ -529,7 +584,7 @@ function _landIfReady() { if (_pending && _pending.waiting.size === 0) _land(); 
 function _swapStack() {
     _dropPending();
     const todo = [];
-    _chans.forEach(function (c, i) { if (c.on && c.layer && c.layer._url !== _chUrl(i)) todo.push(i); });
+    _chans.forEach(function (c, i) { if (c.on && c.layer && c.layer._mudmUrl !== _chUrl(i)) todo.push(i); });
     if (!todo.length) { _prefetch(); return; }  // stepped back to the slice on show: restore its neighbours
     const p = { layers: new Map(), waiting: new Set(todo), timer: null };
     _pending = p;
@@ -567,7 +622,7 @@ function _prefetch() {
     }
     // Keep the layers still wanted (no second request for a tile on its way), drop the rest, add the new ones.
     const kept = _prefetched.filter(function (l) {
-        if (want.indexOf(l._url) >= 0) return true;
+        if (want.indexOf(l._mudmUrl) >= 0) return true;
         map.removeLayer(l);
         return false;
     });
@@ -576,8 +631,8 @@ function _prefetch() {
         pane.style.display = 'none';  // its tiles still load; they are just never drawn
     }
     want.forEach(function (u) {
-        if (kept.some(function (l) { return l._url === u; })) return;
-        const l = L.tileLayer(u, L.extend({}, _rasterOpts, { pane: 'ch-prefetch' }));
+        if (kept.some(function (l) { return l._mudmUrl === u; })) return;
+        const l = _rasterLayerFor(u, L.extend({}, _rasterOpts, { pane: 'ch-prefetch' }));
         l.addTo(map);
         kept.push(l);
     });
@@ -649,8 +704,8 @@ function _init25DControls(m, map, id) {
         // must still never point the current layers at this dataset's tiles.
         if (id !== currentDatasetId) return;
         _swapStack();
-        if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorUrl(id, m));
-        if (window._cellExprGrid && window._cellExprGrid.setUrl) window._cellExprGrid.setUrl(_vectorUrl(id, m));
+        if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorTemplate(_vectorUrl(id, m)));
+        if (window._cellExprGrid && window._cellExprGrid.setUrl) window._cellExprGrid.setUrl(_vectorTemplate(_vectorUrl(id, m)));
     };
     var ctrl = L.control({ position: 'topleft' });   // topleft (under zoom); bottomleft is the InfoPanel
     ctrl.onAdd = function () {
@@ -671,8 +726,36 @@ function _init25DControls(m, map, id) {
     _zCtrl = ctrl;
     // setupVectorLayer built the grid before the mid-stack slice was chosen; it shows nothing yet, so setUrl
     // costs no flicker here. The default channel's layer is created at that slice directly.
-    if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorUrl(id, m));
+    if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorTemplate(_vectorUrl(id, m)));
     _chShow(first);
+}
+// Cursor readout (bottom right): column and row at full resolution, millimetres and, for a stack, the slice.
+// Display only. One at a time; the handler goes with the control so it never reads another dataset's scale.
+let _readoutCtrl = null;
+let _readoutHandler = null;
+function _setupReadout(m, map, rasterMaxZoom, umPerPx) {
+    if (_readoutHandler) { map.off('mousemove', _readoutHandler); _readoutHandler = null; }
+    if (_readoutCtrl) { map.removeControl(_readoutCtrl); _readoutCtrl = null; }
+    var ctrl = L.control({ position: 'bottomright' });
+    var box = null;
+    ctrl.onAdd = function () {
+        box = L.DomUtil.create('div', 'coord-readout');
+        box.id = 'coord-readout';
+        box.style.cssText = 'background:rgba(0,0,0,0.65);color:#fff;padding:6px 8px;border-radius:4px;font:12px sans-serif;';
+        box.textContent = '\u2014';
+        return box;
+    };
+    ctrl.addTo(map);
+    _readoutCtrl = ctrl;
+    var stack = !!(m.depth && m.depth.slice_count > 1);
+    _readoutHandler = function (e) {
+        var p = map.project(e.latlng, rasterMaxZoom);
+        var t = Math.floor(p.x) + ', ' + Math.floor(p.y) + ' px \u00b7 ' +
+            (p.x * umPerPx / 1000).toFixed(2) + ', ' + (p.y * umPerPx / 1000).toFixed(2) + ' mm';
+        if (stack) t += ' \u00b7 slice ' + window.__curZ;
+        box.textContent = t;
+    };
+    map.on('mousemove', _readoutHandler);
 }
 // One control row per channel: checkbox, colour swatch (click to cycle the colours), name and opacity slider.
 function _chRow(r, i) {
@@ -744,11 +827,17 @@ async function loadDatasets() {
 async function loadDataset(datasetId) {
     if (datasetId === currentDatasetId) return;  // ignore duplicate re-selects (deep-link shim's 'change')
     currentDatasetId = datasetId;
+    const load = ++datasetLoad;
+    PropertiesPanel.clear();  // hidden and emptied on every switch, before the next descriptor is awaited
     _resetLoading();  // new dataset → drop any stale in-flight tallies
     // Consume the muDM TileModel (tilejson.json); metadata.json is a transition fallback. `vm.meta` is
     // the metadata-shaped view the raster/2.5D/facet machinery reads — one descriptor, one fetch.
     const vm = await loadDescriptor(BASE_URL, datasetId);
+    // The user switched datasets while this descriptor loaded (A -> B, or A -> B -> A): drop it, so the panel and
+    // the layers never show a dataset that is no longer selected; the latest load does the work.
+    if (load !== datasetLoad) return;
     metadata = vm.meta;
+    if (metadata.properties) PropertiesPanel.show(metadata.properties);
 
     if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
     _dropStack();  // the previous stack's channel layers, loading or fading out included, must not stay
@@ -758,6 +847,7 @@ async function loadDataset(datasetId) {
     _resetLoading();
     hiddenLayers.clear();
     hoveredFeatureId = null;
+    hoveredLineIds = [];
 
     // Load gene colormap if available
     geneColorMap = null;
@@ -775,6 +865,7 @@ async function loadDataset(datasetId) {
             geneColorMap._categories = cm.categories;
         }
     } catch (_) {}
+    if (load !== datasetLoad) return;  // switched again while the colormap loaded
 
     const umPerPx = metadata.um_per_px;
     const [imgW, imgH] = _rasterOf(metadata).image_size_px;
@@ -807,7 +898,7 @@ async function loadDataset(datasetId) {
     };
     // A stack gets one layer per checked channel from _init25DControls, once its zoom and slice are set.
     if (!_isStack(metadata)) {
-        rasterLayer = L.tileLayer(_rasterUrl(datasetId, metadata), _rasterOpts);
+        rasterLayer = _rasterLayerFor(_rasterUrl(datasetId, metadata), _rasterOpts);
         _wireTileCounting(rasterLayer);
         rasterLayer.addTo(map);
     }
@@ -830,6 +921,7 @@ async function loadDataset(datasetId) {
     }
     LayerPanel.init(metadata, _rasterHandle, vectorGridLayer, hiddenLayers, datasetId);
     _init25DControls(metadata, map, datasetId);
+    _setupReadout(metadata, map, rasterMaxZoom, umPerPx);
     _setupCellExpressionLayer(datasetId, imageBounds, vectorMaxZoom);  // facet-store join overlay + toggle
     _updateZoomUI();  // initialize the zoom readout + per-layer badges for the freshly-built panel
 }
@@ -931,7 +1023,7 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
     const gridMinZoom = Math.min(...metadata.vectors.layers.map((l) => l.min_zoom || 0));
 
     vectorGridLayer = L.vectorGrid.protobuf(
-        _vectorUrl(datasetId, metadata),
+        _vectorTemplate(_vectorUrl(datasetId, metadata)),
         {
             vectorTileLayerStyles: styles,
             interactive: true,
@@ -980,6 +1072,10 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
                 interactive: true,
             });
         }
+        // Whole-feature line highlight: every part sharing the feature_id lights up together
+        if (def.type === "line" && props.feature_id != null) {
+            highlightLineFeature(def, props);
+        }
     });
 
     vectorGridLayer.on("mouseout", () => {
@@ -988,6 +1084,7 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
             vectorGridLayer.resetFeatureStyle(hoveredFeatureId);
             hoveredFeatureId = null;
         }
+        unhighlightLineFeature();
     });
 
     vectorGridLayer.on("click", (e) => {
@@ -1000,7 +1097,39 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
     vectorGridLayer.addTo(map);
 }
 
+// Whole-feature line hover. Line parts have unique renderer ids (VectorGrid keeps one entry per id), so the
+// parts of one feature are found by walking the loaded tiles' features and matching layer_type + feature_id.
+let hoveredLineIds = [];
+function highlightLineFeature(def, props) {
+    unhighlightLineFeature();
+    const idToProps = {};
+    const vts = vectorGridLayer._vectorTiles || {};
+    for (const k in vts) {
+        const fs = vts[k]._features || {};
+        for (const id in fs) idToProps[id] = fs[id].feature && fs[id].feature.properties;
+    }
+    hoveredLineIds = matchingIds(idToProps, props.layer_type, props.feature_id);
+    for (const id of hoveredLineIds) {
+        vectorGridLayer.setFeatureStyle(id, {
+            weight: 4, opacity: 1, color: def.color, fill: false, interactive: true,
+        });
+    }
+}
+function unhighlightLineFeature() {
+    if (vectorGridLayer) for (const id of hoveredLineIds) vectorGridLayer.resetFeatureStyle(id);
+    hoveredLineIds = [];
+}
+
 function getLayerStyle(layerDef) {
+    if (layerDef.type === "line") {
+        return {
+            weight: 2,
+            color: layerDef.color,
+            opacity: 0.9,
+            fill: false,
+            interactive: true,
+        };
+    }
     if (layerDef.type === "polygon") {
         return {
             weight: 1,

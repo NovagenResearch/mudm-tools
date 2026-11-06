@@ -9,11 +9,14 @@ import * as THREE from 'three';
 export class SlicePlanePanel {
     /**
      * @param {HTMLElement} container  DOM element to render controls into
-     * @param {{renderer: THREE.WebGLRenderer, scene: THREE.Scene}} opts
+     * @param {{renderer: THREE.WebGLRenderer, scene: THREE.Scene, onChange?: function(): void}} opts
+     *   onChange: called after every plane update (toggle, axis, position, flip, new bounds), for
+     *   layers that clip themselves instead of through renderer.clippingPlanes.
      */
-    constructor(container, { renderer, scene }) {
+    constructor(container, { renderer, scene, onChange = null }) {
         this.renderer = renderer;
         this.scene = scene;
+        this.onChange = onChange;
 
         // Enable local clipping on renderer
         this.renderer.localClippingEnabled = true;
@@ -251,5 +254,7 @@ export class SlicePlanePanel {
             this.helperMesh.rotation.copy(helperRotation);
             this.helperMesh.scale.set(helperSize[0], helperSize[1], 1);
         }
+
+        this.onChange?.();
     }
 }

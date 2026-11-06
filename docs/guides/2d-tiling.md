@@ -542,6 +542,31 @@ rows = read_parquet("output_dir/", zoom=3, tile_x=2, tile_y=5)
 
 ---
 
+## Single-file packaging (PMTiles)
+
+A 2D pyramid is normally one file per tile (`raster/{z}/{x}/{y}.jpg`, `vectors/{z}/{x}/{y}.pbf`). A gigapixel image is hundreds of thousands of files, which is slow to copy, sync and list on object storage. A [PMTiles](https://github.com/protomaps/PMTiles) v3 archive holds the same tiles in one file that a client reads by HTTP byte ranges. Each tile inside is exactly the file that was in the tree, and unpacking restores an identical tree. Both layouts stay valid; a packed asset says so with `media_type: application/vnd.pmtiles` and keeps the template it replaced in `mudm:tree` (see the [TileJSON reference](../reference/tilejson.md#2d-raster-and-vector-assets)).
+
+**When it packs by default.** In `mudm-pipelines`, the slide importer packs each pyramid and `mudm_pipelines.regions.attach_vectors` packs a region layer when its raster is already packed; screenshots and scan series keep their trees, and `--archive all` or `--archive none` overrides. Stacks (one archive per slice) are supported but never the default.
+
+**Command line.**
+
+```bash
+mudm-pack --2d path/to/dataset            # trees -> raster.pmtiles, vectors.pmtiles
+mudm-pack --2d --keep-tree path/to/dataset  # keep the trees beside the archives
+mudm-pack --2d --stacks path/to/dataset     # also pack z-stacks, one archive per slice
+mudm-pack --2d --unpack path/to/dataset     # restore the trees
+```
+
+It prints `packed: <dir>`, `unpacked: <dir>` or `unchanged: <dir>` per dataset, or `failed: <dir> <ExceptionClass>` for a dataset that could not be converted (the other datasets are still processed and the exit status is 1). The same operations are `mudm_tools.tiling2d.pack_dataset`, `unpack_dataset`, and `write_archive(tree, archive, tile_type=...)` for one tree, with `read_archive_tile` and `archive_header` to read.
+
+**Disk space.** The `pmtiles` writer buffers the tile data in a temporary file in the system temporary folder (`TMPDIR`, possibly another volume than the dataset), so packing a large pyramid needs free space for about the tree plus twice the archive at its peak.
+
+**Serving.** The server must honour single HTTP byte ranges (`Range: bytes=a-b` answered with `206`); `mudm-serve` does. The tiles are stored as they were (PNG, JPEG or raw vector tile bytes, tile compression `NONE`), so the file must be served as stored bytes, never with a `Content-Encoding`.
+
+**In the viewer.** The 2D viewer recognises an asset path ending in `.pmtiles` and reads it by byte ranges through a vendored copy of the `pmtiles` JavaScript reader (`js/vendor/pmtiles.js`, BSD-3-Clause): raster archives become the base or channel tile layers, a vector archive is served to the vector layer through a `pmtiles://` template that a small `fetch` wrapper answers from the archive. Tree layouts keep working unchanged. For archives the prefetch of neighbouring slices warms the archive's header and directory, not the tiles.
+
+**Object storage.** An archive is one object: upload it as is, set a long `Cache-Control`, allow `Range` requests and expose `Content-Range`, `Content-Length` and `ETag` in the bucket's CORS rules for browser access.
+
 ## Partition maintenance utilities
 
 These operate on a Hive-partitioned Parquet pyramid (`zoom={z}/...`). All raise `FileNotFoundError` / `NotADirectoryError` on a bad path.

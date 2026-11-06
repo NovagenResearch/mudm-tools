@@ -21,6 +21,10 @@ const SSE_THRESHOLD = 300;
 const HYSTERESIS_FRAMES = 10;  // ~0.17s at 60fps
 const STALE_FRAMES = 120;      // ~2s for stale cleanup
 const SELECTION_WARN_THRESHOLD = 5000;  // warn above this many selected w/o spatial filter
+/** The media type of a 3D raster asset whose voxels are muDM bricks (read by VolumeLayer). */
+const BRICKS_MEDIA_TYPE = 'application/vnd.mudm.volume-bricks';
+/** The media type of a 3D raster asset stored as one shard file per channel and level (read by byte ranges). */
+const SHARD_MEDIA_TYPE = 'application/vnd.mudm.volume-shard';
 
 const _batchColor = new THREE.Color();        // scratch for setColorAt
 const _white = new THREE.Color(0xffffff);     // scratch brighten-target for hover highlight
@@ -75,6 +79,20 @@ export class TileManager {
         this.baseUrl = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
         /** Parsed muDM TileModel descriptor (tilejson.json / tilejson3d.json), or null until init() loads it. */
         this.descriptor = null;
+        /**
+         * Every volume bricks or shard asset of the descriptor (`role: "raster"` with the media type
+         * BRICKS_MEDIA_TYPE or SHARD_MEDIA_TYPE), in its order (the asset objects; drawn by VolumeSet in main.js). An
+         * href starting with '/' is a server path; any other is relative to baseUrl. Raster assets
+         * of other media types are left to other readers.
+         */
+        this.volumeAssets = [];
+        /** href template of the first bricks asset, or null (kept for callers that know one volume only). */
+        this.volumeAsset = null;
+        /**
+         * True when the descriptor lists a `role: "volume"` asset, the flat volume sidecar this
+         * viewer no longer reads; VolumeSet refuses it with a message naming the fix.
+         */
+        this.volumeLegacy = false;
         this.loader = new GLTFLoader();
 
         // Configure Draco decoder for KHR_draco_mesh_compression GLBs
@@ -176,33 +194,60 @@ export class TileManager {
      * @param {object|null} featuresData - already-parsed features.json document.
      *   When provided, it is reused instead of re-fetching/re-parsing (the same
      *   payload is also consumed by FeatureSelector — see main.js loadPyramid).
+     * @param {string|null} descriptorName - the pyramid entry's own descriptor file name
+     *   (its `tilejson` field); tried before the two standard names.
      */
-    async init(featuresData = null) {
+    async init(featuresData = null, descriptorName = null) {
         this.descriptor = null;   // reset per-pyramid (switchPyramid calls init); set below only when a
                                   // descriptor loads, else stays null → FeatureSelector features.json fallback
-        const tilesetResp = await fetch(this.baseUrl + 'tileset.json');
-        const tileset = await tilesetResp.json();
-        this.root = new TileNode(tileset.root, 0, null);
-        this._indexNodes(this.root);
-        this._precomputeGeoErrors();
+        this.volumeAssets = [];
+        this.volumeAsset = null;
+        this.volumeLegacy = false;
 
-        // Load the muDM TileModel (tilejson.json) for pyramid metadata; fall back to the legacy
-        // tilejson3d.json (a transition alias with identical schema) for datasets not yet regenerated.
-        // Both are the same muDM TileModel — maxzoom/meters_per_unit/id_fields/encodings ride the same keys.
-        try {
-            let tjResp = await fetch(this.baseUrl + 'tilejson.json');
-            if (!tjResp.ok) tjResp = await fetch(this.baseUrl + 'tilejson3d.json');
-            if (tjResp.ok) {
+        // Load the muDM TileModel for pyramid metadata: the name the pyramid entry gives (when it
+        // gives one), then tilejson.json, then the legacy tilejson3d.json (a transition alias with
+        // identical schema) for datasets not yet regenerated. All are the same muDM TileModel —
+        // maxzoom/meters_per_unit/id_fields/encodings/assets ride the same keys. The first that loads wins.
+        const tried = new Set();
+        for (const name of [descriptorName, 'tilejson.json', 'tilejson3d.json']) {
+            if (!name || tried.has(name)) continue;
+            tried.add(name);
+            try {
+                const tjResp = await fetch(this.baseUrl + name);
+                if (!tjResp.ok) continue;
                 const tjData = await tjResp.json();
                 this.maxZoom = tjData.maxzoom ?? this.maxZoom;
                 this.metersPerUnit = tjData.meters_per_unit ?? this.metersPerUnit;
                 this.idFields = new Set(tjData.id_fields ?? []);
                 this._encodings = tjData.encodings ?? null;
                 this.descriptor = tjData;
+                break;
+            } catch (_) {
+                // unreadable descriptor — try the next name, else fall back to features.json metadata
             }
-        } catch (_) {
-            // neither descriptor available — fall back to features.json metadata
         }
+        // The volumes declared by the descriptor (drawn by VolumeSet in main.js): its bricks assets,
+        // and whether it still lists the flat sidecar.
+        const assets = this.descriptor?.assets ?? [];
+        this.volumeAssets = assets.filter(a => a.role === 'raster' && (a.media_type === BRICKS_MEDIA_TYPE || a.media_type === SHARD_MEDIA_TYPE));
+        this.volumeAsset = this.volumeAssets[0]?.href ?? null;
+        this.volumeLegacy = assets.some(a => a.role === 'volume');
+
+        const tilesetResp = await fetch(this.baseUrl + 'tileset.json');
+        if (!tilesetResp.ok && (this.volumeAssets.length > 0 || this.volumeLegacy)) {
+            // A volume-only dataset: no mesh tiles and no features to index.
+            this.root = null;
+            this.featureIndex = {};
+            this._recalcStats();
+            this.visibleCount = 0;
+            this.zoomDistribution = '';
+            console.log('[TileManager] init: volume-only dataset, no tiles');
+            return;
+        }
+        const tileset = await tilesetResp.json();
+        this.root = new TileNode(tileset.root, 0, null);
+        this._indexNodes(this.root);
+        this._precomputeGeoErrors();
 
         let data = featuresData;
         if (!data) {
@@ -247,8 +292,9 @@ export class TileManager {
      * Switch to a different pyramid. Unloads everything and re-inits.
      * @param {string} newBaseUrl - new base URL for tiles (e.g. '/tiles/2020-11-26/3dtiles/')
      * @param {object|null} featuresData - already-parsed features.json to reuse (optional)
+     * @param {string|null} descriptorName - the pyramid entry's descriptor file name (optional)
      */
-    async switchPyramid(newBaseUrl, featuresData = null) {
+    async switchPyramid(newBaseUrl, featuresData = null, descriptorName = null) {
         // Unload all tiles
         for (const node of this._allNodes) {
             if (node.loadState === LOADED) {
@@ -280,7 +326,7 @@ export class TileManager {
 
         // Set new URL and re-init
         this.baseUrl = newBaseUrl.endsWith('/') ? newBaseUrl : newBaseUrl + '/';
-        await this.init(featuresData);
+        await this.init(featuresData, descriptorName);
     }
 
     _indexNodes(node) {

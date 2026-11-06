@@ -16,6 +16,7 @@
     width: 300px; height: 100vh;
     background: #16162a; color: #ddd;
     display: flex; flex-direction: column;
+    overflow-y: auto;
     border-right: 1px solid rgba(255,255,255,0.08);
     z-index: 20;
   }
@@ -237,6 +238,35 @@
     font-size: 11px; color: #999; text-transform: uppercase;
     letter-spacing: 0.5px; margin-bottom: 8px;
   }
+
+  /* Volume panel (datasets with a volume asset) */
+  #volume-panel {
+    flex-shrink: 0;
+    max-height: 45vh; overflow-y: auto;
+    padding: 10px 12px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+  }
+  #volume-panel[hidden] { display: none; }
+  #volume-panel h3 {
+    font-size: 11px; color: #999; text-transform: uppercase;
+    letter-spacing: 0.5px; margin-bottom: 8px;
+  }
+  .volume-row {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
+  }
+  .volume-row .label { color: #999; min-width: 64px; }
+  .volume-row select {
+    flex: 1; padding: 3px 6px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 12px; cursor: pointer; outline: none;
+  }
+  .volume-row select:focus { border-color: #6fdfaf; }
+  .volume-row input[type="range"] {
+    flex: 1; height: 4px; accent-color: #6fdfaf; cursor: pointer;
+  }
+  .volume-row .val { color: #6fdfaf; font-weight: 600; min-width: 32px; }
 
   /* LOD Controls */
   #lod-controls {
@@ -479,6 +509,7 @@
     </div>
   </div>
   <div id="slice-controls"></div>
+  <div id="volume-panel" hidden></div>
   <div id="lod-controls">
     <h3>Zoom level</h3>
     <div id="zoom-slider-row">
