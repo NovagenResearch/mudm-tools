@@ -1,21 +1,21 @@
 /**
- * Volume panel — channel rows, rendering mode, ramp low and high, and opacity controls wired to a
- * VolumeSet. Hidden until a dataset with a volume is shown.
+ * Volume panel — rendering mode, raster zoom, ramp low and high, opacity, then the channel rows,
+ * wired to a VolumeSet. The container is the sidebar's "Volume" section (a details element):
+ * show() gives it its summary and body; hidden until a dataset with a volume is shown.
  *
- * The rows are grouped per volume: a header with the volume's title, then one row per channel of
- * that volume, as the 2D viewer's channel rows: a checkbox shows the channel (at most the set's
- * maxSlots channels in the whole scene at a time; one more is refused, snaps back unchecked and the
- * panel says why), a colour swatch cycles the palette on click, the name, and an opacity slider.
- * Mode, ramp and opacity are set once, for every volume. A load error (showError) goes in the same
- * note line the refusal uses; with no volume loaded the panel shows only its heading and the note.
+ * The rows are grouped per volume in a folding group (a details element) with the volume's title
+ * as its summary, open while one of its channels shows, then one row per channel of that volume,
+ * as the 2D viewer's channel rows: a checkbox shows the channel (at most the set's maxSlots
+ * channels in the whole scene at a time; one more is refused, snaps back unchecked and the panel
+ * says why), a colour swatch cycles the palette on click, the name, and an opacity slider.
+ * Mode, ramp and opacity are set once, for every volume; so is the raster zoom, a check control
+ * that shows another level of the pyramid (the finest that fits the GPU is chosen at load). A load
+ * error (showError) goes in the same note line the refusal uses; with no volume loaded the panel
+ * shows only its heading and the note.
  */
 import { PALETTE } from './VolumeLayer.js';
 
 const MODE_OPTIONS = [['mip', 'Maximum intensity'], ['ramp', 'Ramp']];
-
-// A volume's group header style; the title goes in through textContent.
-const LAYER_TITLE_STYLE = 'color:#ccc;font-weight:600;margin:8px 0 4px;overflow:hidden;' +
-    'text-overflow:ellipsis;white-space:nowrap';
 
 // The note's style, for the refusal and for a load error (no display rule, so `hidden` still hides it).
 const NOTE_STYLE = 'color:#f0b070;margin:4px 0';
@@ -26,7 +26,7 @@ const CHANNEL_ROW =
     '<span class="swatch" title="Click to change the colour" style="flex:none;display:inline-block;' +
     'width:12px;height:12px;border-radius:2px;cursor:pointer;border:1px solid rgba(255,255,255,0.6)"></span>' +
     '<span class="label" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>' +
-    '<input type="range" min="0" max="100" step="1" title="Opacity">';
+    '<input type="range" min="0" max="100" step="1" title="Opacity" style="accent-color:#6fdfaf">';
 
 /** CSS colour of a 0..1 RGB tint. */
 function cssColor([r, g, b]) {
@@ -48,15 +48,19 @@ export class VolumePanel {
 
     /**
      * Build the controls for the loaded volumes and show the panel. The controls start from the
-     * current state: per volume (the set's order), its title and its channels' rows (asset order);
-     * then mode, ramp and opacity from the set. A load error given before (showError) shows in the
-     * note; with no volume loaded only the heading and the note show.
+     * current state: mode, raster zoom, ramp and opacity from the set, then per volume (the set's
+     * order) a folding group with its title and its channels' rows (asset order), open while a
+     * channel of it shows. A load error given before (showError) shows in the note; with no volume
+     * loaded only the heading and the note show.
      */
     show() {
         this.container.replaceChildren();
-        const heading = document.createElement('h3');
+        const heading = document.createElement('summary');
         heading.textContent = 'Volume';
         this.container.appendChild(heading);
+        this._body = document.createElement('div');
+        this._body.className = 'volume-body';
+        this.container.appendChild(this._body);
         // The error, when showError gave one; else hidden until a checkbox is refused because the
         // scene already shows the set's maxSlots channels.
         this._note = document.createElement('div');
@@ -64,18 +68,9 @@ export class VolumePanel {
         this._note.style.cssText = NOTE_STYLE;
         this._note.textContent = this._error ?? this._refusal();
         this._note.hidden = !this._error;
-        this.container.appendChild(this._note);
+        this._body.appendChild(this._note);
 
         const layers = this.set.layers;
-        for (const { title, layer } of layers) {
-            const header = document.createElement('div');
-            header.className = 'volume-layer-title';
-            header.style.cssText = LAYER_TITLE_STYLE;
-            header.textContent = title;
-            header.title = title;
-            this.container.appendChild(header);
-            for (const channel of layer.channels) this._channelRow(layer, channel);
-        }
         if (layers.length === 0) {   // nothing to control: the heading and the note
             this.container.hidden = false;
             return;
@@ -84,6 +79,12 @@ export class VolumePanel {
         const mode = this._select('Mode', MODE_OPTIONS, this.set.mode);
         mode.addEventListener('change', () => {
             this.set.setMode(mode.value);
+            this.requestRender();
+        });
+
+        const zoom = this._levelSlider('Raster zoom', this.set.zoom, this.set.maxZoom);
+        zoom.addEventListener('input', () => {
+            this.set.setZoom(parseInt(zoom.value, 10));
             this.requestRender();
         });
 
@@ -102,6 +103,19 @@ export class VolumePanel {
             this.set.setOpacity(opacity.value / 100);
             this.requestRender();
         });
+
+        for (const { title, layer } of layers) {
+            const group = document.createElement('details');
+            group.className = 'volume-group';
+            group.open = layer.channels.some(c => c.visible);
+            const header = document.createElement('summary');
+            header.className = 'volume-layer-title';
+            header.textContent = title;
+            header.title = title;
+            group.appendChild(header);
+            for (const channel of layer.channels) group.appendChild(this._channelRow(layer, channel));
+            this._body.appendChild(group);
+        }
 
         this.container.hidden = false;
     }
@@ -132,16 +146,18 @@ export class VolumePanel {
     }
 
     /**
-     * One channel's row: checkbox, colour swatch (click: the palette's next colour), name and
-     * opacity slider. A checkbox stays disabled while its channel's zoom 0 loads (first enable only).
+     * One channel's row (returned, for its volume's group): checkbox, colour swatch (click: the
+     * palette's next colour), name and opacity slider. A checkbox stays disabled while its
+     * channel's zoom 0 loads (first enable only).
      * @param {import('./VolumeLayer.js').VolumeLayer} layer - the volume the channel belongs to
      * @param {{name: string, visible: boolean, tint: number[], opacity: number}} channel
      */
     _channelRow(layer, channel) {
         const row = document.createElement('div');
-        row.className = 'volume-row';
+        row.className = 'volume-channel';
         row.innerHTML = CHANNEL_ROW;   // fixed markup, no file text
         const [on, swatch, name, opacity] = row.children;
+        row.title = channel.name;   // the full name on hover anywhere in the row (the name itself may be cut)
         on.checked = channel.visible;
         on.title = `Show this channel (at most ${this.set.maxSlots} channels in the scene at a time)`;
         let tint = channel.tint;
@@ -186,7 +202,7 @@ export class VolumePanel {
             layer.setChannelOpacity(channel.name, opacity.value / 100);
             this.requestRender();
         });
-        this.container.appendChild(row);
+        return row;
     }
 
     _row(labelText) {
@@ -196,7 +212,7 @@ export class VolumePanel {
         label.className = 'label';
         label.textContent = labelText;
         row.appendChild(label);
-        this.container.appendChild(row);
+        this._body.appendChild(row);
         return row;
     }
 
@@ -212,6 +228,25 @@ export class VolumePanel {
         if (value != null) select.value = value;
         row.appendChild(select);
         return select;
+    }
+
+    /** A 0..max integer range input with a "value / max" readout, for the pyramid level shown. */
+    _levelSlider(labelText, value, max) {
+        const row = this._row(labelText);
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.min = '0';
+        input.max = String(max);
+        input.step = '1';
+        input.value = String(value);
+        input.title = 'The pyramid level shown: the finest that fits the GPU is chosen at load; coarser levels for checks';
+        const readout = document.createElement('span');
+        readout.className = 'val';
+        readout.textContent = `${input.value} / ${max}`;
+        input.addEventListener('input', () => { readout.textContent = `${input.value} / ${max}`; });
+        row.appendChild(input);
+        row.appendChild(readout);
+        return input;
     }
 
     /** A 0..100 % range input standing for a 0..1 fraction. */

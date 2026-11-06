@@ -136,13 +136,36 @@ def test_panel_groups_rows_per_layer():
         assert word in show
 
 
-def test_volume_panel_scrolls():
+def test_sidebar_sections_fold():
+    """T24: every sidebar block is a details element with its heading as the summary, its open state remembered
+    per section (localStorage, as the background is; Volume and Slice plane open by default); the mesh sections
+    hide on a dataset without mesh tiles; the volume panel is such a section (no fixed height cap: the sidebar
+    scrolls) with its controls first and a folding group per volume, open while a channel of it shows."""
     html = _text(VIEWER / "index.html")
-    panel = re.search(r"#volume-panel\s*\{([^}]*)\}", html).group(1)
-    assert "max-height: 45vh" in panel
-    assert "overflow-y: auto" in panel
+    for section in ("feature-section", "color-by-controls", "opacity-controls", "bg-controls", "slice-section", "volume-panel", "lod-controls"):
+        assert re.search(r'<details class="section" id="%s" data-section="[a-z-]+"' % section, html), section
+    for summary in ("Features", "Color by", "Opacity", "Background", "Slice plane", "Zoom level"):
+        assert f"<summary>{summary}</summary>" in html, summary
+    assert "details.section > summary" in html and "details.section[hidden] { display: none; }" in html
+    assert "#feature-section[hidden] { display: none; }" in html   # the id rule's display: flex would outweigh the attribute
+    assert ".volume-group > summary" in html and ".volume-channel {" in html
+    assert re.search(r"#volume-panel\s*\{", html) is None   # no height cap of its own
     sidebar = re.search(r"#sidebar\s*\{([^}]*)\}", html).group(1)
     assert "overflow-y: auto" in sidebar
+    main = _text(JS / "main.js")
+    assert "const SECTION_DEFAULT_OPEN = new Set(['volume', 'slice']);" in main
+    assert "localStorage.getItem(key)" in main and "`mudm-section-${section.dataset.section}`" in main
+    assert main.count("showSectionsFor(!!tileManager.root);") == 2
+    assert "'feature-section', 'color-by-controls', 'opacity-controls', 'lod-controls'" in main
+    assert "'Slice Plane'" not in _text(JS / "SlicePlanePanel.js")   # the section's summary is the heading
+    panel = _text(JS / "VolumePanel.js")
+    show = _method_body(panel, "show() {")
+    assert "document.createElement('summary')" in show and "group.className = 'volume-group'" in show
+    assert "group.open = layer.channels.some(c => c.visible);" in show
+    assert show.index("this._select('Mode'") < show.index("'volume-group'")   # the controls before the groups
+    channel_row = _method_body(panel, "_channelRow(layer, channel) {")
+    assert "row.className = 'volume-channel';" in channel_row and "return row;" in channel_row
+    assert "row.title = channel.name;" in channel_row and "name.title = channel.name;" in channel_row   # the full name on hover
 
 
 def test_one_ray_through_all_volumes():
@@ -237,6 +260,24 @@ def test_empty_bricks_are_skipped():
     assert "maxSlots: renderer.capabilities.maxTextures - 1" in main
 
 
+def test_raster_zoom_slider_shows_another_level():
+    """T23: the panel's "Raster zoom" slider (0..the volumes' finest zoom) re-assembles every shown channel at the
+    chosen level (VolumeSet.setZoom -> VolumeLayer.setZoom, each volume clamped to its own max_zoom); a level
+    that lands after a newer request is dropped. A check control: the level chosen at load is the finest that
+    fits the GPU, and nothing re-chooses it with the camera."""
+    layer = _text(JS / "VolumeLayer.js")
+    assert "setZoom(zoom) {" in layer and "if (zoom !== this.zoom) return;" in layer
+    body = layer[layer.index("setZoom(zoom) {"):]
+    body = body[:body.index("\n    }\n")]
+    assert "Math.max(0, Math.min(this.maxZoom, Math.round(zoom)))" in body and "this._assembleLevel(name, z)" in body
+    src = _text(JS / "VolumeSet.js")
+    assert "get maxZoom() {" in src and "get zoom() {" in src and "setZoom(zoom) {" in src
+    assert "for (const layer of this._layers) layer.setZoom(zoom);" in src
+    panel = _text(JS / "VolumePanel.js")
+    assert "this._levelSlider('Raster zoom', this.set.zoom, this.set.maxZoom)" in panel
+    assert "this.set.setZoom(parseInt(zoom.value, 10));" in panel
+
+
 def test_tile_manager_selects_bricks_assets():
     src = _text(JS / "TileManager.js")
     assert "a.role === 'raster'" in src and "application/vnd.mudm.volume-bricks" in src
@@ -252,7 +293,7 @@ def test_volume_layer_loads_bricks():
     assert "volume.json" not in src and "info.dims" not in src
     body = _function_body(src, "function chooseZoom(")
     assert "return 0" in body            # the floor: zoom 0 always loads
-    assembly = _method_body(src, "_assembleLevel(")
+    assembly = _method_body(src, "async _assembleLevel(")   # the method itself, not setZoom's calls (T23)
     assert "Math.max(1, this.skipBelow)" in assembly   # bricks with max 0 always skipped (below any floor)
     assert "const IN_FLIGHT = 6;" in src and ": zoom ${zoom} of ${this.maxZoom}" in src
 
@@ -283,7 +324,7 @@ def test_volume_layer_skips_below_the_floor_and_refills():
     for word in ("skipBelow", "setSkipBelow(value)", "_refill(name)", "Math.max(1, this.skipBelow)", "needsUpdate = true",
                  "bricks refilled", "refill of"):
         assert word in src, word
-    assembly = _method_body(src, "_assembleLevel(")
+    assembly = _method_body(src, "async _assembleLevel(")   # the method itself, not setZoom's calls (T23)
     assert "skipBelow" in assembly and "> 0" not in assembly.split("todo.push")[0].split("ranges[")[-1]
 
 

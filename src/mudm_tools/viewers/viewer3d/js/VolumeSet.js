@@ -711,6 +711,26 @@ export class VolumeSet {
         this._applySkip();
     }
 
+    /** The finest zoom among the loaded volumes (their assets' max_zoom); 0 with none. */
+    get maxZoom() {
+        return this._layers.reduce((m, layer) => Math.max(m, layer.maxZoom), 0);
+    }
+
+    /** The zoom the volumes show (the largest among them; each is clamped to its own max_zoom); 0 with none. */
+    get zoom() {
+        return this._layers.reduce((m, layer) => Math.max(m, layer.zoom), 0);
+    }
+
+    /**
+     * Show another level of every loaded volume (VolumeLayer.setZoom, each clamped to its own
+     * max_zoom): a check control, the panel's "Raster zoom". The textures land in the background
+     * and repack the slots as a finer level does.
+     * @param {number} zoom
+     */
+    setZoom(zoom) {
+        for (const layer of this._layers) layer.setZoom(zoom);
+    }
+
     /** @param {'mip'|'ramp'} mode - maximum intensity, or front-to-back compositing through the ramp */
     setMode(mode) {
         if (!Object.hasOwn(MODES, mode)) return;

@@ -82,10 +82,7 @@ export class SlicePlanePanel {
     }
 
     _buildUI(container) {
-        // Title
-        const h3 = document.createElement('h3');
-        h3.textContent = 'Slice Plane';
-        container.appendChild(h3);
+        // The heading is the sidebar section's summary (index.html); the container holds the controls only.
 
         // Toggle row
         const toggleRow = document.createElement('div');

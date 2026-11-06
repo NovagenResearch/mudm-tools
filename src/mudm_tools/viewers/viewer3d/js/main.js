@@ -86,6 +86,24 @@ const volumeSet = new VolumeSet(scene, {
 const volumePanel = new VolumePanel(document.getElementById('volume-panel'), volumeSet, requestRender);
 volumeSet.onChange = requestRender;   // a finer level landed: repaint (the viewer renders on demand)
 
+// --- Sidebar sections ---
+// Every details[data-section] remembers its open state in localStorage (as the background choice
+// is); without a saved state Volume and Slice plane open, the rest start closed. Sections with
+// nothing to control on the shown dataset are hidden by showSectionsFor() after each load.
+const SECTION_DEFAULT_OPEN = new Set(['volume', 'slice']);
+for (const section of document.querySelectorAll('details[data-section]')) {
+    const key = `mudm-section-${section.dataset.section}`;
+    const saved = localStorage.getItem(key);
+    section.open = saved === null ? SECTION_DEFAULT_OPEN.has(section.dataset.section) : saved === 'open';
+    section.addEventListener('toggle', () => localStorage.setItem(key, section.open ? 'open' : 'closed'));
+}
+/** The mesh sections (features, colour, mesh opacity, zoom level) show only with mesh tiles. */
+function showSectionsFor(hasMesh) {
+    for (const id of ['feature-section', 'color-by-controls', 'opacity-controls', 'lod-controls']) {
+        document.getElementById(id).hidden = !hasMesh;
+    }
+}
+
 // --- Slice Plane ---
 // The volumes clip themselves in their shader (renderer.clippingPlanes does not reach them): every
 // plane change is handed on to the set, which hands it to its shader.
@@ -1094,6 +1112,7 @@ async function loadPyramid(pyramid) {
     const featuresData = featResp.ok ? await featResp.json() : { type: 'FeatureCollection', features: [] };
     await tileManager.switchPyramid(baseUrl, featuresData, pyramid.tilejson);
     await loadVolume(baseUrl);
+    showSectionsFor(!!tileManager.root);
     const idFieldsArr = tileManager.idFields ? [...tileManager.idFields] : [];
     const { schema, facetStore } = facetContext(tileManager);
     await featureSelector.init(featuresData, idFieldsArr, schema, facetStore);
@@ -1157,6 +1176,7 @@ async function init() {
             await featureSelector.init(featuresData, [], schema, facetStore);
         }
         await loadVolume(baseUrl);
+        showSectionsFor(!!tileManager.root);
 
         // The GPU-budget slider is the single source of truth. Sync the freshly-created
         // TileManager's maxGpuMB from it on load so the constructor default (1024) can no

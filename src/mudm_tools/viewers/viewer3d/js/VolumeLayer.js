@@ -246,6 +246,25 @@ export class VolumeLayer {
         }
     }
 
+    /**
+     * Show another level: every channel with a texture is re-assembled at `zoom` (clamped to
+     * 0..maxZoom) after any work in flight on it, and replaces its texture when it lands (onChange,
+     * as a finer level landing does); a level that lands after a newer request is dropped. A check
+     * control: the level chosen at load is the finest that fits the GPU limits.
+     * @param {number} zoom
+     */
+    setZoom(zoom) {
+        if (!this._size) return;
+        const z = Math.max(0, Math.min(this.maxZoom, Math.round(zoom)));
+        if (z === this.zoom) return;
+        this.zoom = z;
+        for (const [name] of this._textures) {
+            if (this._levels.get(name) === z) continue;
+            const running = this._assembling.get(name);
+            this._chain(name, running ? running.then(() => this._assembleLevel(name, z)) : this._assembleLevel(name, z));
+        }
+    }
+
     /** The loaded volume's channels in asset order (copies): [{name, visible, tint, opacity}]. */
     get channels() {
         return this._channels.map(c => ({ name: c.name, visible: c.visible, tint: [...c.tint], opacity: c.opacity }));
@@ -347,6 +366,7 @@ export class VolumeLayer {
             const out = new Uint8Array(nx * ny * nz);   // a brick not fetched stays 0
             await this._fetchInto(ch, zoom, todo, out, token, entries);
             if (token !== this._token) return;   // disposed or replaced meanwhile: dropped
+            if (zoom !== this.zoom) return;      // another level was asked for meanwhile (setZoom): dropped
             this._setLevel(name, zoom, out);
             this._loaded.set(name, { zoom, bytes: out, ranges, entries, skipped });   // out is the texture's own array
             this.onChange?.();

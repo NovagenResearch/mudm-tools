@@ -32,6 +32,32 @@
   }
   #pyramid-selector select:focus { border-color: #6fdfaf; outline: none; }
 
+  /* Sidebar sections: details elements with the heading as the summary (see the markup). */
+  details.section {
+    flex-shrink: 0;
+    padding: 6px 12px 8px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+  }
+  details.section[hidden] { display: none; }
+  details.section > summary {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 0; cursor: pointer; user-select: none; list-style: none;
+    font-size: 11px; color: #999; text-transform: uppercase; letter-spacing: 0.5px;
+  }
+  details.section > summary::-webkit-details-marker { display: none; }
+  details.section > summary::before {
+    content: '\25B8'; color: #6fdfaf; font-size: 10px; flex: none;
+    transition: transform 0.15s;
+  }
+  details.section[open] > summary::before { transform: rotate(90deg); }
+  details.section > summary:hover { color: #ccc; }
+  details.section[open] > summary { margin-bottom: 6px; }
+  /* The feature list fills the sidebar's remaining height while its section is open (and scrolls inside). */
+  #feature-section { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #feature-section[hidden] { display: none; }   /* the id rule above outweighs details.section[hidden] */
+  #feature-section:not([open]) { flex: 0 0 auto; }
+  #feature-section > summary { flex-shrink: 0; }
   #feature-selector {
     display: flex; flex-direction: column;
     flex: 1; min-height: 0;  /* critical: allows flex child to scroll */
@@ -145,16 +171,6 @@
   }
 
   /* Color By Controls */
-  #color-by-controls {
-    flex-shrink: 0;
-    padding: 10px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #color-by-controls h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 8px;
-  }
   #color-by-select {
     width: 100%; padding: 5px 8px; border-radius: 4px;
     border: 1px solid rgba(255,255,255,0.15);
@@ -194,16 +210,6 @@
   .legend-label { overflow: hidden; text-overflow: ellipsis; }
 
   /* Background Controls */
-  #bg-controls {
-    flex-shrink: 0;
-    padding: 6px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #bg-controls h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 6px;
-  }
   .bg-options {
     display: flex; gap: 12px;
   }
@@ -228,34 +234,28 @@
   #screenshot-btn:hover { background: rgba(111, 223, 175, 0.15); color: #6fdfaf; }
 
   /* Slice Controls */
-  #slice-controls {
-    flex-shrink: 0;
-    padding: 10px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #slice-controls h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 8px;
-  }
 
   /* Volume panel (datasets with a volume asset) */
-  #volume-panel {
-    flex-shrink: 0;
-    max-height: 45vh; overflow-y: auto;
-    padding: 10px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #volume-panel[hidden] { display: none; }
-  #volume-panel h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 8px;
-  }
+  /* Volume panel (datasets with a volume asset): the controls, then a folding group per volume. */
   .volume-row {
     display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
   }
-  .volume-row .label { color: #999; min-width: 64px; }
+  .volume-row .label { color: #999; min-width: 76px; }
+  .volume-group { margin: 4px 0 2px; }
+  .volume-group > summary {
+    display: flex; align-items: center; gap: 6px;
+    padding: 3px 0; cursor: pointer; user-select: none; list-style: none;
+    color: #ccc; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .volume-group > summary::-webkit-details-marker { display: none; }
+  .volume-group > summary::before { content: '\25B8'; color: #6fdfaf; font-size: 10px; flex: none; transition: transform 0.15s; }
+  .volume-group[open] > summary::before { transform: rotate(90deg); }
+  .volume-channel {
+    display: grid; grid-template-columns: 16px 12px minmax(0, 1fr) 64px; align-items: center;
+    gap: 6px; margin: 3px 0 3px 12px;
+  }
+  .volume-channel .label { font-size: 12px; color: #ddd; }
+  .volume-channel input[type="range"] { width: 100%; min-width: 0; }
   .volume-row select {
     flex: 1; padding: 3px 6px; border-radius: 4px;
     border: 1px solid rgba(255,255,255,0.15);
@@ -269,16 +269,6 @@
   .volume-row .val { color: #6fdfaf; font-weight: 600; min-width: 32px; }
 
   /* LOD Controls */
-  #lod-controls {
-    flex-shrink: 0;
-    padding: 10px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #lod-controls h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 8px;
-  }
   .lod-mode-row {
     display: flex; gap: 14px; margin-bottom: 8px;
   }
@@ -301,16 +291,6 @@
     margin-top: 6px; color: #777; font-size: 11px;
   }
   /* Opacity Controls */
-  #opacity-controls {
-    flex-shrink: 0;
-    padding: 10px 12px;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    font-size: 12px;
-  }
-  #opacity-controls h3 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 8px;
-  }
   #opacity-slider-row {
     display: flex; align-items: center; gap: 8px;
   }
@@ -484,41 +464,49 @@
 <div id="sidebar">
   <h2>muDM 3D Viewer</h2>
   <div id="pyramid-selector" style="padding:10px 12px;flex-shrink:0;border-bottom:1px solid rgba(255,255,255,0.08);"></div>
-  <div id="feature-selector"></div>
-  <div id="color-by-controls">
-    <h3>Color By</h3>
+  <!-- Sidebar sections: each folds (a details element; its open state is remembered per section), and the
+       mesh sections hide on a dataset without mesh tiles (main.js, showSectionsFor). -->
+  <details class="section" id="feature-section" data-section="features">
+    <summary>Features</summary>
+    <div id="feature-selector"></div>
+  </details>
+  <details class="section" id="color-by-controls" data-section="color-by">
+    <summary>Color by</summary>
     <select id="color-by-select"><option value="">Original</option></select>
     <div id="color-by-range" style="display:none;margin-top:6px;"></div>
-  </div>
-  <div id="opacity-controls">
-    <h3>Opacity</h3>
+  </details>
+  <details class="section" id="opacity-controls" data-section="opacity">
+    <summary>Opacity</summary>
     <div id="opacity-slider-row">
       <input type="range" id="opacity-slider" min="0" max="100" step="1" value="100">
       <span id="opacity-label">100%</span>
     </div>
-  </div>
+  </details>
   <div id="screenshot-controls">
     <button id="screenshot-btn" title="Save screenshot (S)">Screenshot (S)</button>
   </div>
-  <div id="bg-controls">
-    <h3>Background</h3>
+  <details class="section" id="bg-controls" data-section="background">
+    <summary>Background</summary>
     <div class="bg-options">
       <label><input type="radio" name="bg-color" value="dark" checked> Dark</label>
       <label><input type="radio" name="bg-color" value="light"> Light</label>
       <label><input type="radio" name="bg-color" value="white"> White</label>
     </div>
-  </div>
-  <div id="slice-controls"></div>
-  <div id="volume-panel" hidden></div>
-  <div id="lod-controls">
-    <h3>Zoom level</h3>
+  </details>
+  <details class="section" id="slice-section" data-section="slice">
+    <summary>Slice plane</summary>
+    <div id="slice-controls"></div>
+  </details>
+  <details class="section" id="volume-panel" data-section="volume" hidden></details>
+  <details class="section" id="lod-controls" data-section="zoom">
+    <summary>Zoom level</summary>
     <div id="zoom-slider-row">
       <span class="label">Level:</span>
       <input type="range" id="zoom-slider" min="0" max="3" step="1" value="3">
       <span id="zoom-label">3</span>
     </div>
     <div id="zoom-distribution"></div>
-  </div>
+  </details>
 </div>
 
 <canvas id="canvas"></canvas>
