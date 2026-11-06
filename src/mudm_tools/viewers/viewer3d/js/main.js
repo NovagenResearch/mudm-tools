@@ -72,14 +72,14 @@ window._tileLoadCounter = _tileCounter;       // exposed for the Playwright gate
 window._tileLoadIndicator = _tileIndicator;
 
 // --- Volumes (datasets whose descriptor lists volume bricks assets; one layer per volume) ---
-// The fragment shader binds one 3D texture per visible slot and the occupancy atlas: the GPU's fragment texture-unit
-// count less one is the cap.
+// The fragment shader binds one 3D texture per visible slot, the occupancy atlas and the depth pre-pass's texture:
+// the GPU's fragment texture-unit count less two is the cap.
 // Each channel loads the finest level whose every axis fits the GPU's largest 3D texture and whose
 // voxels fit the byte budget; ?volumeBudget=<bytes> sets that budget (for checking the level choice).
 const gl = renderer.getContext();
 const volumeBudget = Number(VIEW_PARAMS.get('volumeBudget'));
 const volumeSet = new VolumeSet(scene, {
-    maxSlots: renderer.capabilities.maxTextures - 1,
+    maxSlots: renderer.capabilities.maxTextures - 2,
     max3DTextureSize: gl.getParameter(gl.MAX_3D_TEXTURE_SIZE),
     levelBudgetBytes: Number.isInteger(volumeBudget) && volumeBudget > 0 ? volumeBudget : undefined,   // undefined: the default
 });

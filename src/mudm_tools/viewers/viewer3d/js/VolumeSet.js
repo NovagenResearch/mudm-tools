@@ -28,7 +28,8 @@
  * per-volume meshes, sorted by their centres every frame, did).
  *
  * Slots: at most maxSlots visible channels across the scene, in the order they were switched
- * on; maxSlots is the renderer's texture-unit count less one (the occupancy atlas takes one),
+ * on; maxSlots is the renderer's texture-unit count less two (the occupancy atlas and the depth
+ * pre-pass's texture take one each),
  * given at construction, default eight.
  * setChannelVisible(layer, name, on) refuses one more. A channel counts against the cap while
  * its zoom 0 loads and is drawn once that texture is in. Tint and opacity stay with the layer,
@@ -76,6 +77,19 @@
  * The material has no clipping chunks, so the renderer's global clipping planes (the slice plane)
  * do not cut the box; setClipPlane() hands the plane to the shader, which skips the samples
  * behind it.
+ *
+ * Meshes in the volume: the box is drawn after the opaque meshes with its own depth test off, and
+ * learns where they are from a depth pre-pass. While a mesh that writes depth is visible, the box's
+ * onBeforeRender renders the scene once more without the box into a render target with a depth
+ * texture (_renderDepth; transparent meshes write no depth), and the shader ends each ray at the
+ * depth it finds at its own pixel (the view depth from the projection's near and far, one depth step
+ * short so the ray stops before the surface, never inside it), so the tissue in front of a mesh
+ * covers it and the mesh covers what lies behind it; a ray that meets a surface before any volume
+ * draws nothing. (With the box's own depth test, an opaque mesh in front of a far face dropped the
+ * whole ray, the tissue in front of the mesh included.) Meshes made transparent are drawn after the
+ * box (their renderOrder is above the box's, TileManager.setOpacity) and blend over the volume. The
+ * pre-pass has one sample per pixel, so a mesh's outline against the volume is not antialiased.
+ * setDepthOcclusion(false) skips the pre-pass, for checks.
  */
 import * as THREE from 'three';
 import { VolumeLayer } from './VolumeLayer.js';
@@ -92,12 +106,16 @@ const SKIP_SHARE = 0.2;
 const CAP = 1024;
 const MODES = { mip: 0, ramp: 1 };
 
+const _size = new THREE.Vector2();   // scratch: the drawing buffer's size (_renderDepth)
+
 const VERTEX_SHADER = /* glsl */ `
 out vec3 vWorld;   // this vertex in world space (the mesh's matrix is the identity)
+out vec4 vClip;    // its clip position: the fragment finds its own pixel of the depth pre-pass from it
 
 void main() {
     vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vClip = gl_Position;
 }
 `;
 
@@ -127,8 +145,14 @@ uniform sampler3D occ;          // the occupancy atlas: the slots' cell grids st
 uniform int occOffset[${n}];      // per slot: the z offset of its grid in the atlas
 uniform vec3 occCell[${n}];       // per slot: the cell in that level's index units
 uniform bool skipEmpty;         // empty-space skipping on
+uniform sampler2D sceneDepth;   // the depth pre-pass: the opaque meshes' depth at every pixel, 1 where none was drawn
+uniform float depthNear;        // the perspective camera's near and far: the view depth behind a stored depth
+uniform float depthFar;         // (the renderer's usual depth buffer; a reversed or logarithmic one would need another formula)
+uniform vec3 viewDir;           // the camera's forward direction (world, unit)
+uniform bool occlude;           // the pre-pass is in: rays end at its depth
 
 in vec3 vWorld;
+in vec4 vClip;
 out vec4 outColor;
 
 const int CAP = ${CAP};                          // the most samples one ray takes
@@ -181,6 +205,20 @@ void main() {
         tEnd = max(tEnd, sp.y);
         total += sp.y - sp.x;
         finest = min(finest, coarse ? stepLen[s] : sampleLen[s]);
+    }
+    // The opaque surface in front at this pixel (the depth pre-pass; 1 where none was drawn): its view
+    // depth from the projection's near and far (1 - d is exact for a 24-bit depth, so nothing cancels
+    // as d nears 1), one depth step short so the ray stops before the surface rather than inside it,
+    // then the ray parameter along rd. The march ends there: a mesh covers what lies behind it and is
+    // covered by what lies in front. The pixel comes from the clip position, so any viewport agrees.
+    if (occlude) {
+        vec2 uv = vClip.xy / vClip.w * 0.5 + 0.5;
+        float d = texture(sceneDepth, uv).r;
+        if (d < 1.0) {
+            d = max(d - 1.0 / 16777215.0, 0.0);
+            float zv = depthNear * depthFar / (depthNear + (1.0 - d) * (depthFar - depthNear));
+            tEnd = min(tEnd, zv / dot(rd, viewDir));
+        }
     }
     if (tStart >= tEnd) discard;
     float delta = max(finest, min(total, tEnd - tStart) / float(CAP));
@@ -392,7 +430,8 @@ export class VolumeSet {
      * @param {THREE.Scene} scene
      * @param {{maxSlots?: number, levelBudgetBytes?: number, max3DTextureSize?: number}} [options] -
      *   maxSlots: the most visible (volume, channel) slots, the renderer's fragment texture-unit count
-     *   (renderer.capabilities.maxTextures), default eight; levelBudgetBytes: the most voxels (bytes)
+     *   (renderer.capabilities.maxTextures) less the two the atlas and the depth pre-pass take, default
+     *   eight; levelBudgetBytes: the most voxels (bytes)
      *   one channel's level may hold, default 128 MiB; max3DTextureSize: the GPU's largest 3D texture
      *   axis (the context's MAX_3D_TEXTURE_SIZE), default 2048
      */
@@ -422,6 +461,9 @@ export class VolumeSet {
         this.skipEmpty = true;
         this._occHist = new Uint32Array(256);   // the shown cells' maxima (_packOccupancy), for _applySkip
         this._occCells = 0;
+        /** The depth pre-pass on (setDepthOcclusion): rays end at the opaque meshes' surfaces. */
+        this.depthOcclusion = true;
+        this._depthTarget = null;   // the pre-pass's render target, the drawing buffer's size; made on first use, freed with the mesh
         this._uniforms = {
             volumes: { value: new Array(this.maxSlots).fill(null) },
             toIndex: { value: Array.from({ length: this.maxSlots }, () => new THREE.Matrix4()) },
@@ -442,6 +484,11 @@ export class VolumeSet {
             occOffset: { value: new Array(this.maxSlots).fill(0) },
             occCell: { value: Array.from({ length: this.maxSlots }, () => new THREE.Vector3(1, 1, 1)) },
             skipEmpty: { value: true },
+            sceneDepth: { value: null },
+            depthNear: { value: 1 },
+            depthFar: { value: 1 },
+            viewDir: { value: new THREE.Vector3(0, 0, -1) },
+            occlude: { value: false },
         };
         // One material for the set's lifetime: it holds the display state across datasets.
         this._material = new THREE.ShaderMaterial({
@@ -453,6 +500,9 @@ export class VolumeSet {
             transparent: true,
         });
         this._material.depthWrite = false;
+        // The box's own depth test is off: the pre-pass (_renderDepth) is the only occlusion. With it on, an
+        // opaque mesh in front of a far face dropped the whole ray, the tissue in front of the mesh included.
+        this._material.depthTest = false;
     }
 
     /**
@@ -711,6 +761,16 @@ export class VolumeSet {
         this._applySkip();
     }
 
+    /**
+     * The depth pre-pass (on by default): each ray ends at the opaque mesh in front of it, so meshes sit
+     * in the volume. Off, the box is drawn over everything as if the scene held no meshes, for checks.
+     * @param {boolean} on
+     */
+    setDepthOcclusion(on) {
+        this.depthOcclusion = !!on;
+        if (!this.depthOcclusion) this._uniforms.occlude.value = false;
+    }
+
     /** The finest zoom among the loaded volumes (their assets' max_zoom); 0 with none. */
     get maxZoom() {
         return this._layers.reduce((m, layer) => Math.max(m, layer.maxZoom), 0);
@@ -804,6 +864,63 @@ export class VolumeSet {
     }
 
     /**
+     * The depth pre-pass, run by the box mesh's onBeforeRender while some visible object writes depth
+     * (an opaque mesh; with none, a volume alone or every mesh hidden or half-transparent, there is no
+     * pass and no framebuffer switch in the middle of the frame): the scene drawn once more without the
+     * box into a render target of the drawing buffer's size (made on first use, resized with the
+     * buffer), whose depth texture the shader reads at each fragment's pixel, and the camera's near,
+     * far and forward direction that carry a depth back to a ray parameter. The renderer's state the
+     * nested render touches is saved and put back (the render target and autoClear; three's own clear
+     * forces the depth mask), the way three's Reflector renders inside onBeforeRender. The meshes are
+     * drawn twice per frame, and each material is set up twice (the render target changes the colour
+     * space, so three re-fetches every program); a pass with an override depth material would cost
+     * less, if a large mesh scene ever shows it.
+     */
+    _renderDepth(renderer, scene, camera) {
+        const u = this._uniforms;
+        const mesh = this._mesh;
+        let occluders = false;
+        if (this.depthOcclusion) scene.traverseVisible(o => { if (o !== mesh && o.material?.depthWrite) occluders = true; });
+        if (!occluders) {
+            u.occlude.value = false;
+            return;
+        }
+        const size = renderer.getDrawingBufferSize(_size);
+        const width = Math.max(1, size.x);
+        const height = Math.max(1, size.y);
+        if (!this._depthTarget) {
+            this._depthTarget = new THREE.WebGLRenderTarget(width, height, {
+                depthTexture: new THREE.DepthTexture(width, height),   // 24-bit, the drawing buffer's own precision
+                depthBuffer: true,
+                stencilBuffer: false,
+                generateMipmaps: false,
+                minFilter: THREE.NearestFilter,
+                magFilter: THREE.NearestFilter,
+            });
+        } else if (this._depthTarget.width !== width || this._depthTarget.height !== height) {
+            this._depthTarget.setSize(width, height);   // the depth texture takes the target's size when next set up
+        }
+        const visible = mesh.visible;
+        const target = renderer.getRenderTarget();
+        const autoClear = renderer.autoClear;
+        mesh.visible = false;
+        try {
+            renderer.setRenderTarget(this._depthTarget);
+            renderer.autoClear = true;
+            renderer.render(scene, camera);
+        } finally {
+            renderer.autoClear = autoClear;
+            renderer.setRenderTarget(target);
+            mesh.visible = visible;
+        }
+        u.sceneDepth.value = this._depthTarget.depthTexture;
+        u.depthNear.value = camera.near;
+        u.depthFar.value = camera.far;
+        camera.getWorldDirection(u.viewDir.value);
+        u.occlude.value = true;
+    }
+
+    /**
      * Fit the raster proxy to the union of the loaded volumes' world boxes: a new box geometry in
      * world coordinates (the old one disposed). No loaded volume removes the mesh.
      */
@@ -828,7 +945,8 @@ export class VolumeSet {
             const mesh = new THREE.Mesh(geometry, this._material);
             mesh.matrixAutoUpdate = false;   // the identity: the vertices are world positions
             mesh.raycast = () => {};         // invisible to picking (InfoPanel, hover)
-            mesh.renderOrder = 10;
+            mesh.renderOrder = 10;           // after the opaque meshes; transparent meshes come later still (TileManager)
+            mesh.onBeforeRender = (renderer, scene, camera) => this._renderDepth(renderer, scene, camera);
             mesh.visible = this._uniforms.slotCount.value > 0;
             this._mesh = mesh;
             this.scene.add(mesh);
@@ -840,5 +958,9 @@ export class VolumeSet {
         this.scene.remove(this._mesh);
         this._mesh.geometry.dispose();
         this._mesh = null;
+        this._depthTarget?.dispose();   // the depth texture goes with it
+        this._depthTarget = null;
+        this._uniforms.sceneDepth.value = null;
+        this._uniforms.occlude.value = false;
     }
 }

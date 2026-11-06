@@ -25,6 +25,12 @@ const SELECTION_WARN_THRESHOLD = 5000;  // warn above this many selected w/o spa
 const BRICKS_MEDIA_TYPE = 'application/vnd.mudm.volume-bricks';
 /** The media type of a 3D raster asset stored as one shard file per channel and level (read by byte ranges). */
 const SHARD_MEDIA_TYPE = 'application/vnd.mudm.volume-shard';
+/**
+ * The render order of a batch or mesh drawn half-transparent: above the volume set's box (10, VolumeSet.js), so it is
+ * drawn after the volume and blends over it instead of being painted over by the ray march. Opaque, it keeps the
+ * default 0: the volume's depth pre-pass sees it and ends its rays at the surface.
+ */
+const TRANSPARENT_RENDER_ORDER = 20;
 
 const _batchColor = new THREE.Color();        // scratch for setColorAt
 const _white = new THREE.Color(0xffffff);     // scratch brighten-target for hover highlight
@@ -376,18 +382,22 @@ export class TileManager {
 
     /**
      * Set main-view neuron opacity (0..1). Applies to all loaded meshes and is
-     * remembered for tiles loaded later (see _loadTile). 1 = solid/opaque.
+     * remembered for tiles loaded later (see _loadTile). 1 = solid/opaque. Below 1 a mesh writes no
+     * depth and is drawn after the volumes (TRANSPARENT_RENDER_ORDER), so it blends over them.
      */
     setOpacity(o) {
         this._opacity = o;
         const transparent = o < 1;
+        const order = transparent ? TRANSPARENT_RENDER_ORDER : 0;
         for (const node of this._allNodes) {
             for (const batch of node.batched) {
                 const m = batch.material;
                 m.transparent = transparent; m.opacity = o; m.depthWrite = !transparent; m.needsUpdate = true;
+                batch.renderOrder = order;
             }
             node.object3D?.traverse(c => { if (c.isMesh && c.material) {
-                c.material.transparent = transparent; c.material.opacity = o; c.material.depthWrite = !transparent; c.material.needsUpdate = true; } });
+                c.material.transparent = transparent; c.material.opacity = o; c.material.depthWrite = !transparent; c.material.needsUpdate = true;
+                c.renderOrder = order; } });
         }
         this._dirty = true;
     }
@@ -1216,6 +1226,7 @@ export class TileManager {
         node.gpuBytes += gpuBytesAdded;
         node.instanceCount += triFeats.length;
         batch.visible = false;
+        batch.renderOrder = this._opacity < 1 ? TRANSPARENT_RENDER_ORDER : 0;   // as setOpacity sets it
         this.scene.add(batch);
         node.batched.push(batch);
     }

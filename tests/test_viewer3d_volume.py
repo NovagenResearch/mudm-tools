@@ -51,9 +51,54 @@ def test_volume_layer_contract():
         assert word in layer
     src = _text(JS / "VolumeSet.js")
     for word in ("raycast = () => {}", "renderOrder = 10", "THREE.BackSide", "depthWrite = false",
-                 "uniform int mode", "uniform vec4 clip"):
+                 "depthTest = false", "uniform int mode", "uniform vec4 clip"):
         assert word in src
     assert "clipping_planes" not in src and "clipping_planes" not in layer   # the shader does its own clipping
+
+
+def test_volume_rays_stop_at_opaque_meshes():
+    """Meshes inside volumes: the box mesh's onBeforeRender renders the scene once more without the box into a
+    render target with a depth texture, and the shader ends each ray at that depth, carried back to world through the
+    camera's clip -> world matrix; the box's own depth test is off (with it on, an opaque mesh in front of a far face
+    dropped the whole ray, so meshes looked pasted on top). Meshes made transparent are drawn after the box and blend
+    over the volume (before, drawn first and painted over, they vanished)."""
+    src = _text(JS / "VolumeSet.js")
+    pre = _method_body(src, "_renderDepth(renderer, scene, camera) {")
+    for word in ("new THREE.WebGLRenderTarget(", "new THREE.DepthTexture(", "renderer.getDrawingBufferSize(",
+                 "this._depthTarget.setSize(width, height)", "mesh.visible = false;", "renderer.render(scene, camera);",
+                 "renderer.autoClear = autoClear;", "renderer.setRenderTarget(target);", "mesh.visible = visible;",
+                 "} finally {", "u.depthNear.value = camera.near;", "u.depthFar.value = camera.far;",
+                 "camera.getWorldDirection(u.viewDir.value);", "u.occlude.value = true;"):
+        assert word in pre
+    assert pre.index("renderer.setRenderTarget(this._depthTarget);") < pre.index("renderer.render(scene, camera);")
+    assert pre.index("renderer.render(scene, camera);") < pre.index("renderer.setRenderTarget(target);")
+    # No pass (and no framebuffer switch) while nothing visible writes depth: a volume alone, or only half-transparent meshes.
+    assert "scene.traverseVisible(o => { if (o !== mesh && o.material?.depthWrite) occluders = true; });" in pre
+    assert pre.index("if (!occluders) {") < pre.index("new THREE.WebGLRenderTarget(")
+    assert "mesh.onBeforeRender = (renderer, scene, camera) => this._renderDepth(renderer, scene, camera);" in src
+    remove = _method_body(src, "_removeMesh() {")
+    for word in ("this._depthTarget?.dispose();", "this._depthTarget = null;", "this._uniforms.sceneDepth.value = null;",
+                 "this._uniforms.occlude.value = false;"):
+        assert word in remove
+    assert "setDepthOcclusion(on) {" in src
+    # The shader: the pre-pass's depth at the fragment's own pixel (from its clip position), as the view depth behind it
+    # (the projection's near and far; no cancellation as d nears 1), one depth step short, ends the march.
+    for word in ("uniform sampler2D sceneDepth;", "uniform float depthNear;", "uniform float depthFar;",
+                 "uniform vec3 viewDir;", "uniform bool occlude;", "vClip = gl_Position;",
+                 "vec2 uv = vClip.xy / vClip.w * 0.5 + 0.5;", "float d = texture(sceneDepth, uv).r;", "if (d < 1.0) {",
+                 "d = max(d - 1.0 / 16777215.0, 0.0);",
+                 "float zv = depthNear * depthFar / (depthNear + (1.0 - d) * (depthFar - depthNear));",
+                 "tEnd = min(tEnd, zv / dot(rd, viewDir));"):
+        assert word in src
+    assert "invViewProj" not in src
+    assert src.index("tEnd = min(tEnd, zv / dot(rd, viewDir));") < src.index("if (tStart >= tEnd) discard;")
+    # Half-transparent meshes are drawn after the box (renderOrder 10) and blend over the volume.
+    tm = _text(JS / "TileManager.js")
+    assert "const TRANSPARENT_RENDER_ORDER = 20;" in tm
+    body = _method_body(tm, "setOpacity(o) {")
+    assert "const order = transparent ? TRANSPARENT_RENDER_ORDER : 0;" in body
+    assert "batch.renderOrder = order;" in body and "c.renderOrder = order;" in body
+    assert "batch.renderOrder = this._opacity < 1 ? TRANSPARENT_RENDER_ORDER : 0;" in tm
 
 
 def test_panel_controls():
@@ -187,7 +232,7 @@ def test_one_ray_through_all_volumes():
     assert "from './VolumeSet.js'" in _text(JS / "main.js")
     main = _text(JS / "main.js")
     assert "new VolumeSet(scene, {" in main
-    assert "maxSlots: renderer.capabilities.maxTextures - 1" in main and "max3DTextureSize:" in main   # T22: one unit for the atlas
+    assert "maxSlots: renderer.capabilities.maxTextures - 2" in main and "max3DTextureSize:" in main   # one unit for the atlas, one for the depth pre-pass
     panel = _text(JS / "VolumePanel.js")
     assert "this.set.maxSlots" in panel and "MAX_SLOTS" not in panel
 
@@ -257,7 +302,7 @@ def test_empty_bricks_are_skipped():
                  "max: new Uint8Array([255])", "setEmptySkipping(on) {", "skipEmpty: { value: true }"):
         assert word in src, word
     main = _text(JS / "main.js")
-    assert "maxSlots: renderer.capabilities.maxTextures - 1" in main
+    assert "maxSlots: renderer.capabilities.maxTextures - 2" in main   # the atlas and the depth pre-pass take one unit each
 
 
 def test_raster_zoom_slider_shows_another_level():
