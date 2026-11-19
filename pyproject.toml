@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mudm-tools"
-version = "0.6.4"
+version = "0.6.5"
 description = "Processing pipelines, tiling engines, and format converters for muDM spatial data."
 readme = "README.md"
 authors = [
@@ -57,6 +57,9 @@ xenium = [
 # `pip install mudm-tools[labelmask]` or run with `uv run --extra labelmask`.
 labelmask = [
     "scikit-image>=0.22",
+    "tifffile>=2026.3.3",
+]
+harness = [
     "tifffile>=2026.3.3",
 ]
 
