@@ -8,6 +8,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TileManager } from './TileManager.js';
 import { FeatureSelector } from './FeatureSelector.js';
 import { InfoPanel } from './InfoPanel.js';
+import { fieldLabel } from './fieldLabels.js';
 import { PyramidSelector } from './PyramidSelector.js';
 import { SlicePlanePanel } from './SlicePlanePanel.js';
 import { VolumeSet } from './VolumeSet.js';
@@ -72,14 +73,14 @@ window._tileLoadCounter = _tileCounter;       // exposed for the Playwright gate
 window._tileLoadIndicator = _tileIndicator;
 
 // --- Volumes (datasets whose descriptor lists volume bricks assets; one layer per volume) ---
-// The fragment shader binds one 3D texture per visible slot, the occupancy atlas and the depth pre-pass's texture:
-// the GPU's fragment texture-unit count less two is the cap.
+// The fragment shader binds one 3D texture per visible slot, the occupancy atlas and the two pre-pass depth textures:
+// the GPU's fragment texture-unit count less three is the cap.
 // Each channel loads the finest level whose every axis fits the GPU's largest 3D texture and whose
 // voxels fit the byte budget; ?volumeBudget=<bytes> sets that budget (for checking the level choice).
 const gl = renderer.getContext();
 const volumeBudget = Number(VIEW_PARAMS.get('volumeBudget'));
 const volumeSet = new VolumeSet(scene, {
-    maxSlots: renderer.capabilities.maxTextures - 2,
+    maxSlots: renderer.capabilities.maxTextures - 3,
     max3DTextureSize: gl.getParameter(gl.MAX_3D_TEXTURE_SIZE),
     levelBudgetBytes: Number.isInteger(volumeBudget) && volumeBudget > 0 ? volumeBudget : undefined,   // undefined: the default
 });
@@ -208,7 +209,7 @@ function discoverAttributes(featureIndex, idFields) {
     const result = [];
     for (const [key, meta] of Object.entries(attrMeta)) {
         if (meta.values.size < 2) continue;
-        const label = key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        const label = fieldLabel(key);
         const type = meta.allNumeric ? 'numeric' : 'categorical';
         const values = [...meta.values].sort((a, b) =>
             type === 'numeric' ? Number(a) - Number(b) : a.localeCompare(b));
@@ -229,7 +230,7 @@ function discoverAttributesFromSchema(schema) {
     const fields = schema.fields || {}, enums = schema.fieldenums || {}, ranges = schema.fieldranges || {};
     const out = [];
     for (const [key, type] of Object.entries(fields)) {
-        const label = key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        const label = fieldLabel(key);
         if (type === 'number' && ranges[key]) {
             out.push({ key, label, type: 'numeric', values: [], numericRange: ranges[key] });
         } else if (enums[key]) {

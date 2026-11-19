@@ -59,22 +59,25 @@ def test_volume_layer_contract():
 def test_volume_rays_stop_at_opaque_meshes():
     """Meshes inside volumes: the box mesh's onBeforeRender renders the scene once more without the box into a
     render target with a depth texture, and the shader ends each ray at that depth, carried back to world through the
-    camera's clip -> world matrix; the box's own depth test is off (with it on, an opaque mesh in front of a far face
+    camera's near and far; the box's own depth test is off (with it on, an opaque mesh in front of a far face
     dropped the whole ray, so meshes looked pasted on top). Meshes made transparent are drawn after the box and blend
     over the volume (before, drawn first and painted over, they vanished)."""
     src = _text(JS / "VolumeSet.js")
+    helper = _function_body(src, "function depthTarget(existing, width, height)")
+    for word in ("new THREE.WebGLRenderTarget(", "new THREE.DepthTexture(", "existing.setSize(width, height)"):
+        assert word in helper
     pre = _method_body(src, "_renderDepth(renderer, scene, camera) {")
-    for word in ("new THREE.WebGLRenderTarget(", "new THREE.DepthTexture(", "renderer.getDrawingBufferSize(",
-                 "this._depthTarget.setSize(width, height)", "mesh.visible = false;", "renderer.render(scene, camera);",
+    for word in ("renderer.getDrawingBufferSize(", "this._depthTarget = depthTarget(this._depthTarget, width, height);",
+                 "mesh.visible = false;", "renderer.render(scene, camera);",
                  "renderer.autoClear = autoClear;", "renderer.setRenderTarget(target);", "mesh.visible = visible;",
                  "} finally {", "u.depthNear.value = camera.near;", "u.depthFar.value = camera.far;",
-                 "camera.getWorldDirection(u.viewDir.value);", "u.occlude.value = true;"):
+                 "camera.getWorldDirection(u.viewDir.value);", "u.occlude.value = occluders;"):
         assert word in pre
     assert pre.index("renderer.setRenderTarget(this._depthTarget);") < pre.index("renderer.render(scene, camera);")
     assert pre.index("renderer.render(scene, camera);") < pre.index("renderer.setRenderTarget(target);")
-    # No pass (and no framebuffer switch) while nothing visible writes depth: a volume alone, or only half-transparent meshes.
-    assert "scene.traverseVisible(o => { if (o !== mesh && o.material?.depthWrite) occluders = true; });" in pre
-    assert pre.index("if (!occluders) {") < pre.index("new THREE.WebGLRenderTarget(")
+    # No pass (and no framebuffer switch) while nothing visible writes depth and no half-transparent mesh shows.
+    assert "if (o.material.depthWrite !== false) occluders = true;" in pre
+    assert pre.index("if (!occluders && !split) {") < pre.index("depthTarget(this._depthTarget, width, height)")
     assert "mesh.onBeforeRender = (renderer, scene, camera) => this._renderDepth(renderer, scene, camera);" in src
     remove = _method_body(src, "_removeMesh() {")
     for word in ("this._depthTarget?.dispose();", "this._depthTarget = null;", "this._uniforms.sceneDepth.value = null;",
@@ -85,14 +88,56 @@ def test_volume_rays_stop_at_opaque_meshes():
     # (the projection's near and far; no cancellation as d nears 1), one depth step short, ends the march.
     for word in ("uniform sampler2D sceneDepth;", "uniform float depthNear;", "uniform float depthFar;",
                  "uniform vec3 viewDir;", "uniform bool occlude;", "vClip = gl_Position;",
-                 "vec2 uv = vClip.xy / vClip.w * 0.5 + 0.5;", "float d = texture(sceneDepth, uv).r;", "if (d < 1.0) {",
-                 "d = max(d - 1.0 / 16777215.0, 0.0);",
+                 "vec2 uv = vClip.xy / vClip.w * 0.5 + 0.5;", "float d = texture(sceneDepth, uv).r;",
+                 "const float DEPTH_STEP = 1.0 / 16777215.0;",
                  "float zv = depthNear * depthFar / (depthNear + (1.0 - d) * (depthFar - depthNear));",
-                 "tEnd = min(tEnd, zv / dot(rd, viewDir));"):
+                 "return zv / dot(rd, viewDir);",
+                 "if (d < 1.0) tEnd = min(tEnd, rayParam(max(d - DEPTH_STEP, 0.0), rd));"):
         assert word in src
     assert "invViewProj" not in src
-    assert src.index("tEnd = min(tEnd, zv / dot(rd, viewDir));") < src.index("if (tStart >= tEnd) discard;")
-    # Half-transparent meshes are drawn after the box (renderOrder 10) and blend over the volume.
+    assert src.index("if (d < 1.0) tEnd = min(tEnd, rayParam(max(d - DEPTH_STEP, 0.0), rd));") < src.index("if (tStart >= tEnd) discard;")
+
+
+def test_half_transparent_meshes_split_the_march():
+    """T26: a mesh below 100% opacity (transparent, no depth writes, drawn after the box) no longer jumps to the front:
+    a second pre-pass takes the nearest surface of any mesh, the first box mesh marches from that surface to the opaque
+    stop, the half-transparent meshes blend over it, and a second box mesh (renderOrder 30, the SEGMENT 1 material over
+    the same uniforms) marches from the camera to the surface over everything. Both pre-passes draw the scene with one
+    MeshDepthMaterial override (no lit material set up twice); without a split the second mesh's shader discards."""
+    src = _text(JS / "VolumeSet.js")
+    assert "const FRONT_RENDER_ORDER = 30;" in src
+    assert "new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, colorWrite: false })" in src
+    assert "defines: { SEGMENT: segment }" in src and "this._materialFront = material(1);" in src
+    pre = _method_body(src, "_renderDepth(renderer, scene, camera) {")
+    for word in ("else if (o.material.transparent && o.isMesh) transparents.push(o);", "else silent.push(o);",
+                 "const split = transparents.length > 0;", "scene.overrideMaterial = this._depthMaterial;",
+                 "for (const o of silent) o.visible = false;",
+                 "for (const o of transparents) o.visible = false;", "renderer.setRenderTarget(this._meshTarget);",
+                 "scene.overrideMaterial = override;", "front.visible = visibleFront;",
+                 "u.meshDepth.value = split ? this._meshTarget.depthTexture : null;", "u.split.value = split;"):
+        assert word in pre
+    assert pre.index("for (const o of transparents) o.visible = false;") < pre.index("renderer.setRenderTarget(this._depthTarget);")
+    # Everything hidden for a pass is shown again in the finally, the slice grid included (it writes no depth itself).
+    fin = pre[pre.index("} finally {"):]
+    for word in ("for (const o of transparents) o.visible = true;", "for (const o of silent) o.visible = true;"):
+        assert word in fin
+    assert "new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, colorWrite: false })" in src
+    for word in ("uniform sampler2D meshDepth;", "uniform bool split;", "#if SEGMENT == 1", "if (!split) discard;",
+                 "if (dm >= 1.0) discard;", "tEnd = min(tEnd, rayParam(max(dm - DEPTH_STEP, 0.0), rd));",
+                 "if (dm < 1.0) tStart = max(tStart, rayParam(min(dm + DEPTH_STEP, 1.0), rd));"):
+        assert word in src
+    # The front segment discards before any work without a split or a mesh at the pixel; the split comes before the discard.
+    shader = src[src.index("vec2 uv = vClip.xy"):]   # the fragment shader's main, from its first line
+    assert shader.index("if (!split) discard;") < shader.index("vec3 ro = cameraPosition;")
+    assert shader.index("if (dm < 1.0) tStart = max(tStart") < shader.index("if (tStart >= tEnd) discard;")
+    build = _method_body(src, "_rebuild() {")
+    assert "front.renderOrder = FRONT_RENDER_ORDER;" in build and "this.scene.add(front);" in build
+    assert "front.raycast = () => {};" in build and "this._front.geometry = geometry;" in build
+    remove = _method_body(src, "_removeMesh() {")
+    for word in ("this.scene.remove(this._front);", "this._meshTarget?.dispose();", "this._uniforms.split.value = false;"):
+        assert word in remove
+    assert "if (this._front) this._front.visible = u.slotCount.value > 0;" in src
+    # Half-transparent meshes are drawn after the first box (renderOrder 10); the split march (T26) draws the part in front after them.
     tm = _text(JS / "TileManager.js")
     assert "const TRANSPARENT_RENDER_ORDER = 20;" in tm
     body = _method_body(tm, "setOpacity(o) {")
@@ -213,6 +258,31 @@ def test_sidebar_sections_fold():
     assert "row.title = channel.name;" in channel_row and "name.title = channel.name;" in channel_row   # the full name on hover
 
 
+def test_feature_list_scrolls_inside_its_section():
+    """With more feature rows than fit, the virtualized list scrolls inside the
+    Features section instead of drawing over the sections below. A details element's content sits in a
+    ::details-content box (display: block), which broke the flex chain section -> selector -> list, so the list took
+    its full height; that box is now a flex column, the list grows from a height of 0 with a four-row floor, and the
+    section and selector keep their content's minimum (no min-height: 0), so a short window scrolls the sidebar."""
+    html = _text(VIEWER / "index.html")
+
+    def rule(selector: str) -> str:
+        found = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", html)
+        assert found, selector
+        return found.group(1)
+
+    content = rule("#feature-section[open]::details-content")
+    for declaration in ("display: flex", "flex-direction: column", "flex: 1"):
+        assert declaration in content, declaration
+    feature_list = rule(".feature-list")
+    for declaration in ("flex: 1 1 auto", "min-height: 104px", "overflow-y: auto"):
+        assert declaration in feature_list, declaration
+    assert re.search(r"(?<![-\w])height: 0;", feature_list)
+    assert "const ROW_H = 26;" in _text(JS / "FeatureSelector.js")   # 104px is four rows
+    for selector in ("#feature-section", "#feature-selector"):
+        assert "min-height: 0" not in rule(selector), selector
+
+
 def test_one_ray_through_all_volumes():
     """T13: one mesh over the union box and one GLSL3 ray march that samples every visible (volume, channel)
     slot through its own inverse affine, so the renderer has no per-volume meshes to sort (the flicker).
@@ -232,7 +302,7 @@ def test_one_ray_through_all_volumes():
     assert "from './VolumeSet.js'" in _text(JS / "main.js")
     main = _text(JS / "main.js")
     assert "new VolumeSet(scene, {" in main
-    assert "maxSlots: renderer.capabilities.maxTextures - 2" in main and "max3DTextureSize:" in main   # one unit for the atlas, one for the depth pre-pass
+    assert "maxSlots: renderer.capabilities.maxTextures - 3" in main and "max3DTextureSize:" in main   # one unit for the atlas, two for the pre-pass depth textures
     panel = _text(JS / "VolumePanel.js")
     assert "this.set.maxSlots" in panel and "MAX_SLOTS" not in panel
 
@@ -302,7 +372,7 @@ def test_empty_bricks_are_skipped():
                  "max: new Uint8Array([255])", "setEmptySkipping(on) {", "skipEmpty: { value: true }"):
         assert word in src, word
     main = _text(JS / "main.js")
-    assert "maxSlots: renderer.capabilities.maxTextures - 2" in main   # the atlas and the depth pre-pass take one unit each
+    assert "maxSlots: renderer.capabilities.maxTextures - 3" in main   # the atlas and the two pre-pass depth textures take one unit each
 
 
 def test_raster_zoom_slider_shows_another_level():
@@ -406,3 +476,58 @@ def test_both_media_types_are_accepted():
     tm = _text(JS / "TileManager.js")
     assert "application/vnd.mudm.volume-shard" in tm
     assert "a.media_type === BRICKS_MEDIA_TYPE || a.media_type === SHARD_MEDIA_TYPE" in tm
+
+
+# --- OME-Zarr stores (the third raster carrier) ---
+
+ZARR_EXPORTS = ("OME_ZARR_MEDIA_TYPE", "parseGroup", "parseArray", "levelTable", "chooseLevel", "chunkKey",
+                "shardIndexLength", "parseShardIndex", "decodeChunk", "windowOf")
+
+
+def test_ome_zarr_assets_are_volume_assets():
+    """TileManager hands OME-Zarr raster assets to the volume set beside the bricks and shard assets."""
+    tm = _text(JS / "TileManager.js")
+    assert "import { OME_ZARR_MEDIA_TYPE } from './ZarrVolume.js';" in tm
+    body = _method_body(tm, "async init(featuresData = null, descriptorName = null)")
+    line = body[body.index("this.volumeAssets = assets.filter("):]
+    line = line[:line.index("\n")]
+    assert "a.media_type === OME_ZARR_MEDIA_TYPE" in line and "a.role === 'raster'" in line
+
+
+def test_zarr_module_exports():
+    src = _text(JS / "ZarrVolume.js")
+    for name in ZARR_EXPORTS:
+        assert f"export function {name}(" in src or f"export const {name} " in src, name
+    assert "export const OME_ZARR_MEDIA_TYPE = 'application/vnd.ome.zarr';" in src
+    assert "from 'three'" not in src   # runs in a plain JS engine (the jsc harness)
+    for message in ("not an OME-Zarr image group", "OME-Zarr on Zarr v2 is not supported (only 0.5 on Zarr v3)",
+                    "the store has no levels", "unsupported Zarr codec: ", "unsupported Zarr data type: ",
+                    "unsupported chunk key encoding", "the store's levels do not nest"):
+        assert message in src, message
+
+
+def test_volume_layer_reads_stores():
+    """The layer keeps a level table for every source kind and opens a store's metadata before its first level;
+    a store's preview is its coarsest level through the common assembly; shard indexes are read by suffix
+    ranges; the level starts at the windowed fill value; edge chunks are placed with the full chunk's stride."""
+    src = _text(JS / "VolumeLayer.js")
+    assert "from './ZarrVolume.js'" in src
+    for word in ("_openStore(", "this._levels", "preview", "bytes=-${", "levelMatrixOf(",
+                 "[VolumeLayer] a volume lists several carriers; drawing the first-listed kind",
+                 "the store's coarsest level exceeds the level budget (raise ?volumeBudget=)",
+                 "_assembleLevel(name, 0, { preview: true })",
+                 "the store's coarsest level exceeds the GPU's 3D texture size", "range requests not supported",
+                 "has the wrong size", "fillValue", "chooseLevel("):
+        assert word in src, word
+    assert "export function levelMatrixOf(matrix4, [fx, fy, fz], [hx, hy, hz])" in src
+    assert "return levelMatrixOf(matrix4, [s, s, s], [h, h, h]);" in _function_body(src, "export function levelMatrix(")
+    load = _method_body(src, "    async load(")
+    assert "this._openStore(" in load and "chooseLevel(this._levels" in load
+    texture = _method_body(src, "    loadTexture(name)")
+    assert "ch.zarr" in texture and "_assembleLevel(name, 0, { preview: true })" in texture
+    assert "levelMatrixOf(this._affine" in _method_body(src, "    affineOf(name)")
+    assert "this._levels[" in _method_body(src, "    dimsOf(name)")
+    assert "displayValue(level.meta.fillValue" in _method_body(src, "async _assembleLevel(")
+    fetch_into = _method_body(src, "async _fetchInto(")
+    assert "const from = (k * sy + j) * sx;" in fetch_into and "this._chunkWork(" in fetch_into
+    assert "if (ch.zarr) return this._storeDirectory(ch, zoom);" in _method_body(src, "async _fetchDirectory(")

@@ -24,12 +24,13 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import math
 from math import ceil
 from pathlib import Path
 
 import numpy as np
 
-from .volume_tiles import DEFAULT_BRICK, _NAME, _grid, downsample, level_size, max_zoom_for  # noqa: F401
+from .volume_tiles import DEFAULT_BRICK, _NAME, downsample, max_zoom_for
 
 OME_ZARR_MEDIA_TYPE = "application/vnd.ome.zarr"
 RANGES_PATH = "mudm/ranges"
@@ -43,7 +44,7 @@ def _zarr():
     try:
         import zarr
     except ImportError as exc:  # pragma: no cover - depends on the environment
-        raise ImportError("OME-Zarr writing needs the zarr extra: uv sync --extra zarr") from exc
+        raise ImportError("OME-Zarr reading and writing need the zarr extra: uv sync --extra zarr") from exc
     return zarr
 
 
@@ -105,6 +106,17 @@ def write_ome_zarr_volume(
     if len(spacing) != 3 or min(spacing) <= 0:
         raise ValueError("spacing must be three positive numbers")
     names = list(channels)
+    fwin: dict[str, tuple[float, float]] = {}
+    for n in names:
+        try:
+            low, high = float(windows[n][0]), float(windows[n][1])
+        except (TypeError, ValueError, IndexError):
+            raise ValueError(f"window of {n} must be two numbers") from None
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError(f"window of {n} must be two finite numbers")
+        if dtype == np.uint16 and not high > low:
+            raise ValueError(f"window of {n} must have high above low")
+        fwin[n] = (low, high)
     palette = dict(colors or {})
     if any(not _COLOR.fullmatch(c) for c in palette.values()):
         raise ValueError("colors must be rrggbb")
@@ -166,6 +178,7 @@ def write_ome_zarr_volume(
             compressors=None,
             fill_value=0,
             dimension_names=["c", "z", "y", "x", "minmax"],
+            config={"write_empty_chunks": True},
         )
         r[...] = ranges
         f = 2**i
@@ -181,7 +194,7 @@ def write_ome_zarr_volume(
     full = (0, 255) if dtype == np.uint8 else (0, 65535)
     omero = []
     for index, n in enumerate(names):
-        low, high = windows[n]
+        low, high = fwin[n]
         if dtype == np.uint8:
             start, end = 0, 255
         else:
@@ -210,7 +223,7 @@ def write_ome_zarr_volume(
 
     assets = []
     for index, n in enumerate(names):
-        low, high = windows[n]
+        low, high = fwin[n]
         assets.append({
             "role": "raster",
             "href": f"{subdir}/{store_name}",
@@ -219,9 +232,17 @@ def write_ome_zarr_volume(
             "title": n,
             "is_default": index == 0,
             "mudm:channel_index": index,
-            "mudm:window": [float(low), float(high)],
+            "mudm:window": [low, high],
         })
     return assets
+
+
+def _check_rank(shape: list[int]) -> None:
+    rank = len(shape)
+    if not 3 <= rank <= 5:
+        raise ValueError(f"unsupported rank {rank}: expected 3 to 5 axes")
+    if rank == 5 and shape[0] != 1:
+        raise ValueError("a time axis of size above 1 is not supported")
 
 
 def read_ome_zarr_level(dataset_dir: Path, asset: dict, zoom: int) -> np.ndarray:
@@ -235,8 +256,15 @@ def read_ome_zarr_level(dataset_dir: Path, asset: dict, zoom: int) -> np.ndarray
     if not 0 <= zoom < len(paths):
         raise ValueError(f"zoom {zoom} out of range 0..{len(paths) - 1}")
     arr = root[paths[len(paths) - 1 - zoom]]
+    shape = [int(v) for v in arr.shape]
+    _check_rank(shape)
     index = int(asset.get("mudm:channel_index", 0))
-    return np.asarray(arr[index] if arr.ndim >= 4 else arr[...])
+    if arr.ndim == 3:
+        return np.asarray(arr[...])
+    n_channels = shape[-4]
+    if not 0 <= index < n_channels:
+        raise ValueError(f"channel index {index} out of range 0..{n_channels - 1}")
+    return np.asarray(arr[(0,) * (arr.ndim - 4) + (index,)])
 
 
 def _read_json(path: Path) -> dict:
@@ -272,10 +300,7 @@ def describe_ome_zarr(group_dir: Path, href: str) -> dict:
     array = _read_json(group_dir / datasets[0]["path"] / "zarr.json")
     shape = [int(v) for v in array["shape"]]
     rank = len(shape)
-    if not 3 <= rank <= 5:
-        raise ValueError(f"unsupported rank {rank}: expected 3 to 5 axes")
-    if rank == 5 and shape[0] != 1:
-        raise ValueError("a time axis of size above 1 is not supported")
+    _check_rank(shape)
     n_channels = shape[1] if rank == 5 else shape[0] if rank == 4 else 1
     nz, ny, nx = shape[-3:]
 
@@ -297,21 +322,26 @@ def describe_ome_zarr(group_dir: Path, href: str) -> dict:
     tz, ty, tx = t2
     matrix = [[sx, 0, 0, tx], [0, sy, 0, ty], [0, 0, sz, tz], [0, 0, 0, 1]]
 
-    space = [a for a in ms.get("axes", [])][-3:]
-    units = {a.get("name"): a.get("unit") for a in space}
+    # The last three axes are slice, row and column (z, y, x) whatever their names: units by position.
+    space = list(ms.get("axes") or [])[-3:]
     axes = []
-    for label, key in (("x", "x"), ("y", "y"), ("z", "z")):
+    for label, back in (("x", 1), ("y", 2), ("z", 3)):
         axis = {"name": label, "type": "space"}
-        unit = units.get(key) or (units.get(key.upper()))
+        entry = space[-back] if len(space) >= back else None
+        unit = entry.get("unit") if isinstance(entry, dict) else None
         if unit:
             axis["unit"] = unit
         axes.append(axis)
 
     omero = (ome.get("omero") or {}).get("channels") or []
     assets = []
+    seen: set[str] = set()
     for i in range(n_channels):
         entry = omero[i] if i < len(omero) else {}
         label = entry.get("label") or f"c{i}"
+        if label in seen:  # channels are named by their labels: a repeated one gets its index
+            label = f"{label}-{i}"
+        seen.add(label)
         asset = {
             "role": "raster",
             "href": href,

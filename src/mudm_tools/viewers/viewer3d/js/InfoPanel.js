@@ -5,25 +5,7 @@
  * feature properties from node.userData (set by glTF extras).
  */
 import * as THREE from 'three';
-
-const DISPLAY_FIELDS = [
-    ['name', 'Name'],
-    ['acronym', 'Acronym'],
-    ['cell_type', 'Cell Type'],
-    ['body_id', 'Body ID'],
-    ['brain_regions', 'Brain Regions'],
-    ['pre', 'Pre-synapses'],
-    ['post', 'Post-synapses'],
-    ['status', 'Status'],
-    ['status_label', 'Status Label'],
-    ['soma_radius', 'Soma Radius'],
-    ['size_voxels', 'Size (voxels)'],
-    ['ccf_id', 'CCF ID'],
-    ['parent_name', 'Parent'],
-    ['vertex_count', 'Vertices'],
-    ['face_count', 'Faces'],
-    ['link', 'Link'],
-];
+import { DISPLAY_FIELDS, fieldLabel } from './fieldLabels.js';
 
 export class InfoPanel {
     constructor(camera, scene, canvas) {
@@ -113,10 +95,8 @@ export class InfoPanel {
 
         // No whitelist — display ALL metadata. DISPLAY_FIELDS is used only to give
         // known fields friendly labels and a preferred order; every other field is
-        // shown too, with a humanized label. Object/array values (e.g. the internal
-        // `tiles` list) are skipped since they aren't scalar metadata.
-        const LABELS = Object.fromEntries(DISPLAY_FIELDS);
-        const humanize = k => k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        // shown too, with a humanized label (fieldLabel). Object/array values (e.g. the
+        // internal `tiles` list) are skipped since they aren't scalar metadata.
         const order = DISPLAY_FIELDS.map(([k]) => k).filter(k => k in props);
         for (const k of Object.keys(props)) if (!order.includes(k)) order.push(k);
 
@@ -131,7 +111,7 @@ export class InfoPanel {
 
             const tr = document.createElement('tr');
             const tdLabel = document.createElement('td');
-            tdLabel.textContent = LABELS[key] || humanize(key);
+            tdLabel.textContent = fieldLabel(key);
             const tdVal = document.createElement('td');
 
             if (key === 'link' && typeof val === 'string' && val.startsWith('/') && !val.startsWith('//')) {

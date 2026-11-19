@@ -139,22 +139,113 @@ def test_unsharded_store_writes_a_file_per_chunk(tmp_path, cubes):
     assert [p.relative_to(ds2 / STORE / "0" / "c").as_posix() for p in files] == ["0/0/0/0"]
 
 
+def _mean_down(cube):
+    pad = [(0, n % 2) for n in cube.shape]
+    c = np.pad(cube, pad, mode="edge")
+    z, y, x = (n // 2 for n in c.shape)
+    sums = c.reshape(z, 2, y, 2, x, 2).sum(axis=(1, 3, 5), dtype=np.uint32)
+    return np.rint(sums / 8.0).astype(np.uint16)
+
+
 def test_uint16_keeps_its_values_and_window(tmp_path):
     rng = np.random.default_rng(3)
-    w = rng.integers(0, 65536, (20, 40, 50), dtype=np.uint16)
+    w = rng.integers(60000, 65536, (20, 40, 50), dtype=np.uint16)
+    w[:8, :8, :8] = np.linspace(300, 511, 512).astype(np.uint16).reshape(8, 8, 8)
     ds = tmp_path / "ds"
+    # numpy scalars are accepted for the window
     assets = write_ome_zarr_volume(
-        ds, {"w": w}, windows={"w": (100, 4000)}, spacing=(1, 1, 1), brick=BRICK
+        ds, {"w": w}, windows={"w": (np.uint16(100), np.int64(4000))}, spacing=(1, 1, 1), brick=BRICK
     )
     k = max_zoom_for((50, 40, 20), BRICK)
-    top = read_ome_zarr_level(ds, assets[0], k)
-    assert top.dtype == np.uint16 and np.array_equal(top, w)
+    levels = {k: w}
+    for z in range(k - 1, -1, -1):
+        levels[z] = _mean_down(levels[z + 1])
+    for zoom in range(k + 1):
+        got = read_ome_zarr_level(ds, assets[0], zoom)
+        assert got.dtype == np.uint16 and np.array_equal(got, levels[zoom])
     win = _attrs(ds)["ome"]["omero"]["channels"][0]["window"]
-    assert win == {"min": 0, "max": 65535, "start": 100, "end": 4000}
+    assert win == {"min": 0, "max": 65535, "start": 100.0, "end": 4000.0}
+    assert assets[0]["mudm:window"] == [100.0, 4000.0]
     r = zarr.open_array(ds / STORE / "mudm" / "ranges" / "0", mode="r")[...]
-    cz, cy, cx = (min(32, s) for s in w.shape)
-    sub = w[:cz, :cy, :cx]
+    sub = w[:32, :32, :32]
     assert r[0, 0, 0, 0].tolist() == [int(sub.min()) // 256, int(sub.max()) // 256]
+    corner = w[:8, :8, :8]
+    assert int(corner.max()) == 511 and int(corner.max()) // 256 == 1  # floor, not rounding
+    small = tmp_path / "small"
+    write_ome_zarr_volume(
+        small, {"w": np.full((4, 4, 4), 511, np.uint16)}, windows={"w": (0, 600)}, spacing=(1, 1, 1)
+    )
+    r = zarr.open_array(small / STORE / "mudm" / "ranges" / "0", mode="r")[...]
+    assert r[0, 0, 0, 0].tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("bad", [(float("nan"), 1), (5, 5), (4000, 100), (0, float("inf"))])
+def test_bad_window_raises_before_the_folder_changes(tmp_path, bad):
+    ds = tmp_path / "ds"
+    keep = ds / "volume" / "volume.ome.zarr"
+    keep.mkdir(parents=True)
+    (keep / "marker.txt").write_text("keep")
+    with pytest.raises(ValueError, match="window"):
+        write_ome_zarr_volume(
+            ds, {"w": np.ones((4, 4, 4), np.uint16)}, windows={"w": bad}, spacing=(1, 1, 1)
+        )
+    assert (keep / "marker.txt").read_text() == "keep"
+
+
+def test_equal_window_is_accepted_for_uint8(tmp_path):
+    (asset,) = write_ome_zarr_volume(
+        tmp_path / "ds", {"w": np.ones((4, 4, 4), np.uint8)}, windows={"w": (7.0, 7.0)}, spacing=(1, 1, 1)
+    )
+    assert asset["mudm:window"] == [7.0, 7.0]
+
+
+def test_all_zero_only_channel_has_its_ranges_chunks(tmp_path):
+    ds = tmp_path / "ds"
+    write_ome_zarr_volume(
+        ds, {"zero": np.zeros((30, 70, 100), np.uint8)}, windows={"zero": (0, 1)}, spacing=(1, 1, 1), brick=BRICK
+    )
+    k = max_zoom_for((100, 70, 30), BRICK)
+    for i in range(k + 1):
+        assert (ds / STORE / "mudm" / "ranges" / str(i) / "c" / "0" / "0" / "0" / "0" / "0").is_file()
+
+
+def test_all_zero_channel_still_has_its_ranges_chunks(tmp_path, cubes):
+    ds = tmp_path / "ds"
+    write_ome_zarr_volume(
+        ds, {"zero": np.zeros_like(cubes[0]), "alpha": cubes[0]},
+        windows={"zero": (0, 1), "alpha": (0, 1)}, spacing=(1, 1, 1), brick=BRICK,
+    )
+    k = max_zoom_for((100, 70, 30), BRICK)
+    for i in range(k + 1):
+        assert (ds / STORE / "mudm" / "ranges" / str(i) / "c" / "0" / "0" / "0" / "0" / "0").is_file()
+
+
+def _rank_store(tmp_path, name, shape, axes):
+    g = zarr.open_group(tmp_path / name, mode="w")
+    arr = g.create_array("0", shape=shape, chunks=shape, dtype="uint8", dimension_names=[a["name"] for a in axes])
+    data = np.arange(int(np.prod(shape)), dtype=np.uint8).reshape(shape)
+    arr[...] = data
+    g.attrs["ome"] = {"version": "0.5", "multiscales": [{"axes": axes, "datasets": [
+        {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0] * len(shape)}]}]}]}
+    return data
+
+
+def test_read_level_on_rank_5_and_rank_3_stores(tmp_path):
+    sp = [{"name": n, "type": "space"} for n in "zyx"]
+    ch = {"name": "c", "type": "channel"}
+    tm = {"name": "t", "type": "time"}
+    data = _rank_store(tmp_path, "r5", (1, 2, 3, 4, 5), [tm, ch] + sp)
+    d = describe_ome_zarr(tmp_path / "r5", "r5")
+    for i, asset in enumerate(d["assets"]):
+        got = read_ome_zarr_level(tmp_path, asset, 0)
+        assert np.array_equal(got, data[0, i])
+    data3 = _rank_store(tmp_path, "r3", (3, 4, 5), sp)
+    (asset,) = describe_ome_zarr(tmp_path / "r3", "r3")["assets"]
+    assert np.array_equal(read_ome_zarr_level(tmp_path, asset, 0), data3)
+    assert np.array_equal(read_ome_zarr_level(tmp_path, {**asset, "mudm:channel_index": 1}, 0), data3)
+    _rank_store(tmp_path, "t2", (2, 1, 3, 4, 5), [tm, ch] + sp)
+    with pytest.raises(ValueError, match="time axis"):
+        read_ome_zarr_level(tmp_path, {"href": "t2"}, 0)
 
 
 def test_rejects_bad_channels(tmp_path):
@@ -247,3 +338,20 @@ def test_describe_ome_zarr_composes_transforms(tmp_path):
     p2 = _hand(tmp_path, "e", (4, 4, 4), sp, zarr_format=2)
     with pytest.raises(ValueError):
         describe_ome_zarr(p2, "e")
+
+
+def test_describe_ome_zarr_units_by_position_and_unique_channel_names(tmp_path):
+    # Space axes named otherwise than z, y, x keep their units (taken by position), and a repeated omero label
+    # becomes unique by the channel's index, so every asset names its own channel.
+    axes = [{"name": "ch", "type": "channel"}, {"name": "depth", "type": "space", "unit": "micrometer"},
+            {"name": "row", "type": "space", "unit": "nanometer"}, {"name": "col", "type": "space", "unit": "millimeter"}]
+    p = _hand(tmp_path, "g", (4, 3, 4, 5), axes)
+    meta = json.loads((p / "zarr.json").read_text())
+    meta["attributes"]["ome"]["omero"] = {"channels": [{"label": "dapi"}, {"label": "dapi"}, {"label": "gfp"}, {"label": "dapi"}]}
+    (p / "zarr.json").write_text(json.dumps(meta))
+    d = describe_ome_zarr(p, "g")
+    assert [(a["name"], a.get("unit")) for a in d["multiscale"]["axes"]] == [
+        ("x", "millimeter"), ("y", "nanometer"), ("z", "micrometer")]
+    assert [a["channel"] for a in d["assets"]] == ["dapi", "dapi-1", "gfp", "dapi-3"]
+    assert [a["title"] for a in d["assets"]] == ["dapi", "dapi-1", "gfp", "dapi-3"]
+    assert [a["mudm:channel_index"] for a in d["assets"]] == [0, 1, 2, 3]

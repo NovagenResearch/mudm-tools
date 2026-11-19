@@ -11,6 +11,9 @@
     [TileJSON-for-muDM reference](../reference/tilejson.md); for the practical
     raster/vector tiling workflow, see the [2D Tiling guide](2d-tiling.md).
 
+!!! info "In practice"
+    mudm-tools writes OME-Zarr 0.5 (Zarr v3) volumes and the 3D viewer reads them, as muDM `role: "raster"` assets with the media type `application/vnd.ome.zarr`: the descriptor holds the matrix, the frame and the links to meshes, and the store holds the voxels, windows and colours. A store from elsewhere opens through a descriptor built by `describe_ome_zarr`. See [Volume datasets](3d-tiling.md#volume-datasets).
+
 ## Introduction
 
 [OME Next-Generation File Format](https://ngff.openmicroscopy.org/latest/) is a

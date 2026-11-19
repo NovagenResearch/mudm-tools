@@ -14,6 +14,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { ogcBoxToBox3, computeSSE } from './BoundingVolume.js';
+import { OME_ZARR_MEDIA_TYPE } from './ZarrVolume.js';
 
 const MAX_CONCURRENT_LOADS = 6;
 const DEFAULT_GPU_MB = 1024;
@@ -26,9 +27,10 @@ const BRICKS_MEDIA_TYPE = 'application/vnd.mudm.volume-bricks';
 /** The media type of a 3D raster asset stored as one shard file per channel and level (read by byte ranges). */
 const SHARD_MEDIA_TYPE = 'application/vnd.mudm.volume-shard';
 /**
- * The render order of a batch or mesh drawn half-transparent: above the volume set's box (10, VolumeSet.js), so it is
- * drawn after the volume and blends over it instead of being painted over by the ray march. Opaque, it keeps the
- * default 0: the volume's depth pre-pass sees it and ends its rays at the surface.
+ * The render order of a batch or mesh drawn half-transparent: between the volume set's two box meshes (10 and 30,
+ * VolumeSet.js), so it is drawn over the part of the volume behind it and under the part in front of it (the set
+ * splits its march at the nearest mesh surface). Opaque, it keeps the default 0: the volume's depth pre-pass sees it
+ * and ends its rays at the surface.
  */
 const TRANSPARENT_RENDER_ORDER = 20;
 
@@ -86,10 +88,10 @@ export class TileManager {
         /** Parsed muDM TileModel descriptor (tilejson.json / tilejson3d.json), or null until init() loads it. */
         this.descriptor = null;
         /**
-         * Every volume bricks or shard asset of the descriptor (`role: "raster"` with the media type
-         * BRICKS_MEDIA_TYPE or SHARD_MEDIA_TYPE), in its order (the asset objects; drawn by VolumeSet in main.js). An
-         * href starting with '/' is a server path; any other is relative to baseUrl. Raster assets
-         * of other media types are left to other readers.
+         * Every volume bricks, shard or OME-Zarr asset of the descriptor (`role: "raster"` with the media type
+         * BRICKS_MEDIA_TYPE, SHARD_MEDIA_TYPE or OME_ZARR_MEDIA_TYPE), in its order (the asset objects; drawn by
+         * VolumeSet in main.js). An href starting with '/' is a server path; any other is relative to baseUrl.
+         * Raster assets of other media types are left to other readers.
          */
         this.volumeAssets = [];
         /** href template of the first bricks asset, or null (kept for callers that know one volume only). */
@@ -232,10 +234,10 @@ export class TileManager {
                 // unreadable descriptor — try the next name, else fall back to features.json metadata
             }
         }
-        // The volumes declared by the descriptor (drawn by VolumeSet in main.js): its bricks assets,
-        // and whether it still lists the flat sidecar.
+        // The volumes declared by the descriptor (drawn by VolumeSet in main.js): its bricks, shard and
+        // OME-Zarr assets, and whether it still lists the flat sidecar.
         const assets = this.descriptor?.assets ?? [];
-        this.volumeAssets = assets.filter(a => a.role === 'raster' && (a.media_type === BRICKS_MEDIA_TYPE || a.media_type === SHARD_MEDIA_TYPE));
+        this.volumeAssets = assets.filter(a => a.role === 'raster' && (a.media_type === BRICKS_MEDIA_TYPE || a.media_type === SHARD_MEDIA_TYPE || a.media_type === OME_ZARR_MEDIA_TYPE));
         this.volumeAsset = this.volumeAssets[0]?.href ?? null;
         this.volumeLegacy = assets.some(a => a.role === 'volume');
 
@@ -383,7 +385,7 @@ export class TileManager {
     /**
      * Set main-view neuron opacity (0..1). Applies to all loaded meshes and is
      * remembered for tiles loaded later (see _loadTile). 1 = solid/opaque. Below 1 a mesh writes no
-     * depth and is drawn after the volumes (TRANSPARENT_RENDER_ORDER), so it blends over them.
+     * depth and is drawn between the two parts of the volumes' march (TRANSPARENT_RENDER_ORDER).
      */
     setOpacity(o) {
         this._opacity = o;
