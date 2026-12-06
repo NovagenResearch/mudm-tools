@@ -23,6 +23,7 @@ import csv
 import gzip
 import json
 import math
+import re
 import shutil
 import tempfile
 import time
@@ -78,7 +79,11 @@ class XeniumConverter:
             point_zoom_offset (int): Transcripts start at max_zoom - offset. Default: 3.
             id_column (str): Boundary ID column name. Default: "cell_id".
             skip_raster (bool): Skip raster tile generation. Default: False.
+            max_batch_bytes (int): Byte budget of the vector-tile and Parquet
+                encoding of each layer. Default: 8 GiB.
         """
+        import pyarrow.parquet as pq
+
         from mudm_tools._rs import StreamingTileGenerator2D
         from mudm_tools.tiling2d import generate_pbf
 
@@ -91,6 +96,10 @@ class XeniumConverter:
         point_zoom_offset = config.get("point_zoom_offset", 3)
         id_column = config.get("id_column", "cell_id")
         skip_raster = config.get("skip_raster", False)
+        # One budget for both encoding steps of a layer. Vector tiles: a layer
+        # is read whole when twice its estimate fits, else in buckets of whole
+        # tiles. Parquet: a chunk of shard files holds a third of it in estimate.
+        max_batch_bytes = config.get("max_batch_bytes", 8 * 1024**3)
 
         # Path B (expression_lod): per-cell expression as muDM feature properties
         # on the cells layer — emitted to BOTH the PBF (MVT props) and the
@@ -186,6 +195,9 @@ class XeniumConverter:
                 )
                 layer_fields[layer_name] = {"gene_name": "String"}
             else:
+                # A `label_id` column numbers the rings of an id: one feature per ring.
+                # Only the schema is read here, not the data.
+                has_rings = "label_id" in pq.read_schema(parquet_path).names
                 count = gen.add_parquet_polygons(
                     str(parquet_path),
                     id_col,
@@ -194,6 +206,7 @@ class XeniumConverter:
                     layer_name,
                     tile_bounds,
                     coord_scale,
+                    ring_col="label_id" if has_rings else None,
                 )
                 layer_fields[layer_name] = {"cell_id": "String"}
 
@@ -240,7 +253,7 @@ class XeniumConverter:
                 mtx_dir = data_dir / "cell_feature_matrix"
                 if mtx_dir.is_dir():
                     print(
-                        "  Emitting facet store (expression.parquet + categorical.parquet)"
+                        "  Emitting facet store (facets/expression.parquet)"
                         + (" + expression.zarr" if facets_cfg.get("emit_zarr") else "")
                         + "...",
                         end=" ",
@@ -266,7 +279,10 @@ class XeniumConverter:
             print("  Encoding PBF...", end=" ", flush=True)
             t0 = time.time()
             mvt_tmp = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"mvt_{layer_name}_"))
-            generate_pbf(gen, str(mvt_tmp), tile_bounds, simplify=True, layer_name=layer_name)
+            generate_pbf(
+                gen, str(mvt_tmp), tile_bounds, simplify=True, layer_name=layer_name,
+                max_batch_bytes=max_batch_bytes,
+            )
             t_pbf = time.time() - t0
             print(f"done ({t_pbf:.1f}s)", flush=True)
 
@@ -276,10 +292,13 @@ class XeniumConverter:
             pq_tmp = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"pq_{layer_name}_"))
             # G1 (streaming_review.md §G): bounded path (was unbounded
             # generate_parquet_native). Peak scales with max_batch_bytes
-            # (default 2 GB), not the transcript/cell corpus size.
+            # (the config key above), not the transcript/cell corpus size.
             pq_rows = gen.generate_parquet_native_partitioned(
-                str(pq_tmp), tile_bounds, simplify=True
+                str(pq_tmp), tile_bounds, simplify=True, max_batch_bytes=max_batch_bytes
             )
+            # Release the generator: its fragment folder goes now, not when the
+            # name is next bound (for the last layer, after the merges below).
+            del gen
             t_pq = time.time() - t0
             print(f"{pq_rows:,} rows ({t_pq:.1f}s)", flush=True)
 
@@ -291,16 +310,8 @@ class XeniumConverter:
         t0 = time.time()
         mvt_dir = out_dir / "vectors"
         mvt_dir.mkdir(parents=True, exist_ok=True)
-        tile_files: dict[str, list[bytes]] = {}
-        for layer_name, mvt_tmp, _ in layer_tmp_dirs:
-            for pbf_path in mvt_tmp.rglob("*.pbf"):
-                key = str(pbf_path.relative_to(mvt_tmp))
-                tile_files.setdefault(key, []).append(pbf_path.read_bytes())
-        for rel_path, chunks in tile_files.items():
-            merged_path = mvt_dir / rel_path
-            merged_path.parent.mkdir(parents=True, exist_ok=True)
-            merged_path.write_bytes(b"".join(chunks))
-        print(f"{len(tile_files)} tiles ({time.time() - t0:.1f}s)", flush=True)
+        n_tiles = _merge_tile_trees([mvt_tmp for _, mvt_tmp, _ in layer_tmp_dirs], mvt_dir)
+        print(f"{n_tiles} tiles ({time.time() - t0:.1f}s)", flush=True)
 
         # Merge Parquet
         print("Merging Parquet partitions...", end=" ", flush=True)
@@ -331,7 +342,7 @@ class XeniumConverter:
             "minzoom": 0,
             "maxzoom": vector_max_zoom,
             "bounds": list(tile_bounds),
-            "tile_count": len(tile_files),
+            "tile_count": n_tiles,
             "vector_layers": [
                 {
                     "id": name,
@@ -347,8 +358,6 @@ class XeniumConverter:
 
         # Write metadata.json
         # Compute bounds_um from parquet files
-        import polars as pl
-
         bounds_um = self._compute_bounds_um(data_dir, layers)
 
         vector_layers = []
@@ -399,10 +408,7 @@ class XeniumConverter:
         # Write gene_list.json for the viewer gene filter
         transcripts_path = data_dir / "transcripts.parquet"
         if transcripts_path.exists():
-            df = pl.read_parquet(transcripts_path, columns=["feature_name"])
-            if df.schema["feature_name"] == pl.Binary:
-                df = df.with_columns(pl.col("feature_name").cast(pl.Utf8))
-            genes = sorted(df["feature_name"].unique().to_list())
+            genes = _distinct_names(transcripts_path)
             (out_dir / "gene_list.json").write_text(json.dumps(genes))
             print(f"Wrote gene_list.json ({len(genes)} genes)", flush=True)
 
@@ -413,7 +419,7 @@ class XeniumConverter:
             "total_time": total_time,
             "timings": timings,
             "layer_counts": layer_counts,
-            "tile_count": len(tile_files),
+            "tile_count": n_tiles,
         }
 
     def _read_um_per_px(self, experiment_path: Path) -> float:
@@ -484,25 +490,78 @@ class XeniumConverter:
         return {"max_zoom": max_zoom, "image_size_px": [w, h]}, max_zoom
 
     def _compute_bounds_um(self, data_dir, layers):
-        import polars as pl
-
         xmin, ymin = float("inf"), float("inf")
         xmax, ymax = float("-inf"), float("-inf")
         for _, path, _, _ in layers:
             if not path.exists():
                 continue
-            df = pl.read_parquet(path)
-            if "vertex_x" in df.columns:
-                xmin = min(xmin, df["vertex_x"].min())
-                xmax = max(xmax, df["vertex_x"].max())
-                ymin = min(ymin, df["vertex_y"].min())
-                ymax = max(ymax, df["vertex_y"].max())
-            elif "x_location" in df.columns:
-                xmin = min(xmin, df["x_location"].min())
-                xmax = max(xmax, df["x_location"].max())
-                ymin = min(ymin, df["y_location"].min())
-                ymax = max(ymax, df["y_location"].max())
+            b = _bounds_of(path)
+            if b is None:
+                continue
+            xmin = min(xmin, b[0])
+            ymin = min(ymin, b[1])
+            xmax = max(xmax, b[2])
+            ymax = max(ymax, b[3])
         return (xmin, ymin, xmax, ymax)
+
+
+# ---------------------------------------------------------------------------
+# Bounded-memory helpers: memory scales with a batch or one tile, not the input
+# ---------------------------------------------------------------------------
+
+
+def _bounds_of(path: Path) -> tuple[float, float, float, float] | None:
+    """Raw ``(xmin, ymin, xmax, ymax)`` of a vertex or location table, else None.
+
+    Uses a lazy scan collected with the streaming engine, so only the two
+    coordinate columns are read, batch by batch. Row-group statistics are not
+    used: they can disagree with the eager result on NaN.
+    """
+    import polars as pl
+
+    lf = pl.scan_parquet(path)
+    cols = lf.collect_schema().names()
+    if "vertex_x" in cols:
+        xc, yc = "vertex_x", "vertex_y"
+    elif "x_location" in cols:
+        xc, yc = "x_location", "y_location"
+    else:
+        return None
+    row = (
+        lf.select(
+            pl.col(xc).min().alias("xmin"),
+            pl.col(yc).min().alias("ymin"),
+            pl.col(xc).max().alias("xmax"),
+            pl.col(yc).max().alias("ymax"),
+        )
+        .collect(engine="streaming")
+        .row(0)
+    )
+    return row
+
+
+def _distinct_names(path: Path, column: str = "feature_name") -> list[str]:
+    """Sorted distinct values of ``column``; binary values are cast to text."""
+    import polars as pl
+
+    lf = pl.scan_parquet(path).select(column)
+    if lf.collect_schema()[column] == pl.Binary:
+        lf = lf.select(pl.col(column).cast(pl.Utf8))
+    df = lf.select(pl.col(column).unique()).collect(engine="streaming")
+    return sorted(df[column].to_list())
+
+
+def _merge_tile_trees(layer_dirs: list[Path], out_dir: Path) -> int:
+    """Write each tile as the concatenation of the layers' tiles; return the tile count."""
+    rels = sorted({str(p.relative_to(d)) for d in layer_dirs for p in d.rglob("*.pbf")})
+    for rel in rels:
+        merged = b"".join(
+            (d / rel).read_bytes() for d in layer_dirs if (d / rel).is_file()
+        )
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(merged)
+    return len(rels)
 
 
 # ---------------------------------------------------------------------------
@@ -726,32 +785,9 @@ def _load_xenium_expression_mtx(
 
     Matrix is stored in MatrixMarket convention (features × cells), 1-based
     row/column indices. Barcodes correspond to integer ``cell_id`` values.
+    Only the gene rows are returned (see :func:`_split_rows`); protein rows are left out.
     """
-    import scipy.io as sio
-
-    mtx_path = matrix_dir / "matrix.mtx.gz"
-    bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
-        if not p.exists():
-            raise FileNotFoundError(f"missing {p}")
-
-    with gzip.open(bc_path, "rt") as f:
-        barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
-
-    with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
-    # Defensive: if shape happens to be transposed (cells × features), re-orient.
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
-        m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
-        raise ValueError(
-            f"matrix shape {m.shape} doesn't match "
-            f"({len(gene_panel)} features × {len(barcodes)} cells)"
-        )
+    m, barcodes, gene_panel = _read_gene_matrix(matrix_dir)
 
     # Map barcode (string) to its column index. Xenium barcodes are integer
     # strings ("1", "2", …) that correspond directly to ``cell_id``.
@@ -783,31 +819,10 @@ def _load_cell_expression_sparse(
         ``{cell_id (barcode str): (expression_json, total_counts_str)}`` where
         ``expression_json`` is a compact ``{gene: count}`` JSON string of the
         non-zero entries (top-``topn`` by count when ``topn`` is set) and
-        ``total_counts_str`` is the per-cell total over ALL genes.
+        ``total_counts_str`` is the per-cell total over ALL genes. Only the gene
+        rows count (see :func:`_split_rows`); protein rows are left out.
     """
-    import scipy.io as sio
-
-    mtx_path = matrix_dir / "matrix.mtx.gz"
-    bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
-        if not p.exists():
-            raise FileNotFoundError(f"missing {p}")
-
-    with gzip.open(bc_path, "rt") as f:
-        barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
-
-    with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
-        m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
-        raise ValueError(
-            f"matrix shape {m.shape} != ({len(gene_panel)} genes × {len(barcodes)} cells)"
-        )
+    m, barcodes, gene_panel = _read_gene_matrix(matrix_dir)
 
     indptr, indices, data = m.indptr, m.indices, m.data
     out: dict[str, tuple[str, str]] = {}
@@ -827,119 +842,276 @@ def _load_cell_expression_sparse(
     return out
 
 
+PROTEIN_TYPE = "Protein Expression"
+DEFAULT_FEATURE_TYPE = "Gene Expression"
+ENSEMBL_NAMESPACE = "https://identifiers.org/ensembl:"
+# A gene vocabulary is copied into the metadata block only for panels up to this many names; larger
+# panels keep their URIs in the per-name table alone, so the block stays small enough to read whole.
+INLINE_VOCABULARY_MAX = 2000
+_ENSEMBL_GENE_ID = re.compile(r"ENS[A-Z]*G\d+(\.\d+)?")
+
+
+def _read_features(matrix_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """Read ``features.tsv.gz`` (``id<TAB>name[<TAB>type]``) as ``(ids, names, types)`` in matrix-row order.
+
+    Each value is the source text with surrounding white space removed. A row without a type column is
+    ``"Gene Expression"``, which is what a two-column file means.
+    """
+    path = matrix_dir / "features.tsv.gz"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"missing {path}: the feature ids, names and types are read from it. A bundle without it "
+            "keeps them in cell_feature_matrix.h5 (matrix/features), which this converter does not read."
+        )
+    ids: list[str] = []
+    names: list[str] = []
+    types: list[str] = []
+    with gzip.open(path, "rt") as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            cols = [c.strip() for c in line.rstrip("\r\n").split("\t")]
+            if len(cols) < 2:
+                raise ValueError(
+                    f"{path}, line {number}: expected id<TAB>name[<TAB>type], got {line!r}"
+                )
+            ids.append(cols[0])
+            names.append(cols[1])
+            types.append(cols[2] if len(cols) > 2 and cols[2] else DEFAULT_FEATURE_TYPE)
+    return ids, names, types
+
+
+def _split_rows(
+    ids: list[str], names: list[str], types: list[str], source: Path
+) -> tuple[list[int], list[int]]:
+    """Split the matrix rows into ``(gene_rows, protein_rows)``, as row indices in matrix order.
+
+    A protein row is one whose type is ``"Protein Expression"``; every other row (genes, control probes,
+    codewords) is a gene row. A protein run has a gene row and a protein row of one name, so the two
+    classes are never merged. Within one class a name must be unique, since each store lists its names
+    once: a repeat raises ``ValueError``.
+    """
+    gene_rows: list[int] = []
+    protein_rows: list[int] = []
+    for i, feature_type in enumerate(types):
+        (protein_rows if feature_type == PROTEIN_TYPE else gene_rows).append(i)
+    for label, rows in (("gene", gene_rows), ("protein", protein_rows)):
+        first: dict[str, int] = {}
+        for i in rows:
+            j = first.setdefault(names[i], i)
+            if j != i:
+                raise ValueError(
+                    f"{source}: the name {names[i]!r} occurs twice among the {label} rows "
+                    f"(ids {ids[j]!r} and {ids[i]!r}); a store lists each name once"
+                )
+    return gene_rows, protein_rows
+
+
 def _read_cell_feature_matrix(matrix_dir: Path):
     """Read a Xenium ``cell_feature_matrix/`` MEX triplet ONCE.
 
-    Mirrors the read + shape-orientation guard in
-    :func:`_load_cell_expression_sparse`, returning the raw pieces so callers
-    (the facet store) can build several outputs from a single matrix read.
-
     Returns:
-        ``(m, barcodes, gene_panel)`` where ``m`` is a scipy CSC matrix in
+        ``(m, barcodes, ids, names, types)`` where ``m`` is a scipy CSC matrix in
         MatrixMarket convention (features × cells), ``barcodes`` is the list of
-        integer-string cell ids (matrix column order) and ``gene_panel`` is the
-        ordered list of gene names (matrix row order, from ``features.tsv.gz``).
+        integer-string cell ids (matrix column order) and ``ids``, ``names`` and
+        ``types`` describe the matrix rows in order (see :func:`_read_features`).
     """
     import scipy.io as sio
 
     mtx_path = matrix_dir / "matrix.mtx.gz"
     bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
+    for p in (mtx_path, bc_path):
         if not p.exists():
             raise FileNotFoundError(f"missing {p}")
+    ids, names, types = _read_features(matrix_dir)
 
     with gzip.open(bc_path, "rt") as f:
         barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
 
     with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells)
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
+        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
+    # Defensive: if shape happens to be transposed (cells × features), re-orient.
+    if m.shape[0] == len(barcodes) and m.shape[1] == len(names):
         m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
+    if m.shape != (len(names), len(barcodes)):
         raise ValueError(
-            f"matrix shape {m.shape} != ({len(gene_panel)} genes × {len(barcodes)} cells)"
+            f"matrix shape {m.shape} != ({len(names)} features × {len(barcodes)} cells)"
         )
-    return m, barcodes, gene_panel
+    return m, barcodes, ids, names, types
 
 
-def _emit_facet_store(matrix_dir: Path, out_dir: Path, cfg: dict[str, Any]) -> dict:
-    """Emit the joined facet store from a Xenium cell×gene matrix.
+def _read_gene_matrix(matrix_dir: Path):
+    """The gene rows of the matrix: ``(m, barcodes, gene_panel)``, ``m`` CSC (gene rows × cells)."""
+    m, barcodes, ids, names, types = _read_cell_feature_matrix(matrix_dir)
+    gene_rows, _ = _split_rows(ids, names, types, matrix_dir / "features.tsv.gz")
+    if len(gene_rows) != len(names):
+        m = m.tocsr()[gene_rows].tocsc()
+    return m, barcodes, [names[i] for i in gene_rows]
 
-    Reads the MEX triplet ONCE and writes, under ``<out_dir>/facets/``:
 
-      * ``expression.parquet`` — the numeric-vector facet in LONG form
-        (``cell_id:str, gene:str(sorted ASC), count:int32``), one row per
-        non-zero, zstd-compressed with 64k row groups. The plain-string,
-        gene-sorted layout lets a range-reader skip row groups via per-group
-        string min/max stats.
-      * ``categorical.parquet`` — a demo categorical facet
-        (``cell_id:str, expr_tier:dict<int8,str>``), one row per cell, the tier
-        derived from per-cell ``total_counts`` tertiles.
-      * ``expression.zarr`` (only when ``cfg['emit_zarr']``) — the SAME matrix
-        as a CSC Zarr store (Task 1b), lazily importing ``zarr``.
+def _long_table(sub, barcodes, names, ids, types, facet: str, value: str):
+    """One store's long table from ``sub`` (its rows × cells): one row per stored value, sorted by name.
 
-    Returns ``{"facets": <metadata block>, "total_counts": {barcode: int}}``.
-    The caller attaches ONLY ``total_counts`` to the cells tiles and writes the
-    facets block into ``metadata.json``; ``expression`` never enters a tile.
+    Columns: ``cell_id``, ``<facet>``, ``<facet>_id``, ``feature_type`` (only when ``types`` is given)
+    and ``<value>`` (int32). Sorted by the NAME (the key a reader filters on), not the matrix row: the
+    row order is not alphabetical, and an unsorted name column would defeat skipping row groups by their
+    min/max for ``WHERE <facet> = ...``. Within a name the rows keep cell order.
     """
     import pyarrow as pa
 
-    m, barcodes, gene_panel = _read_cell_feature_matrix(matrix_dir)
+    coo = sub.tocoo()
+    rank = {name: i for i, name in enumerate(sorted(names))}
+    rank_by_row = np.array([rank[name] for name in names], dtype=np.int64)
+    order = np.argsort(rank_by_row[coo.row], kind="stable")
+    rows = coo.row[order]
 
-    # Per-cell total expression (cheap scalar, rides the tiles inline).
-    total = np.asarray(m.sum(axis=0)).ravel().astype(np.int64)
+    def per_value(values):
+        return pa.array(np.asarray(values, dtype=object)[rows].tolist(), pa.string())
 
-    facets_dir = out_dir / "facets"
-    facets_dir.mkdir(parents=True, exist_ok=True)
+    columns = {
+        "cell_id": pa.array(
+            np.asarray(barcodes, dtype=object)[coo.col[order]].tolist(), pa.string()
+        ),
+        facet: per_value(names),
+        f"{facet}_id": per_value(ids),
+    }
+    if types is not None:
+        columns["feature_type"] = per_value(types)
+    columns[value] = pa.array(coo.data[order].astype(np.int32), pa.int32())
+    return pa.table(columns)
 
-    # --- Long-form numeric-vector facet, sorted by gene NAME --------------
-    # Sort by the gene NAME (the queryable key), NOT the matrix row index: a panel's row order is not
-    # alphabetical, so index-sorting would leave the `gene` string column unsorted and defeat per-row-group
-    # min/max skipping for `WHERE gene=...`. Map each gene to its lexicographic rank (only ~hundreds of
-    # distinct genes) and stable-sort the non-zeros by that rank — fast, and groups each gene contiguously.
-    coo = m.tocoo()
-    genes_obj = np.asarray(gene_panel, dtype=object)
-    rank_of = {g: i for i, g in enumerate(sorted(set(gene_panel)))}
-    gene_rank_by_row = np.array([rank_of[g] for g in gene_panel], dtype=np.int64)
-    order = np.argsort(gene_rank_by_row[coo.row], kind="stable")
-    counts = coo.data[order].astype(np.int32)
-    gene_names = genes_obj[coo.row[order]]
-    cell_ids_long = np.asarray(barcodes, dtype=object)[coo.col[order]]
 
-    expr_table = pa.table(
-        {
-            "cell_id": pa.array([str(c) for c in cell_ids_long], pa.string()),
-            "gene": pa.array([str(g) for g in gene_names], pa.string()),
-            "count": pa.array(counts, pa.int32()),
-        }
-    )
-    # Delegate the parquet write + assets + metadata block to the shared,
-    # format-agnostic facet helper (long form). Snappy keeps per-row-group
-    # min/max stats intact so the gene-sorted row-group skipping still works
-    # and hyparquet/DuckDB read it identically; the codec is set on the policy.
+def _emit_facet_store(matrix_dir: Path, out_dir: Path, cfg: dict[str, Any]) -> dict:
+    """Emit the joined facet stores from a Xenium cell×feature matrix.
+
+    Reads the MEX triplet ONCE and writes, under ``<out_dir>/facets/``:
+
+      * ``expression.parquet`` — the gene store in LONG form, one row per non-zero
+        of a gene row: ``cell_id, gene (sorted ASC), gene_id, feature_type, count:int32``.
+        ``gene_id`` and ``feature_type`` are the source's id and type as written.
+        "Gene row" means every row that is not a protein row, so control probes and
+        codewords are here too, told apart by ``feature_type``.
+      * ``protein.parquet`` — only when the matrix has protein rows: ``cell_id,
+        protein (sorted ASC), protein_id, intensity:int32``, the stored integers.
+        ``cfg['protein']`` may give ``value_metric`` and ``value_scale``, which say
+        what those integers are; they are copied onto the store's asset.
+      * ``expression_terms.parquet`` / ``protein_terms.parquet`` — one row per name
+        in matrix order (the order of ``fieldenums``): the name, its source id and
+        type, and for genes a ``uri`` where the id is an Ensembl gene id.
+      * ``expression.zarr`` (only when ``cfg['emit_zarr']``) — the gene rows as a CSC
+        Zarr store, lazily importing ``zarr``.
+
+    Returns ``{"facets": <metadata block>, "total_counts": {barcode: int}}``, the
+    totals summed over the gene rows only. The caller attaches ONLY ``total_counts``
+    to the cells tiles and writes the facets block into ``metadata.json``; no store
+    value enters a tile.
+    """
+    import pyarrow as pa
+
     from mudm_tools.facets import FacetPolicy, emit_facet_store
 
+    m, barcodes, ids, names, types = _read_cell_feature_matrix(matrix_dir)
+    gene_rows, protein_rows = _split_rows(ids, names, types, matrix_dir / "features.tsv.gz")
+    by_row = m.tocsr()
+    layer = cfg.get("layer", "cells")
+
+    def pick(values, rows):
+        return [values[i] for i in rows]
+
+    # Snappy keeps per-row-group min/max stats intact, so skipping row groups by name works and
+    # hyparquet/DuckDB read the stores identically.
     pol = FacetPolicy.from_config(
         {"key": "cell_id", "layout": "long", "encoding": {"codec": "snappy"}}
     )
-    facets_block = emit_facet_store(out_dir, None, {}, pol, long_table=expr_table)
-    facets_block["fieldenums"] = {"gene": list(gene_panel)}  # Xenium keeps the panel vocabulary
 
-    # --- Task 1b: optional Zarr CSC companion (lazy zarr import) ----------
+    # --- Gene store --------------------------------------------------------
+    genes = by_row[gene_rows].tocsc()
+    gene_names, gene_ids, gene_types = (pick(v, gene_rows) for v in (names, ids, types))
+    # Per-cell total expression (cheap scalar, rides the tiles inline): gene rows only.
+    total = np.asarray(genes.sum(axis=0)).ravel().astype(np.int64)
+    uris = [
+        ENSEMBL_NAMESPACE + gene_id if _ENSEMBL_GENE_ID.fullmatch(gene_id) else None
+        for gene_id in gene_ids
+    ]
+    gene_terms = pa.table(
+        {
+            "gene": pa.array(gene_names, pa.string()),
+            "gene_id": pa.array(gene_ids, pa.string()),
+            "feature_type": pa.array(gene_types, pa.string()),
+            "uri": pa.array(uris, pa.string()),
+        }
+    )
+    facets_block = emit_facet_store(
+        out_dir,
+        None,
+        {},
+        pol,
+        long_table=_long_table(genes, barcodes, gene_names, gene_ids, gene_types, "gene", "count"),
+        terms=gene_terms,
+        layer=layer,
+    )
+    facets_block["fieldenums"] = {"gene": gene_names}  # the panel, in matrix order
+    vocabulary = {
+        name: {"uri": uri, "label": name} for name, uri in zip(gene_names, uris) if uri is not None
+    }
+    if vocabulary and len(gene_names) <= INLINE_VOCABULARY_MAX:
+        facets_block["vocabularies"] = {
+            "gene": {"namespace": ENSEMBL_NAMESPACE, "terms": vocabulary}
+        }
+
+    # --- Protein store (after the gene store: a reader may take the first as its default) ---
+    if protein_rows:
+        protein_names, protein_ids, protein_types = (
+            pick(v, protein_rows) for v in (names, ids, types)
+        )
+        protein_terms = pa.table(
+            {
+                "protein": pa.array(protein_names, pa.string()),
+                "protein_id": pa.array(protein_ids, pa.string()),
+                "feature_type": pa.array(protein_types, pa.string()),
+            }
+        )
+        protein_block = emit_facet_store(
+            out_dir,
+            None,
+            {},
+            pol,
+            long_table=_long_table(
+                by_row[protein_rows].tocsc(),
+                barcodes,
+                protein_names,
+                protein_ids,
+                None,
+                "protein",
+                "intensity",
+            ),
+            facet="protein",
+            stem="protein",
+            value="intensity",
+            terms=protein_terms,
+            layer=layer,
+        )
+        protein_asset = protein_block["assets"][0]
+        for key in ("value_metric", "value_scale"):
+            if (cfg.get("protein") or {}).get(key) is not None:
+                protein_asset[key] = cfg["protein"][key]
+        facets_block["assets"].append(protein_asset)
+        facets_block["fields"].update(protein_block["fields"])
+        facets_block["fieldenums"]["protein"] = protein_names
+
+    # --- Optional Zarr CSC companion of the gene rows (lazy zarr import) ----
     if cfg.get("emit_zarr"):
-        _emit_facet_zarr(m, gene_panel, barcodes, facets_dir)
+        _emit_facet_zarr(genes, gene_names, barcodes, out_dir / "facets")
         facets_block["assets"].append(
             {
                 "role": "facets",
+                "name": "expression_zarr",
                 "href": "facets/expression.zarr",
                 "media_type": "application/zarr",
                 "facet": "gene",
                 "layout": "csc",
                 "key": "cell_id",
+                "layer": layer,
             }
         )
 

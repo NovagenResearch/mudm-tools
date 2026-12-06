@@ -190,11 +190,69 @@ All keys are read from `config` via `config.get(...)`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `temp_dir` | str | system temp (`tempfile.gettempdir()`) | Temp dir for MVT/Parquet fragments. |
+| `temp_dir` | str | system temp (`tempfile.gettempdir()`) | Temp dir for MVT/Parquet fragments. Put it on a real disk with room for a layer's fragment shard files and, for a layer whose estimate is over half of `max_batch_bytes`, its bucket files as well; see [Temp folder](2d-tiling.md#temp-folder). |
+| `max_batch_bytes` | int | `8 * 1024**3` (8 GiB) | Byte budget for encoding each layer, used for both its vector tiles and its Parquet. See [Memory](2d-tiling.md#memory). |
 | `max_zoom` | int | derived from image size | Override raster max zoom. Default is `ceil(log2(max(h, w) / 256))`, or `7` if no morphology image. `vector_max_zoom = max_zoom + 1`. |
 | `point_zoom_offset` | int | `3` | Transcripts layer min zoom = `max(0, vector_max_zoom - point_zoom_offset)`. |
 | `id_column` | str | `"cell_id"` | Boundary polygon ID column for cells and nuclei. |
 | `skip_raster` | bool | `false` | Skip raster generation if a `raster/` dir already exists (max_zoom inferred from existing tiles). |
+
+A boundary file that has a `label_id` column numbers the rings of each cell, and the converter makes one feature per ring (see [`add_parquet_polygons`](2d-tiling.md#add_parquet_polygons)). For that layer, `layer_counts` and the layer's `feature_count` in the written metadata count rings, and several features can share a `cell_id`.
+
+### Facet stores
+
+With `"facets": {"enabled": true}` in the config, the per-cell values of the bundle's `cell_feature_matrix/` are written as tables beside the tiles instead of into them. A cell in the tiles then carries only its `cell_id` and `total_counts`, and a reader joins the tables to the cells on `cell_id`.
+
+| Key under `facets` | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Write the facet stores. |
+| `layer` | str | `"cells"` | The vector layer whose features the rows describe. |
+| `protein` | dict | none | `{"value_metric": str, "value_scale": number}`: what the protein store's integers are, copied onto its asset. A reader divides a stored value by `value_scale`. |
+| `emit_zarr` | bool | `false` | Also write the gene rows as a CSC Zarr store, `facets/expression.zarr` (needs `zarr`). |
+
+Each row of `features.tsv.gz` has an id, a name and a type. Rows of type `Protein Expression` go to the protein store; every other row (genes, control probes, codewords) goes to the gene store. A protein run lists some names twice, once as a gene and once as a protein, and the two stores keep those values apart.
+
+| File | Columns | Rows |
+|------|---------|------|
+| `facets/expression.parquet` | `cell_id`, `gene`, `gene_id`, `feature_type`, `count` (int32) | One per non-zero count, sorted by `gene`. |
+| `facets/protein.parquet` | `cell_id`, `protein`, `protein_id`, `intensity` (int32) | One per non-zero value, sorted by `protein`. Written only when the matrix has protein rows. |
+| `facets/expression_terms.parquet` | `gene`, `gene_id`, `feature_type`, `uri` | One per name of the gene store, in matrix order. |
+| `facets/protein_terms.parquet` | `protein`, `protein_id`, `feature_type` | One per name of the protein store, in matrix order. |
+
+`gene_id`, `protein_id` and `feature_type` are the source's id and type as written, so `WHERE feature_type = 'Gene Expression'` leaves out control probes and codewords. A cell and name without a row has the stored value 0. `intensity` holds the integers as stored in the matrix; they are not counts, and the `protein` config key says what they are when you know it. `uri` is `https://identifiers.org/ensembl:<id>` where the id is an Ensembl gene id and null otherwise. `total_counts` sums a cell's gene-store values only.
+
+`metadata.json` gets a `facets` block. Its `assets` list has one entry per store, the gene store first, and each entry describes its store by itself:
+
+```json
+{
+  "role": "facets",
+  "name": "protein",
+  "href": "facets/protein.parquet",
+  "media_type": "application/vnd.apache.parquet",
+  "facet": "protein",
+  "layout": "long",
+  "key": "cell_id",
+  "layer": "cells",
+  "columns": ["cell_id", "protein", "protein_id", "intensity"],
+  "value": "intensity",
+  "sorted_by": "protein",
+  "rows": 5417230,
+  "fields": {"protein": "vector<int>"},
+  "terms": {
+    "href": "facets/protein_terms.parquet",
+    "media_type": "application/vnd.apache.parquet",
+    "key": "protein",
+    "columns": ["protein", "protein_id", "feature_type"],
+    "rows": 27
+  },
+  "value_metric": "mean intensity per cell",
+  "value_scale": 10
+}
+```
+
+`name` is how a client addresses the store and is unique among the dataset's stores; `facet` is the store's name column, `value` its value column, and `layer` and `key` say which features the rows join to. The block itself also lists `layer`, `key`, `fields` and, under `fieldenums`, the names of each store in matrix order. For a gene store of up to 2,000 names it carries `vocabularies.gene` as well, a muDM vocabulary with a term for each name that has a `uri`; a larger panel has its URIs in the per-name table only.
+
+A name that occurs twice within one store's rows raises `ValueError`, and a matrix folder without `features.tsv.gz` raises `FileNotFoundError`: the converter does not read the names from the bundle's `.h5` file.
 
 ### Return value
 
@@ -279,7 +337,10 @@ output_dir/
     metadata.json          # TileJSON 3.0.0 (vector_layers: cells, nuclei, transcripts)
     {z}/{x}/{y}.pbf
   features.parquet/        # partitioned Parquet
-    zoom={z}/<layer>_<part>.parquet
+    zoom={z}/<layer>_part_NNN.mu.parquet
+  facets/                  # only with facets enabled; see "Facet stores"
+    expression.parquet  expression_terms.parquet
+    protein.parquet  protein_terms.parquet      # only when the matrix has protein rows
 ```
 
 The resulting tree is exactly what `mudm-serve` expects. See the [2D Tiling guide](2d-tiling.md) for the tile model and the [TileJSON reference](../reference/tilejson.md) for the `vectors/metadata.json` schema.
@@ -306,7 +367,7 @@ xenium_to_mudm(
 | `cell_type_annotations` | `Path \| str \| None` | `None` | 10x `clusters.csv` (`Barcode`, `Cluster`) → `properties["cluster_id"]`. |
 | `max_cells` | `int \| None` | `None` | Truncate to the first N cell IDs in sorted order; `None` = all. |
 
-It builds one closed-polygon `MuDMFeature` per cell, stores the per-cell expression vector as a JSON-encoded string under `properties["expression"]` (to survive the `map<utf8,utf8>` Parquet tags schema), and sets collection-level properties `{platform: "xenium", crs: {type: "physical", units: "micrometers"}, gene_panel_dimension, gene_panel}`. Coordinates stay in physical micrometres (Xenium native, not normalized). Cells whose ring has fewer than 4 positions after closure are skipped.
+It builds one closed-polygon `MuDMFeature` per cell, stores the per-cell expression vector as a JSON-encoded string under `properties["expression"]` (to survive the `map<utf8,utf8>` Parquet tags schema), and sets collection-level properties `{platform: "xenium", crs: {type: "physical", units: "micrometers"}, gene_panel_dimension, gene_panel}`. Coordinates stay in physical micrometres (Xenium native, not normalized). Cells whose ring has fewer than 4 positions after closure are skipped. Rows of the matrix whose type is `Protein Expression` are left out of the vector and of `gene_panel`, as in the [facet stores](#facet-stores).
 
 !!! note "Dependencies for `xenium_to_mudm`"
     `xenium_to_mudm` relies only on packages that are already **core** dependencies of `mudm-tools` — `mudm`, `geojson_pydantic`, `pyarrow`, `numpy`, and `scipy` (all declared in `[project].dependencies`) — so it needs **no** extra install beyond the base package. The `[xenium]` extra (`polars`, `tifffile`, `pillow`) is required only by the full `XeniumConverter.convert()` raster / gene-list paths, not by `xenium_to_mudm` itself.

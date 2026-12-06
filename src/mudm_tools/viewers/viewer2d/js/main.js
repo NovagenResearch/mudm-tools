@@ -326,6 +326,7 @@ import { PropertiesPanel } from "./PropertiesPanel.js";
 import { matchingIds } from "./FeatureGroup.js";
 import { loadDescriptor } from "./descriptor.js";
 import { TileLoadCounter } from "./TileLoadCounter.mjs";
+import { SelectValueCache } from "./SelectValueCache.mjs";
 import { LoadingIndicator } from "./LoadingIndicator.js";
 
 let map;
@@ -337,6 +338,10 @@ let hoveredFeatureId = null;
 let geneColorMap = null;  // { gene_name → hex color }
 let currentDatasetId = null;
 let datasetLoad = 0;  // bumped by every loadDataset: a load whose token is no longer the latest drops its results
+
+// The gene filter's value for the per-feature style rule: asked of the element once per turn, not
+// once per feature (see SelectValueCache.mjs). One cache for the page; the element outlives datasets.
+const _geneFilterValue = new SelectValueCache(document.getElementById("gene-filter"));
 
 // --- Tile-loading indicator (non-blocking) ---
 const _tileCounter = new TileLoadCounter();
@@ -953,7 +958,6 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
     }
 
     const styles = {};
-    const geneSelect = document.getElementById("gene-filter");
     for (const layerDef of metadata.vectors.layers) {
         styles[layerDef.id] = function (properties, zoom) {
             // Per-layer display floor: below the layer's declared min_zoom, skip the feature entirely.
@@ -972,15 +976,16 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
             // whose cells carry a category (CODEX/segmentation). A category-less cell (e.g. Xenium,
             // where the dropdown is a GENE filter for transcripts) must be left untouched, else the
             // gene filter wrongly blanks the cell boundaries.
-            if (layerDef.type === "polygon" && geneSelect.value) {
+            const filterValue = _geneFilterValue.value;
+            if (layerDef.type === "polygon" && filterValue) {
                 const _cv = properties.cell_type || properties.cluster || properties.class || properties.category;
-                if (_cv != null && _cv !== geneSelect.value) {
+                if (_cv != null && _cv !== filterValue) {
                     return { opacity: 0, fillOpacity: 0, radius: 0, weight: 0 };
                 }
             }
             // Gene filter: hide non-matching transcripts
-            if (layerDef.type === "point" && geneSelect.value) {
-                if (properties.gene_name !== geneSelect.value) {
+            if (layerDef.type === "point" && filterValue) {
+                if (properties.gene_name !== filterValue) {
                     return { opacity: 0, fillOpacity: 0, radius: 0, weight: 0 };
                 }
             }

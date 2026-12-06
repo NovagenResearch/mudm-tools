@@ -119,11 +119,11 @@ generate_parquet(gen, "features.parquet", bounds, simplify=True)
 
 | Helper | Signature (keyword-only after `world_bounds`) | Output |
 | --- | --- | --- |
-| `generate_pbf` | `generate_pbf(generator, output_path, world_bounds, *, extent=4096, simplify=True, layer_name="geojsonLayer")` | `{z}/{x}/{y}.pbf` tree + `metadata.json` |
+| `generate_pbf` | `generate_pbf(generator, output_path, world_bounds, *, extent=4096, simplify=True, layer_name="geojsonLayer", max_batch_bytes=None)` | `{z}/{x}/{y}.pbf` tree + `metadata.json` |
 | `generate_parquet` | `generate_parquet(generator, output_path, world_bounds, *, compression="zstd", batch_size=50_000, partitioned=False, simplify=True, ...)` | Single `.parquet` file, or a `zoom={z}/part_NNN.parquet` dir when `partitioned=True` |
 
-!!! danger "One generator, one output pass"
-    Calling any `generate_*` method **consumes** the generator's fragment writer. After that, `add_geojson` / `add_feature` raise a `RuntimeError`. Build a fresh `StreamingTileGenerator2D` if you need to tile again.
+!!! danger "Add features before you generate"
+    Calling any `generate_*` method **consumes** the generator's fragment writer. After that, `add_geojson` / `add_feature` raise a `RuntimeError`. Further `generate_*` calls on the same generator are fine (vector tiles, then Parquet); build a fresh `StreamingTileGenerator2D` to tile other input.
 
 Want the full story — point decimation, Parquet schemas, partitioning, priming for fast reads, reading tiles back? See the **[2D Tiling guide](guides/2d-tiling.md)**.
 

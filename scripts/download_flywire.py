@@ -51,14 +51,28 @@ sys.path.insert(0, str(_ROOT / "scripts"))
 
 _DATA_DIR = _ROOT / "data" / "flywire"
 _MESH_DIR = _DATA_DIR / "meshes"
-_ANNOT_PATH = _DATA_DIR / "Supplemental_file1_neuron_annotations.tsv"
 _TILES_DIR = _DATA_DIR / "tiles" / "flywire"
 
 # Public flat precomputed bucket for the 783 LTS release (neuroglancer_multilod_draco,
 # LODs 0-3). Anonymous read via use_https=True — no CAVE token.
 _FLYWIRE_SEG = "precomputed://gs://flywire_v141_m783"
+# Annotation release, pinned: the table is read at this commit, never from a moving branch, so a
+# rebuild gives the same rows. v3.2.0 = 139,248 neurons (tag checked against the commit 2026-12-04).
+# NOTE: the catalogue published at ngrf.mudm.io was built from v3.0.0 (commit a92610ef4cb8…, 139,244
+# neurons) and stays on it by the owner's decision of 2026-12-05; this pin is for the next full rebuild.
+ANNOT_VERSION = "v3.2.0"
+ANNOT_COMMIT = "a83b2776d60d5764cef36b927f5f9679c16c47a2"
 _ANNOT_URL = ("https://raw.githubusercontent.com/flyconnectome/flywire_annotations/"
-              "main/supplemental_files/Supplemental_file1_neuron_annotations.tsv")
+              f"{ANNOT_COMMIT}/supplemental_files/Supplemental_file1_neuron_annotations.tsv")
+
+
+def annotations_path(data_dir: Path) -> Path:
+    """Local copy of the pinned table. Named after the commit so that a copy fetched from another
+    release (or before the pin) is never mistaken for it."""
+    return data_dir / f"Supplemental_file1_neuron_annotations.{ANNOT_COMMIT[:12]}.tsv"
+
+
+_ANNOT_PATH = annotations_path(_DATA_DIR)
 
 MAX_ZOOM = 4
 
@@ -441,7 +455,7 @@ def main() -> None:
 
     data_dir = args.data_dir
     mesh_dir = data_dir / "meshes"
-    annot_path = data_dir / "Supplemental_file1_neuron_annotations.tsv"
+    annot_path = annotations_path(data_dir)
 
     if args.smoke is not None:
         mesh_dir.mkdir(parents=True, exist_ok=True)

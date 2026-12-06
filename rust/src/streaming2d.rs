@@ -19,15 +19,16 @@
 /// A future `precision` parameter could unify these.
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rayon::prelude::*;
 use ahash::AHashMap;
 
 use crate::types2d::BBox2D;
 use crate::clip2d::{self, ClipFeature2D};
-use crate::fragment2d::{Fragment2D, Fragment2DWriter, Fragment2DReader};
+use crate::fragment2d::{frag2d_cmp, Fragment2D, Fragment2DWriter, Fragment2DReader, RotatingFragment2DWriter, NO_ATTR};
 use crate::simplify2d;
 use crate::streaming::{TagValue, extract_tags};
 use crate::encoder_mvt;
@@ -39,6 +40,59 @@ const POLYGON: u8 = 3;
 
 /// Unique generator ID counter for temp file naming.
 static GENERATOR_2D_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Process-wide counter mixed into the nonce of each fragment folder's name
+/// (`create_frag_dir`), so two names taken within one clock tick differ.
+static FRAG_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The names `create_frag_dir` tries, each with a new nonce, before it fails.
+const FRAG_DIR_ATTEMPTS: usize = 64;
+
+/// Resident bytes of the fragments `generate_pbf` holds, per byte of their
+/// summed `estimate_bytes()`: covers what the estimate leaves out (allocator
+/// overhead, the grouping, the encoded features). Two measured layers gave
+/// about 1.7 to 1.9, so 2.0 holds.
+const PBF_RESIDENT_FACTOR: f64 = 2.0;
+
+/// The same for a chunk of shard files that
+/// `generate_parquet_native_partitioned` reads: the rows built from the
+/// chunk come on top of its fragments (measured 2.3 to 2.6). A chunk is
+/// filled while its estimate times this stays within `max_batch_bytes`
+/// (`shard_chunks`).
+const PARQUET_RESIDENT_FACTOR: f64 = 3.0;
+
+/// The most bucket writers the routing pass of `generate_pbf` keeps open at
+/// once (shard groups × buckets), as the 3D spill does. The pass counts each
+/// group's shard reader against it too, and a low soft open-file limit lowers
+/// it (`routing_file_cap`).
+const MAX_BUCKET_WRITERS: usize = 512;
+
+/// Open files the routing pass leaves to the rest of the process when its cap
+/// comes from the soft open-file limit: what is already open (4 in a bare
+/// interpreter, 16 in a pytest test that captures output) and a margin for
+/// files opened meanwhile (input tables, logs).
+const OPEN_FILE_HEADROOM: usize = 64;
+
+/// The smallest routing cap, however low the limit: one group of 15 bucket
+/// writers and its shard reader.
+const MIN_ROUTING_FILES: usize = 16;
+
+/// The `estimate_bytes()` past which an ingest writer finishes its shard file
+/// and starts the next (`RotatingFragment2DWriter`), so that a shard holds
+/// less than this plus one fragment and a Parquet chunk of whole shards can
+/// stay within its budget. Per generator: `_set_shard_rotate_bytes`.
+const SHARD_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Test probe: the largest sum of `estimate_bytes()` of the fragments
+/// `generate_pbf` held at once (the whole layer for one bucket, else one
+/// bucket), or `generate_parquet_native_partitioned` (one chunk), as
+/// `fetch_max` per read. Process-wide, like the 3D
+/// `PEAK_RESIDENT_BYTES`; no effect on output.
+static PEAK_RESIDENT_FRAG_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn observe_resident_frag_bytes(n: usize) {
+    PEAK_RESIDENT_FRAG_BYTES.fetch_max(n, Ordering::Relaxed);
+}
 
 // ---------------------------------------------------------------------------
 // Parquet row for 2D data
@@ -53,14 +107,78 @@ struct ParquetRow2D {
     positions: Vec<u8>,    // raw LE float32 bytes [x,y,x,y,...]
     indices: Vec<u8>,      // raw LE uint32 bytes (line segment indices)
     ring_lengths: Vec<u32>, // ring vertex counts for polygons
+    attr: u32,              // the fragment's point property code (NO_ATTR: none)
+}
+
+// ---------------------------------------------------------------------------
+// Point records and the tag resolver
+// ---------------------------------------------------------------------------
+
+/// The tags of the points one `add_parquet_points` call ingested, kept once
+/// per call instead of once per point: the ids the call assigned
+/// (`fid_start..fid_end`, end exclusive), the layer name, the property name and
+/// the property's values in order of first appearance. A point's fragment
+/// carries its value as an index into `dict` (`Fragment2D::attr`).
+struct PointRecord {
+    fid_start: u32,
+    fid_end: u32,
+    layer_type: String,
+    prop_name: String,
+    dict: Vec<String>,
+}
+
+/// The tags of feature `fid`, whose fragment carries `attr`: the registry's
+/// entry when there is one, else `("layer_type", <layer>)` and, unless `attr`
+/// is `NO_ATTR`, `(<property name>, <value>)` from the point record whose id
+/// range holds `fid`, else none. `records` are in ascending id order. The zoom
+/// gate on tags (`tag_min_zoom`) is left to the caller. A registry entry is
+/// lent, not copied; only a point's two pairs are built.
+fn resolve_tags<'a>(
+    registry: &'a HashMap<u32, Vec<(String, TagValue)>>,
+    records: &[PointRecord],
+    fid: u32,
+    attr: u32,
+) -> Cow<'a, [(String, TagValue)]> {
+    if let Some(tags) = registry.get(&fid) {
+        return Cow::Borrowed(tags.as_slice());
+    }
+    // The first record that ends after `fid` (an empty range never does so
+    // without also starting after it), then whether it starts at or before.
+    let i = records.partition_point(|r| r.fid_end <= fid);
+    match records.get(i) {
+        Some(r) if r.fid_start <= fid => {
+            let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2);
+            tags.push(("layer_type".to_string(), TagValue::Str(r.layer_type.clone())));
+            if attr != NO_ATTR {
+                debug_assert!((attr as usize) < r.dict.len(), "point code {} outside its dictionary", attr);
+                if let Some(v) = r.dict.get(attr as usize) {
+                    tags.push((r.prop_name.clone(), TagValue::Str(v.clone())));
+                }
+            }
+            Cow::Owned(tags)
+        }
+        _ => Cow::Borrowed(&[]),
+    }
+}
+
+/// The id counter after assigning `add` more ids from `current`, or an error
+/// when that would pass `u32::MAX`. Every ingest path advances its counter
+/// through this before it writes the fragments of the ids it assigns.
+fn checked_next_fid(current: u32, add: usize) -> Result<u32, String> {
+    (current as u64)
+        .checked_add(add as u64)
+        .and_then(|next| u32::try_from(next).ok())
+        .ok_or_else(|| format!("feature ids exhausted: {} + {} exceeds {}", current, add, u32::MAX))
 }
 
 // ---------------------------------------------------------------------------
 // Parquet row collection (pure Rust, no GIL)
 // ---------------------------------------------------------------------------
 
-fn collect_parquet_rows_2d(
-    tiles: &[((u32, u32, u32), Vec<Fragment2D>)],
+/// One row per fragment, tile by tile, in the order given. A tile's fragments
+/// are owned (`Fragment2D`) or borrowed (`&Fragment2D`).
+fn collect_parquet_rows_2d<F: std::borrow::Borrow<Fragment2D> + Sync>(
+    tiles: &[((u32, u32, u32), Vec<F>)],
     world_bounds: &(f64, f64, f64, f64),
     max_zoom: u32,
     simplify: bool,
@@ -79,6 +197,7 @@ fn collect_parquet_rows_2d(
             let mut rows: Vec<ParquetRow2D> = Vec::new();
 
             for frag in frags {
+                let frag: &Fragment2D = frag.borrow();
                 let n_verts = frag.xy.len() / 2;
                 if n_verts == 0 {
                     continue;
@@ -151,6 +270,7 @@ fn collect_parquet_rows_2d(
                     positions: pos_bytes,
                     indices: idx_bytes,
                     ring_lengths: work_rl,
+                    attr: frag.attr,
                 });
             }
 
@@ -335,14 +455,34 @@ pub struct StreamingTileGenerator2D {
     buffer: f64,
     feature_count: u32,
     tags_registry: HashMap<u32, Vec<(String, TagValue)>>,
+    /// The tags of point features, one record per `add_parquet_points` call, in
+    /// ascending id order (points have no registry entry; see `resolve_tags`).
+    point_records: Vec<PointRecord>,
     /// LOD gate: per-feature tag keys present only on tiles at zoom >= the
     /// recorded value (keys absent here appear at all zooms). Lets heavy
     /// per-feature tags (e.g. per-cell expression) ride the fine tiles without
     /// bloating coarse ones, where features are sub-pixel anyway.
     tag_min_zoom: HashMap<String, u32>,
-    fragment_writer: Option<Fragment2DWriter>,
+    fragment_writer: Option<RotatingFragment2DWriter>,
     frag_dir: PathBuf,
-    shard_counter: std::sync::atomic::AtomicUsize,
+    /// Next shard id, shared by every writer of `frag_dir` (`shard_path`).
+    shard_counter: std::sync::Arc<AtomicUsize>,
+    /// Sum of `estimate_bytes()` of every fragment written to `frag_dir`, over
+    /// all ingest calls and writers: added as each writer is finished.
+    frag_est_bytes: u64,
+    /// Each shard file written to `frag_dir`, with the sum of
+    /// `estimate_bytes()` of the fragments it holds: recorded as each writer
+    /// is finished. The partitioned Parquet path chunks shards by it.
+    shard_est: HashMap<PathBuf, u64>,
+    /// The writers' rotate limit (`SHARD_ROTATE_BYTES` unless a test sets it).
+    shard_rotate_bytes: u64,
+    /// Bucket count of the last `generate_pbf` (0 before the first).
+    last_bucket_count: usize,
+    /// The first failure (`<exception type>: <message>`) of an ingest call
+    /// that may have written fragments: those stay in `frag_dir` without the
+    /// tags, point record or ids that go with them, so every later ingest and
+    /// generate call raises `RuntimeError` (`check_usable`).
+    ingest_failure: Option<String>,
     fragment_reader: Option<Fragment2DReader>,
     parquet_stream_active: bool,
     /// Per-zoom polygon Douglas-Peucker tolerances (one per simplified zoom
@@ -377,13 +517,12 @@ impl StreamingTileGenerator2D {
             Some(d) => PathBuf::from(d),
             None => std::env::temp_dir(),
         };
-        let frag_dir = base_tmp
-            .join(format!("microjson_frags2d_{}_{}", std::process::id(), gen_id));
-        std::fs::create_dir_all(&frag_dir)
+        let frag_dir = create_frag_dir(&base_tmp, gen_id)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
 
-        let shard_path = frag_dir.join("shard_000.mf2d");
-        let writer = Fragment2DWriter::new(&shard_path)
+        // shard_000.mf2d, the first id of the folder's counter
+        let shard_counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let writer = RotatingFragment2DWriter::new(&frag_dir, shard_counter.clone(), SHARD_ROTATE_BYTES)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
 
         Ok(Self {
@@ -392,10 +531,16 @@ impl StreamingTileGenerator2D {
             buffer,
             feature_count: 0,
             tags_registry: HashMap::new(),
+            point_records: Vec::new(),
             tag_min_zoom: HashMap::new(),
             fragment_writer: Some(writer),
             frag_dir,
-            shard_counter: std::sync::atomic::AtomicUsize::new(1),
+            shard_counter,
+            frag_est_bytes: 0,
+            shard_est: HashMap::new(),
+            shard_rotate_bytes: SHARD_ROTATE_BYTES,
+            last_bucket_count: 0,
+            ingest_failure: None,
             fragment_reader: None,
             parquet_stream_active: false,
             poly_simplify_tolerances: None,
@@ -438,11 +583,21 @@ impl StreamingTileGenerator2D {
     /// onto the muDM tag registry AFTER `add_parquet_polygons`, so the tags flow
     /// natively into BOTH the PBF and the Parquet output (no sidecar). Returns
     /// the number of features that received at least one extra tag.
+    ///
+    /// Works on features with a registry entry (polygons, GeoJSON, `add_feature`)
+    /// only: a generator holding points from `add_parquet_points`, whose tags
+    /// are kept per call rather than per feature, raises `ValueError`.
     fn attach_tags_by_id(
         &mut self,
         id_key: &str,
         attrs: HashMap<String, Vec<(String, String)>>,
-    ) -> u32 {
+    ) -> PyResult<u32> {
+        if !self.point_records.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "attach_tags_by_id does not apply to point layers: this generator holds points \
+                 from add_parquet_points, whose tags are kept per ingest call, not per feature",
+            ));
+        }
         let mut n: u32 = 0;
         for tags in self.tags_registry.values_mut() {
             // Read the id value first; the immutable borrow ends before we push.
@@ -464,7 +619,7 @@ impl StreamingTileGenerator2D {
                 }
             }
         }
-        n
+        Ok(n)
     }
 
     /// Add a single 2D feature (already projected to [0,1]²).
@@ -474,8 +629,10 @@ impl StreamingTileGenerator2D {
     ///
     /// Returns the assigned feature ID.
     fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<u32> {
+        self.check_usable()?;
         let fid = self.feature_count;
-        self.feature_count += 1;
+        self.feature_count = checked_next_fid(fid, 1)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let tags = extract_tags(feat)?;
         self.tags_registry.insert(fid, tags);
@@ -509,12 +666,16 @@ impl StreamingTileGenerator2D {
                 tile_z: tz,
                 tile_x: tx,
                 tile_y: ty,
+                attr: NO_ATTR,
                 geom_type: cf.geom_type,
                 xy: cf.xy.iter().map(|&v| v as f32).collect(),
                 ring_lengths: cf.ring_lengths,
             };
             writer.write(&frag)
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                .map_err(|e| record_ingest_failure(
+                    &mut self.ingest_failure,
+                    pyo3::exceptions::PyIOError::new_err(e.to_string()),
+                ))?;
         }
 
         Ok(fid)
@@ -532,6 +693,7 @@ impl StreamingTileGenerator2D {
         json_str: &str,
         bounds: (f64, f64, f64, f64),
     ) -> PyResult<Vec<u32>> {
+        self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
@@ -546,6 +708,9 @@ impl StreamingTileGenerator2D {
                 "Cannot add features after generate"))?;
 
         let mut fids = Vec::new();
+        // Whether a fragment write was attempted: an error after it makes the
+        // generator unusable (`check_usable`).
+        let mut wrote = false;
 
         for (geom_type, coordinates, properties) in features {
             let clip_feats = parse_geojson_geometry(
@@ -558,7 +723,11 @@ impl StreamingTileGenerator2D {
             }
 
             let fid = self.feature_count;
-            self.feature_count += 1;
+            self.feature_count = checked_next_fid(fid, 1)
+                .map_err(|e| {
+                    let err = pyo3::exceptions::PyValueError::new_err(e);
+                    if wrote { record_ingest_failure(&mut self.ingest_failure, err) } else { err }
+                })?;
 
             // Extract tags from properties
             let mut tag_vec: Vec<(String, TagValue)> = Vec::new();
@@ -595,12 +764,17 @@ impl StreamingTileGenerator2D {
                         tile_z: tz,
                         tile_x: tx,
                         tile_y: ty,
+                        attr: NO_ATTR,
                         geom_type: clipped.geom_type,
                         xy: clipped.xy.iter().map(|&v| v as f32).collect(),
                         ring_lengths: clipped.ring_lengths,
                     };
+                    wrote = true;
                     writer.write(&frag)
-                        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                        .map_err(|e| record_ingest_failure(
+                            &mut self.ingest_failure,
+                            pyo3::exceptions::PyIOError::new_err(e.to_string()),
+                        ))?;
                 }
             }
 
@@ -615,6 +789,9 @@ impl StreamingTileGenerator2D {
     /// Reads x/y coordinate columns and an optional property column directly
     /// from Parquet using arrow-rs. Each row becomes a Point feature.
     /// Coordinates are scaled by coord_scale (e.g., 1/um_per_px for µm→px).
+    /// The points' tags are kept as one record for the call (the layer, the
+    /// property name and a dictionary of its values), not per point; each
+    /// fragment carries its point's value as a dictionary code.
     ///
     /// Args:
     ///   path: Path to the Parquet file.
@@ -645,15 +822,14 @@ impl StreamingTileGenerator2D {
         use std::fs::File;
         use std::sync::Mutex;
 
+        self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer; we'll use per-thread shard writers
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()
+            .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
         let max_zoom = self.max_zoom;
@@ -665,18 +841,16 @@ impl StreamingTileGenerator2D {
         let prop_col = prop_col.to_string();
         let path = path.to_string();
 
-        // Per-thread fragment writers (same pattern as add_geojson_files)
+        // Per-thread fragment writers (same pattern as add_geojson_files),
+        // each a series of shard files of bounded size
         let n_writers = rayon::current_num_threads() + 1;
-        let writers: Vec<Mutex<Fragment2DWriter>> = (0..n_writers)
+        let writers: Vec<Mutex<RotatingFragment2DWriter>> = (0..n_writers)
             .map(|_| {
-                let shard_id = self.shard_counter.fetch_add(1, Ordering::Relaxed);
-                let shard_path = self.frag_dir.join(format!("shard_{:03}.mf2d", shard_id));
-                Mutex::new(
-                    Fragment2DWriter::new(&shard_path)
-                        .expect("Failed to create fragment2d shard file")
-                )
+                RotatingFragment2DWriter::new(&self.frag_dir, self.shard_counter.clone(), self.shard_rotate_bytes)
+                    .map(Mutex::new)
             })
-            .collect();
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         let writers_ref = &writers;
 
         // H2 (streaming_review.md): feature ids must be DETERMINISTIC. The old
@@ -687,15 +861,23 @@ impl StreamingTileGenerator2D {
         // batch base + index within the batch's surviving rows.
         let base_fid = self.feature_count;
 
-        // Read Parquet and process batches in parallel — GIL released
-        let (all_tags, final_fid): (Vec<Vec<(u32, Vec<(String, TagValue)>)>>, u32) = py.allow_threads(|| {
+        // Read Parquet and process batches in parallel — GIL released.
+        // Returns the call's dictionary, the id counter after the batches
+        // written, the error that stopped the call, if any, and whether a
+        // batch's fragments were written.
+        let (dict, final_fid, failure, wrote): (Vec<String>, u32, Option<PyErr>, bool) = py.allow_threads(|| {
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
             let reader = builder.build().expect("Parquet build error");
 
             let mut next_fid = base_fid;
-            let mut batch_tags = Vec::new();
+            // One dictionary for the whole call (all its batches): a value's
+            // code is its order of first appearance in the file, assigned in
+            // the sequential pass below, so codes do not depend on scheduling.
+            let mut dict: Vec<String> = Vec::new();
+            let mut codes: HashMap<String, u32> = HashMap::new();
+            let mut wrote = false;
 
             for batch_result in reader {
                 let batch = match batch_result {
@@ -710,9 +892,10 @@ impl StreamingTileGenerator2D {
                 let prop_col_idx = batch.schema().index_of(&prop_col).ok();
                 let prop_arr = prop_col_idx.map(|i| batch.column(i).clone());
 
-                // Collect row data for parallel processing
+                // Collect row data for parallel processing: coordinates and the
+                // property's code (NO_ATTR for a null or missing value)
                 let n = batch.num_rows();
-                let mut rows: Vec<(f64, f64, Option<String>)> = Vec::with_capacity(n);
+                let mut rows: Vec<(f64, f64, u32)> = Vec::with_capacity(n);
 
                 for i in 0..n {
                     if x_arr.is_null(i) || y_arr.is_null(i) { continue; }
@@ -729,39 +912,55 @@ impl StreamingTileGenerator2D {
                         a.value(i)
                     } else { continue };
 
-                    let prop_val = if let Some(ref arr) = prop_arr {
+                    let prop_val: Option<&str> = if let Some(ref arr) = prop_arr {
                         if let Some(sa) = arr.as_any().downcast_ref::<arrow::array::StringArray>() {
-                            if !sa.is_null(i) { Some(sa.value(i).to_string()) } else { None }
+                            if !sa.is_null(i) { Some(sa.value(i)) } else { None }
                         } else if let Some(ba) = arr.as_any().downcast_ref::<arrow::array::BinaryArray>() {
                             if !ba.is_null(i) {
-                                std::str::from_utf8(ba.value(i)).ok().map(|s| s.to_string())
+                                std::str::from_utf8(ba.value(i)).ok()
                             } else { None }
                         } else if let Some(sa) = arr.as_any().downcast_ref::<arrow::array::LargeStringArray>() {
-                            if !sa.is_null(i) { Some(sa.value(i).to_string()) } else { None }
+                            if !sa.is_null(i) { Some(sa.value(i)) } else { None }
                         } else { None }
                     } else { None };
 
-                    rows.push((raw_x, raw_y, prop_val));
+                    let attr = match prop_val {
+                        None => NO_ATTR,
+                        Some(v) => match codes.get(v) {
+                            Some(&code) => code,
+                            None => {
+                                let code = dict.len() as u32;
+                                dict.push(v.to_string());
+                                codes.insert(v.to_string(), code);
+                                code
+                            }
+                        },
+                    };
+
+                    rows.push((raw_x, raw_y, attr));
                 }
 
                 // Parallel clip + write for this batch. fid = batch base + row
                 // index (H2): deterministic regardless of rayon scheduling.
+                // The ids are checked before any fragment of the batch is
+                // written; the batches before it stay, with their record.
                 let batch_base = next_fid;
-                let this_tags: Vec<(u32, Vec<(String, TagValue)>)> = rows.par_iter()
+                let batch_end = match checked_next_fid(batch_base, rows.len()) {
+                    Ok(end) => end,
+                    Err(e) => {
+                        return (dict, next_fid, Some(pyo3::exceptions::PyValueError::new_err(e)), wrote)
+                    }
+                };
+                wrote |= !rows.is_empty();
+                let written = rows.par_iter()
                     .enumerate()
-                    .map(|(ri, (raw_x, raw_y, prop_val))| {
+                    .try_for_each(|(ri, (raw_x, raw_y, attr))| -> std::io::Result<()> {
                         let x = raw_x * coord_scale;
                         let y = raw_y * coord_scale;
                         let nx = (x - xmin) / proj_dx;
                         let ny = (y - ymin) / proj_dy;
 
                         let fid = batch_base + ri as u32;
-
-                        let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2);
-                        tags.push(("layer_type".to_string(), TagValue::Str(lt_str.clone())));
-                        if let Some(ref v) = prop_val {
-                            tags.push((prop_name_str.clone(), TagValue::Str(v.clone())));
-                        }
 
                         let cf = ClipFeature2D {
                             xy: vec![nx, ny],
@@ -791,41 +990,61 @@ impl StreamingTileGenerator2D {
                             let frag = Fragment2D {
                                 feature_id: fid,
                                 tile_z: tz, tile_x: tx, tile_y: ty,
+                                attr: *attr,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
                                 ring_lengths: clipped.ring_lengths,
                             };
-                            w.write(&frag).expect("Fragment write failed");
+                            w.write(&frag)?;
                         }
+                        Ok(())
+                    });
+                if let Err(e) = written {
+                    return (dict, next_fid, Some(pyo3::exceptions::PyIOError::new_err(e.to_string())), wrote);
+                }
 
-                        (fid, tags)
-                    })
-                    .collect();
-
-                next_fid += rows.len() as u32;
-                batch_tags.push(this_tags);
+                next_fid = batch_end;
             }
 
-            (batch_tags, next_fid)
+            (dict, next_fid, None, wrote)
+        });
+        // A failure after fragments of the call were written makes the
+        // generator unusable; it is kept before a flush failure below.
+        let failure = failure.map(|err| {
+            if wrote { record_ingest_failure(&mut self.ingest_failure, err) } else { err }
         });
 
+        // What the writers hold stays on disk even when a flush below fails
+        // (they are finished when dropped), so it is counted first.
+        for w in &writers {
+            self.record_shards(&w.lock().unwrap());
+        }
         // Flush shard writers
         for w in &writers {
             w.lock().unwrap().flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                .map_err(|e| record_ingest_failure(
+                    &mut self.ingest_failure,
+                    pyo3::exceptions::PyIOError::new_err(e.to_string()),
+                ))?;
         }
 
-        // Collect tags into registry
-        let mut total_count: u32 = 0;
-        for batch in all_tags {
-            for (fid, tags) in batch {
-                self.tags_registry.insert(fid, tags);
-                total_count += 1;
-            }
+        // One record for the call: the ids it assigned and how to tag them.
+        // A call that assigned no ids leaves none.
+        if final_fid > base_fid {
+            self.point_records.push(PointRecord {
+                fid_start: base_fid,
+                fid_end: final_fid,
+                layer_type: lt_str,
+                prop_name: prop_name_str,
+                dict,
+            });
         }
 
         self.feature_count = final_fid;
-        Ok(total_count)
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        Ok(final_fid - base_fid)
     }
 
     /// Add polygon features from a Parquet file with vertex-per-row layout.
@@ -841,9 +1060,12 @@ impl StreamingTileGenerator2D {
     ///   layer_type: Value for the "layer_type" tag.
     ///   bounds: World bounding box (xmin, ymin, xmax, ymax) AFTER scaling.
     ///   coord_scale: Multiply raw coordinates by this (default 1.0).
+    ///   ring_col: Optional column numbering the rings of an id (e.g., "label_id").
+    ///     A run of rows then also ends where this key changes, so each ring is
+    ///     one polygon, tagged with its id. Integer (32/64-bit) or string.
     ///
     /// Returns number of polygons added.
-    #[pyo3(signature = (path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0))]
+    #[pyo3(signature = (path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0, ring_col=None))]
     fn add_parquet_polygons(
         &mut self,
         py: Python<'_>,
@@ -854,22 +1076,24 @@ impl StreamingTileGenerator2D {
         layer_type: &str,
         bounds: (f64, f64, f64, f64),
         coord_scale: f64,
+        ring_col: Option<&str>,
     ) -> PyResult<u32> {
         use arrow::array::{Float32Array, Float64Array, Int32Array, Int64Array,
+                           UInt32Array, UInt64Array,
                            StringArray, BinaryArray, LargeStringArray, Array};
+        use arrow::datatypes::DataType;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use std::fs::File;
         use std::sync::Mutex;
 
+        self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer; we'll use per-thread shard writers
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()
+            .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
         let max_zoom = self.max_zoom;
@@ -878,20 +1102,18 @@ impl StreamingTileGenerator2D {
         let id_col = id_col.to_string();
         let x_col = x_col.to_string();
         let y_col = y_col.to_string();
+        let ring_col = ring_col.map(|s| s.to_string());
         let path = path.to_string();
 
-        // Per-thread fragment writers
+        // Per-thread fragment writers, each a series of shard files of bounded size
         let n_writers = rayon::current_num_threads() + 1;
-        let writers: Vec<Mutex<Fragment2DWriter>> = (0..n_writers)
+        let writers: Vec<Mutex<RotatingFragment2DWriter>> = (0..n_writers)
             .map(|_| {
-                let shard_id = self.shard_counter.fetch_add(1, Ordering::Relaxed);
-                let shard_path = self.frag_dir.join(format!("shard_{:03}.mf2d", shard_id));
-                Mutex::new(
-                    Fragment2DWriter::new(&shard_path)
-                        .expect("Failed to create fragment2d shard file")
-                )
+                RotatingFragment2DWriter::new(&self.frag_dir, self.shard_counter.clone(), self.shard_rotate_bytes)
+                    .map(Mutex::new)
             })
-            .collect();
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         let writers_ref = &writers;
 
         // H2 (streaming_review.md): deterministic feature ids — batch base +
@@ -900,95 +1122,86 @@ impl StreamingTileGenerator2D {
         // scheduling). Polygon order itself is already deterministic
         // (`id_order` tracks first occurrence in row order).
         let base_fid = self.feature_count;
+        // Whether polygons were handed to the writers: an error after that
+        // makes the generator unusable (`check_usable`).
+        let mut wrote = false;
 
         // Read Parquet and process batches — GIL released
-        let (all_tags, final_fid): (Vec<Vec<(u32, Vec<(String, TagValue)>)>>, u32) = py.allow_threads(|| {
+        let ingest: PyResult<(Vec<Vec<(u32, Vec<(String, TagValue)>)>>, u32)> = py.allow_threads(|| {
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
+
+            // The ring column, if any, is checked once against the schema every
+            // batch carries: an unknown type is an error, not rows skipped.
+            let ring_idx: Option<usize> = match ring_col.as_deref() {
+                None => None,
+                Some(name) => {
+                    let schema = builder.schema();
+                    let idx = schema.index_of(name).map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "{}: ring column {:?} is not in the file", path, name
+                        ))
+                    })?;
+                    match schema.field(idx).data_type() {
+                        DataType::Int32 | DataType::Int64 | DataType::UInt32
+                        | DataType::UInt64 | DataType::Utf8 | DataType::LargeUtf8 => Some(idx),
+                        other => {
+                            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                                "{}: ring column {:?} has unsupported type {}", path, name, other
+                            )));
+                        }
+                    }
+                }
+            };
+            // The ring key of row `i` as text (integers in decimal). A null key
+            // is `None`, a key of its own.
+            fn ring_key(arr: &dyn Array, i: usize) -> Option<String> {
+                if arr.is_null(i) {
+                    return None;
+                }
+                let any = arr.as_any();
+                if let Some(a) = any.downcast_ref::<Int32Array>() {
+                    Some(a.value(i).to_string())
+                } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+                    Some(a.value(i).to_string())
+                } else if let Some(a) = any.downcast_ref::<UInt32Array>() {
+                    Some(a.value(i).to_string())
+                } else if let Some(a) = any.downcast_ref::<UInt64Array>() {
+                    Some(a.value(i).to_string())
+                } else if let Some(a) = any.downcast_ref::<StringArray>() {
+                    Some(a.value(i).to_string())
+                } else if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+                    Some(a.value(i).to_string())
+                } else {
+                    unreachable!("the ring column's type is checked before the first batch")
+                }
+            }
+
             let reader = builder.build().expect("Parquet build error");
 
             let mut next_fid = base_fid;
             let mut batch_tags = Vec::new();
 
-            for batch_result in reader {
-                let batch = match batch_result {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
+            // A polygon is one RUN of consecutive rows with the same id. The
+            // reader hands rows over in batches (1,024 rows by default) that
+            // end anywhere, so the run still open at the end of a batch is
+            // carried into the next one instead of being emitted in two parts.
+            // A run is keyed by (id, ring key), the ring key `None` without
+            // `ring_col`: with it, a run also ends where the ring key changes.
+            let mut open_run: Option<((String, Option<String>), Vec<(f64, f64)>)> = None;
+            // Keys whose run has ended: seeing one again means the file is not
+            // one run per key, which would otherwise split that polygon.
+            let mut closed_ids: ahash::AHashSet<(String, Option<String>)> = ahash::AHashSet::new();
 
-                let id_col_idx = batch.schema().index_of(&id_col).unwrap();
-                let x_col_idx = batch.schema().index_of(&x_col).unwrap();
-                let y_col_idx = batch.schema().index_of(&y_col).unwrap();
-                let id_arr = batch.column(id_col_idx);
-                let x_arr = batch.column(x_col_idx);
-                let y_arr = batch.column(y_col_idx);
-
-                let n = batch.num_rows();
-
-                // Group rows by cell_id to build polygons
-                // Use an IndexMap-like approach: collect (id_string, x, y) then group
-                let mut groups: ahash::AHashMap<String, Vec<(f64, f64)>> = ahash::AHashMap::new();
-                let mut id_order: Vec<String> = Vec::new();
-
-                for i in 0..n {
-                    if x_arr.is_null(i) || y_arr.is_null(i) || id_arr.is_null(i) {
-                        continue;
-                    }
-
-                    // Extract id as string from various types
-                    let id_str = if let Some(a) = id_arr.as_any().downcast_ref::<Int32Array>() {
-                        a.value(i).to_string()
-                    } else if let Some(a) = id_arr.as_any().downcast_ref::<Int64Array>() {
-                        a.value(i).to_string()
-                    } else if let Some(a) = id_arr.as_any().downcast_ref::<StringArray>() {
-                        a.value(i).to_string()
-                    } else if let Some(a) = id_arr.as_any().downcast_ref::<BinaryArray>() {
-                        match std::str::from_utf8(a.value(i)) {
-                            Ok(s) => s.to_string(),
-                            Err(_) => continue,
-                        }
-                    } else if let Some(a) = id_arr.as_any().downcast_ref::<LargeStringArray>() {
-                        a.value(i).to_string()
-                    } else {
-                        continue;
-                    };
-
-                    let raw_x = if let Some(a) = x_arr.as_any().downcast_ref::<Float32Array>() {
-                        a.value(i) as f64
-                    } else if let Some(a) = x_arr.as_any().downcast_ref::<Float64Array>() {
-                        a.value(i)
-                    } else { continue };
-
-                    let raw_y = if let Some(a) = y_arr.as_any().downcast_ref::<Float32Array>() {
-                        a.value(i) as f64
-                    } else if let Some(a) = y_arr.as_any().downcast_ref::<Float64Array>() {
-                        a.value(i)
-                    } else { continue };
-
-                    if !groups.contains_key(&id_str) {
-                        id_order.push(id_str.clone());
-                    }
-                    groups.entry(id_str).or_default().push((raw_x, raw_y));
-                }
-
-                // Build polygon features and clip in parallel
-                let polygons: Vec<(String, Vec<(f64, f64)>)> = id_order
-                    .into_iter()
-                    .filter_map(|id| {
-                        let verts = groups.remove(&id)?;
-                        if verts.len() >= 3 {
-                            Some((id, verts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                let batch_base = next_fid;
-                let this_tags: Vec<(u32, Vec<(String, TagValue)>)> = polygons.par_iter()
+            // Clip one batch of complete polygons in parallel and write their
+            // fragments; returns (feature id, tags) per polygon, or the first
+            // write error as an `OSError`.
+            let emit = |polygons: &[(String, Vec<(f64, f64)>)], batch_base: u32|
+                -> PyResult<Vec<(u32, Vec<(String, TagValue)>)>> {
+                polygons.par_iter()
                     .enumerate()
-                    .map(|(pi, (cell_id, verts))| {
+                    .map(|(pi, (cell_id, verts))| -> std::io::Result<(u32, Vec<(String, TagValue)>)> {
                         // Build normalized polygon ring
                         let mut xy = Vec::with_capacity(verts.len() * 2);
                         let mut bb = BBox2D::empty();
@@ -1031,28 +1244,149 @@ impl StreamingTileGenerator2D {
                             let frag = Fragment2D {
                                 feature_id: fid,
                                 tile_z: tz, tile_x: tx, tile_y: ty,
+                                attr: NO_ATTR,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
                                 ring_lengths: clipped.ring_lengths,
                             };
-                            w.write(&frag).expect("Fragment write failed");
+                            w.write(&frag)?;
                         }
 
-                        (fid, tags)
+                        Ok((fid, tags))
                     })
-                    .collect();
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+            };
 
-                next_fid += polygons.len() as u32;
+            for batch_result in reader {
+                let batch = batch_result.map_err(|e| {
+                    pyo3::exceptions::PyIOError::new_err(format!(
+                        "cannot read a record batch of {}: {}", path, e
+                    ))
+                })?;
+
+                let id_col_idx = batch.schema().index_of(&id_col).unwrap();
+                let x_col_idx = batch.schema().index_of(&x_col).unwrap();
+                let y_col_idx = batch.schema().index_of(&y_col).unwrap();
+                let id_arr = batch.column(id_col_idx);
+                let x_arr = batch.column(x_col_idx);
+                let y_arr = batch.column(y_col_idx);
+                let ring_arr = ring_idx.map(|i| batch.column(i));
+
+                let n = batch.num_rows();
+
+                // Complete runs found in this batch, in row order.
+                let mut polygons: Vec<(String, Vec<(f64, f64)>)> = Vec::new();
+
+                for i in 0..n {
+                    if x_arr.is_null(i) || y_arr.is_null(i) || id_arr.is_null(i) {
+                        continue;
+                    }
+
+                    // Extract id as string from various types
+                    let id_str = if let Some(a) = id_arr.as_any().downcast_ref::<Int32Array>() {
+                        a.value(i).to_string()
+                    } else if let Some(a) = id_arr.as_any().downcast_ref::<Int64Array>() {
+                        a.value(i).to_string()
+                    } else if let Some(a) = id_arr.as_any().downcast_ref::<StringArray>() {
+                        a.value(i).to_string()
+                    } else if let Some(a) = id_arr.as_any().downcast_ref::<BinaryArray>() {
+                        match std::str::from_utf8(a.value(i)) {
+                            Ok(s) => s.to_string(),
+                            Err(_) => continue,
+                        }
+                    } else if let Some(a) = id_arr.as_any().downcast_ref::<LargeStringArray>() {
+                        a.value(i).to_string()
+                    } else {
+                        continue;
+                    };
+
+                    let raw_x = if let Some(a) = x_arr.as_any().downcast_ref::<Float32Array>() {
+                        a.value(i) as f64
+                    } else if let Some(a) = x_arr.as_any().downcast_ref::<Float64Array>() {
+                        a.value(i)
+                    } else { continue };
+
+                    let raw_y = if let Some(a) = y_arr.as_any().downcast_ref::<Float32Array>() {
+                        a.value(i) as f64
+                    } else if let Some(a) = y_arr.as_any().downcast_ref::<Float64Array>() {
+                        a.value(i)
+                    } else { continue };
+
+                    let key = (id_str, ring_arr.and_then(|a| ring_key(a.as_ref(), i)));
+
+                    match open_run.as_mut() {
+                        Some((open_key, verts)) if *open_key == key => {
+                            verts.push((raw_x, raw_y));
+                        }
+                        _ => {
+                            if let Some((done_key, verts)) = open_run.take() {
+                                if verts.len() >= 3 {
+                                    polygons.push((done_key.0.clone(), verts));
+                                }
+                                closed_ids.insert(done_key);
+                            }
+                            if closed_ids.contains(&key) {
+                                let (id_str, ring) = &key;
+                                return Err(pyo3::exceptions::PyValueError::new_err(match ring_col {
+                                    None => format!(
+                                        "{}: rows of id {:?} are not consecutive (the id returns \
+                                         after another id's rows); one run of rows per id is required",
+                                        path, id_str
+                                    ),
+                                    Some(_) => format!(
+                                        "{}: rows of id {:?} and ring key {} are not consecutive \
+                                         (the pair returns after another pair's rows); one run of \
+                                         rows per (id, ring key) pair is required",
+                                        path,
+                                        id_str,
+                                        ring.as_ref().map_or("null".to_string(), |r| format!("{:?}", r))
+                                    ),
+                                }));
+                            }
+                            open_run = Some((key, vec![(raw_x, raw_y)]));
+                        }
+                    }
+                }
+
+                let batch_end = checked_next_fid(next_fid, polygons.len())
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                wrote |= !polygons.is_empty();
+                let this_tags = emit(&polygons, next_fid)?;
+                next_fid = batch_end;
                 batch_tags.push(this_tags);
             }
 
-            (batch_tags, next_fid)
+            // The last run of the file has no following id to close it.
+            if let Some(((last_id, _), verts)) = open_run.take() {
+                if verts.len() >= 3 {
+                    let batch_end = checked_next_fid(next_fid, 1)
+                        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                    let polygons = vec![(last_id, verts)];
+                    wrote = true;
+                    batch_tags.push(emit(&polygons, next_fid)?);
+                    next_fid = batch_end;
+                }
+            }
+
+            Ok((batch_tags, next_fid))
         });
+        // What the writers hold stays on disk even when the ingest failed (they
+        // are finished when dropped), so it counts toward the layer's estimate.
+        for w in &writers {
+            self.record_shards(&w.lock().unwrap());
+        }
+        let (all_tags, final_fid) = ingest.map_err(|err| {
+            if wrote { record_ingest_failure(&mut self.ingest_failure, err) } else { err }
+        })?;
 
         // Flush shard writers
         for w in &writers {
             w.lock().unwrap().flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                .map_err(|e| record_ingest_failure(
+                    &mut self.ingest_failure,
+                    pyo3::exceptions::PyIOError::new_err(e.to_string()),
+                ))?;
         }
 
         // Collect tags into registry
@@ -1081,32 +1415,28 @@ impl StreamingTileGenerator2D {
         paths: Vec<String>,
         bounds: (f64, f64, f64, f64),
     ) -> PyResult<Vec<u32>> {
+        self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()
+            .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
         let max_zoom = self.max_zoom;
         let buffer = self.buffer;
 
-        // Pre-create per-thread writers
+        // Pre-create per-thread writers, each a series of shard files of bounded size
         let n_writers = rayon::current_num_threads() + 1;
-        let writers: Vec<std::sync::Mutex<Fragment2DWriter>> = (0..n_writers)
+        let writers: Vec<std::sync::Mutex<RotatingFragment2DWriter>> = (0..n_writers)
             .map(|_| {
-                let shard_id = self.shard_counter.fetch_add(1, Ordering::Relaxed);
-                let shard_path = self.frag_dir.join(format!("shard_{:03}.mf2d", shard_id));
-                std::sync::Mutex::new(
-                    Fragment2DWriter::new(&shard_path)
-                        .expect("Failed to create fragment2d shard file")
-                )
+                RotatingFragment2DWriter::new(&self.frag_dir, self.shard_counter.clone(), self.shard_rotate_bytes)
+                    .map(std::sync::Mutex::new)
             })
-            .collect();
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         let writers_ref = &writers;
 
         // H2 (streaming_review.md): deterministic feature ids. The old
@@ -1134,21 +1464,23 @@ impl StreamingTileGenerator2D {
         let mut acc = self.feature_count;
         for c in &counts {
             file_base.push(acc);
-            acc += *c;
+            acc = checked_next_fid(acc, *c as usize)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
         }
         let file_base_ref = &file_base;
         let final_fid = acc;
 
-        // Collect tags from all files in parallel
-        let all_results: Vec<Vec<(u32, Vec<(String, TagValue)>)>> = py.allow_threads(|| {
-            paths.par_iter().enumerate().map(|(pi, path)| {
+        // Collect tags from all files in parallel; a fragment write error
+        // stops the call
+        let all_results: std::io::Result<Vec<Vec<(u32, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
+            paths.par_iter().enumerate().map(|(pi, path)| -> std::io::Result<Vec<(u32, Vec<(String, TagValue)>)>> {
                 let json_str = match std::fs::read_to_string(path) {
                     Ok(s) => s,
-                    Err(_) => return vec![],
+                    Err(_) => return Ok(vec![]),
                 };
                 let parsed: serde_json::Value = match serde_json::from_str(&json_str) {
                     Ok(v) => v,
-                    Err(_) => return vec![],
+                    Err(_) => return Ok(vec![]),
                 };
 
                 let features = extract_geojson_features(&parsed);
@@ -1195,25 +1527,38 @@ impl StreamingTileGenerator2D {
                             let frag_out = Fragment2D {
                                 feature_id: fid,
                                 tile_z: tz, tile_x: tx, tile_y: ty,
+                                attr: NO_ATTR,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
                                 ring_lengths: clipped.ring_lengths,
                             };
-                            w.write(&frag_out).ok();
+                            w.write(&frag_out)?;
                         }
                     }
 
                     file_results.push((fid, tag_vec));
                 }
 
-                file_results
+                Ok(file_results)
             }).collect()
         });
 
+        // What the writers hold stays on disk even when a flush below fails
+        // (they are finished when dropped), so it is counted first.
+        for w in &writers {
+            self.record_shards(&w.lock().unwrap());
+        }
+        let all_results = all_results.map_err(|e| record_ingest_failure(
+            &mut self.ingest_failure,
+            pyo3::exceptions::PyIOError::new_err(e.to_string()),
+        ))?;
         // Flush all shard writers
         for w in &writers {
             w.lock().unwrap().flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                .map_err(|e| record_ingest_failure(
+                    &mut self.ingest_failure,
+                    pyo3::exceptions::PyIOError::new_err(e.to_string()),
+                ))?;
         }
 
         // Collect all fids and tags back into the registry
@@ -1235,6 +1580,56 @@ impl StreamingTileGenerator2D {
         self.feature_count
     }
 
+    /// Test hook: number of features whose tags are in the per-feature registry.
+    fn _registry_len(&self) -> usize {
+        self.tags_registry.len()
+    }
+
+    /// Test hook: number of point records (one per `add_parquet_points` call
+    /// that assigned ids).
+    fn _point_record_count(&self) -> usize {
+        self.point_records.len()
+    }
+
+    /// Test hook: the fragment folder (shards, and buckets during `generate_pbf`).
+    fn _frag_dir(&self) -> String {
+        self.frag_dir.to_string_lossy().into_owned()
+    }
+
+    /// Test hook: the bucket count of the last `generate_pbf` (1: one read of
+    /// the whole layer; 0 before the first call).
+    fn _last_bucket_count(&self) -> usize {
+        self.last_bucket_count
+    }
+
+    /// Test hook: the estimate past which this generator's writers start a new
+    /// shard file (`SHARD_ROTATE_BYTES` by default), for the open writer and
+    /// every writer made later. No other generator is affected.
+    fn _set_shard_rotate_bytes(&mut self, n: u64) {
+        self.shard_rotate_bytes = n;
+        if let Some(w) = self.fragment_writer.as_mut() {
+            w.set_limit(n);
+        }
+    }
+
+    /// Test hook: the number of shard files this generator has written: those
+    /// recorded with their estimate, and the open writer's.
+    fn _shard_count(&self) -> usize {
+        self.shard_est.len() + self.fragment_writer.as_ref().map_or(0, |w| w.files().count())
+    }
+
+    /// Test hook: the largest sum of `estimate_bytes()` of fragments that
+    /// `generate_pbf` or `generate_parquet_native_partitioned` held at once
+    /// since the last reset. Process-wide.
+    fn _get_peak_resident_frag_bytes(&self) -> usize {
+        PEAK_RESIDENT_FRAG_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: reset the peak to 0, right before the call to measure.
+    fn _reset_peak_resident_frag_bytes(&self) {
+        PEAK_RESIDENT_FRAG_BYTES.store(0, Ordering::Relaxed);
+    }
+
     // ------------------------------------------------------------------
     // Parquet data collection (in-memory)
     // ------------------------------------------------------------------
@@ -1247,10 +1642,8 @@ impl StreamingTileGenerator2D {
         world_bounds: (f64, f64, f64, f64),
         simplify: bool,
     ) -> PyResult<PyObject> {
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.check_usable()?;
+        self.finish_feature_writer()?;
 
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
@@ -1267,7 +1660,7 @@ impl StreamingTileGenerator2D {
             collect_parquet_rows_2d(&tiles, &wb, max_zoom, simplify, poly_tol.as_deref(), min_verts)
         });
 
-        build_python_dict(py, &rows, &self.tags_registry)
+        build_python_dict(py, &rows, &self.tags_registry, &self.point_records)
     }
 
     // ------------------------------------------------------------------
@@ -1275,14 +1668,12 @@ impl StreamingTileGenerator2D {
     // ------------------------------------------------------------------
 
     fn _init_parquet_stream(&mut self) -> PyResult<()> {
+        self.check_usable()?;
         if self.parquet_stream_active {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Parquet stream already active"));
         }
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()?;
         let reader = Fragment2DReader::open_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         self.fragment_reader = Some(reader);
@@ -1299,6 +1690,7 @@ impl StreamingTileGenerator2D {
         max_batch_bytes: usize,
         simplify: bool,
     ) -> PyResult<Option<PyObject>> {
+        self.check_usable()?;
         if !self.parquet_stream_active {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Parquet stream not active"));
@@ -1338,7 +1730,7 @@ impl StreamingTileGenerator2D {
             collect_parquet_rows_2d(&tiles, &wb, max_zoom, simplify, poly_tol.as_deref(), min_verts)
         });
 
-        let dict = build_python_dict(py, &rows, &self.tags_registry)?;
+        let dict = build_python_dict(py, &rows, &self.tags_registry, &self.point_records)?;
         Ok(Some(dict))
     }
 
@@ -1356,7 +1748,19 @@ impl StreamingTileGenerator2D {
     ///
     /// Writes tiles to `{output_dir}/{z}/{x}/{y}.pbf` and a `metadata.json`.
     /// Returns the number of tiles written.
-    #[pyo3(signature = (output_dir, world_bounds, extent=4096, simplify=true, layer_name="geojsonLayer"))]
+    ///
+    /// `max_batch_bytes` bounds the fragments held at once. A layer whose
+    /// estimate (times `PBF_RESIDENT_FACTOR`) fits is read whole, as before.
+    /// A larger one is first routed, in one pass, into K bucket files of whole
+    /// tiles under `<fragment folder>/buckets`, encoded one bucket at a time;
+    /// the folder is removed when the call ends, also on error. The pass
+    /// prints one line to stderr with K, the budget, the layer's estimate and
+    /// its shard groups. The files the routing pass holds open stay within a
+    /// fixed cap and the soft open-file limit, which can lower K (with a
+    /// warning). Then a single tile whose fragments exceed the budget raises
+    /// `MemoryError` (`ceiling_floor`, with what to do). A tile's bytes are
+    /// the same for any K, thread count and run.
+    #[pyo3(signature = (output_dir, world_bounds, extent=4096, simplify=true, layer_name="geojsonLayer", max_batch_bytes=2_000_000_000))]
     fn generate_pbf(
         &mut self,
         py: Python<'_>,
@@ -1365,40 +1769,133 @@ impl StreamingTileGenerator2D {
         extent: u32,
         simplify: bool,
         layer_name: &str,
+        max_batch_bytes: usize,
     ) -> PyResult<u32> {
+        self.check_usable()?;
         // Flush fragment writer
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()?;
 
-        // Read all fragments grouped by tile
-        let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        let groups = reader.read_all_grouped()
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        // The routing pass's open files stay within the fixed cap and the
+        // soft open-file limit; one group's K writers and its reader must fit.
+        let soft_limit = soft_open_file_limit(py);
+        let file_cap = routing_file_cap(soft_limit);
+        let k = bucket_count(self.frag_est_bytes, max_batch_bytes).min(file_cap - 1);
+        self.last_bucket_count = k;
 
-        let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
         let min_zoom = self.min_zoom;
         let out_dir = output_dir.to_string();
         let ln = layer_name.to_string();
-        let tags_reg = &self.tags_registry;
-
-        // Build the tag vectors for each feature outside of the parallel section
-        // (tags_registry is not Send, so we need to snapshot it)
-        let tags_snapshot: HashMap<u32, Vec<(String, TagValue)>> = tags_reg.clone();
+        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
 
         let poly_tol = self.poly_simplify_tolerances.clone();
         let min_verts = self.poly_min_verts;
-        let tile_count = py.allow_threads(|| {
-            generate_pbf_tiles(
-                &tiles, &out_dir, &world_bounds, max_zoom, extent,
-                simplify, &ln, &tags_snapshot, &tmz_snapshot,
-                poly_tol.as_deref(), min_verts,
-            )
-        }).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?;
+        let tile_count = if k == 1 {
+            // Read all fragments grouped by tile
+            let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
+                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+            let groups = reader.read_all_grouped()
+                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+
+            let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
+            // The read holds the whole layer, whose estimate the writers added up.
+            observe_resident_frag_bytes(self.frag_est_bytes as usize);
+            py.allow_threads(|| {
+                generate_pbf_tiles(
+                    &tiles, &out_dir, &world_bounds, max_zoom, extent,
+                    simplify, &ln, tags_snapshot, records, &tmz_snapshot,
+                    poly_tol.as_deref(), min_verts,
+                )
+            }).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?
+        } else {
+            let ideal = ideal_bucket_count(self.frag_est_bytes, max_batch_bytes);
+            if ideal > k {
+                let (bound_by, raise) = if file_cap < MAX_BUCKET_WRITERS {
+                    (
+                        format!(
+                            "the soft open-file limit of {} less {} for other open files",
+                            soft_limit.unwrap_or(0), OPEN_FILE_HEADROOM
+                        ),
+                        format!(
+                            "raise the open-file limit (ulimit -n; helps up to {}) or max_batch_bytes",
+                            MAX_BUCKET_WRITERS + OPEN_FILE_HEADROOM
+                        ),
+                    )
+                } else {
+                    (
+                        format!("the fixed cap of {} open bucket files", MAX_BUCKET_WRITERS),
+                        "raise max_batch_bytes".to_string(),
+                    )
+                };
+                eprintln!(
+                    "[pbf] WARNING: the layer needs {} buckets for the {}-byte budget but uses {}, \
+                     bound by {}; each bucket holds about {} bytes, more than the budget. To fit, {}.",
+                    ideal, max_batch_bytes, k, bound_by,
+                    (self.frag_est_bytes as f64 * PBF_RESIDENT_FACTOR / k as f64) as u64,
+                    raise,
+                );
+            }
+            let frag_dir: &Path = &self.frag_dir;
+            let bucket_dir = frag_dir.join("buckets");
+            // Files left by an earlier call would mix into this call's buckets.
+            let _ = std::fs::remove_dir_all(&bucket_dir);
+            // Removes the buckets when this block ends: after the last one, on
+            // an error and during a panic.
+            let _remove_buckets = RemoveDirOnDrop(bucket_dir.clone());
+            let layer_est = self.frag_est_bytes;
+            py.allow_threads(|| -> PyResult<u32> {
+                let (buckets, n_groups) = route_fragments_to_buckets(frag_dir, &bucket_dir, k, file_cap)
+                    .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                eprintln!(
+                    "[pbf] routed the layer into {} buckets of whole tiles for the {}-byte budget \
+                     (layer estimate {} bytes, {} shard groups)",
+                    k, max_batch_bytes, layer_est, n_groups,
+                );
+                let mut count = 0u32;
+                for files in buckets {
+                    if files.is_empty() {
+                        continue;
+                    }
+                    let groups = Fragment2DReader::from_paths(files)
+                        .and_then(|mut reader| reader.read_all_grouped())
+                        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+
+                    // The bucket's resident bytes and its largest tile (ties:
+                    // the smallest key, so the error names the same tile every run).
+                    let mut resident = 0usize;
+                    let mut largest = 0usize;
+                    let mut largest_key = (0u32, 0u32, 0u32);
+                    for (key, frags) in &groups {
+                        let bytes: usize = frags.iter().map(|f| f.estimate_bytes()).sum();
+                        resident += bytes;
+                        if bytes > largest || (bytes == largest && *key < largest_key) {
+                            largest = bytes;
+                            largest_key = *key;
+                        }
+                    }
+                    observe_resident_frag_bytes(resident);
+                    // A tile is encoded whole: one over the budget cannot be split.
+                    if largest > max_batch_bytes {
+                        let (z, x, y) = largest_key;
+                        return Err(pyo3::exceptions::PyMemoryError::new_err(format!(
+                            "ceiling_floor: tile {}/{}/{} resident {} bytes exceeds memory ceiling {} bytes; \
+                             raise max_batch_bytes, or raise min_zoom for a dense layer",
+                            z, x, y, largest, max_batch_bytes
+                        )));
+                    }
+
+                    let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
+                    count += generate_pbf_tiles(
+                        &tiles, &out_dir, &world_bounds, max_zoom, extent,
+                        simplify, &ln, tags_snapshot, records, &tmz_snapshot,
+                        poly_tol.as_deref(), min_verts,
+                    ).map_err(pyo3::exceptions::PyIOError::new_err)?;
+                }
+                Ok(count)
+            })?
+        };
 
         // Write metadata.json in TileJSON 3.0.0 format
         let meta_path = std::path::Path::new(output_dir).join("metadata.json");
@@ -1443,11 +1940,9 @@ impl StreamingTileGenerator2D {
         simplify: bool,
         compression: &str,
     ) -> PyResult<u64> {
+        self.check_usable()?;
         // Flush fragment writer
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()?;
 
         // Read all fragments grouped by tile
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
@@ -1457,7 +1952,8 @@ impl StreamingTileGenerator2D {
 
         let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
-        let tags_snapshot: HashMap<u32, Vec<(String, TagValue)>> = self.tags_registry.clone();
+        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let out_dir = output_dir.to_string();
         let comp = compression.to_string();
@@ -1467,7 +1963,7 @@ impl StreamingTileGenerator2D {
         let total = py.allow_threads(|| {
             write_parquet_native(
                 &tiles, &out_dir, &world_bounds, max_zoom,
-                simplify, &tags_snapshot, &comp, &mut HashMap::new(), &tmz_snapshot,
+                simplify, tags_snapshot, records, &comp, &mut HashMap::new(), &tmz_snapshot,
                 poly_tol.as_deref(), min_verts,
             )
         }).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?;
@@ -1483,6 +1979,17 @@ impl StreamingTileGenerator2D {
     /// identical; only part-file numbering differs (persistent cross-chunk vs
     /// per-zoom restart) — readers use Hive/glob discovery. Truncated shards are
     /// surfaced (S1 trailer) rather than silently dropped.
+    ///
+    /// A chunk is whole shard files whose recorded estimates (`shard_est`) add
+    /// up to no more than `max_batch_bytes / PARQUET_RESIDENT_FACTOR` (a
+    /// third of the budget), or one shard larger than that; a shard holds
+    /// less than the rotate limit plus one fragment. So `max_batch_bytes`
+    /// bounds resident memory here as in `generate_pbf`. A layer whose
+    /// estimate times the factor is within the budget is one chunk, and then
+    /// the part files are the same on every run. Part files follow the
+    /// chunks, so with more than one chunk the parts (not the rows) depend on
+    /// how the fragments fell into shard files, which follows thread
+    /// scheduling.
     #[pyo3(signature = (output_dir, world_bounds, simplify=true, compression="zstd", max_batch_bytes=2_000_000_000))]
     fn generate_parquet_native_partitioned(
         &mut self,
@@ -1493,10 +2000,8 @@ impl StreamingTileGenerator2D {
         compression: &str,
         max_batch_bytes: usize,
     ) -> PyResult<u64> {
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.check_usable()?;
+        self.finish_feature_writer()?;
         let mut shard_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?
             .filter_map(|e| e.ok())
@@ -1506,42 +2011,39 @@ impl StreamingTileGenerator2D {
         shard_paths.sort(); // stable chunk boundaries
 
         let max_zoom = self.max_zoom;
-        let tags_snapshot: HashMap<u32, Vec<(String, TagValue)>> = self.tags_registry.clone();
+        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let out_dir = output_dir.to_string();
         let comp = compression.to_string();
         let poly_tol = self.poly_simplify_tolerances.clone();
         let min_verts = self.poly_min_verts;
         let budget = max_batch_bytes.max(1);
+        let shard_est = &self.shard_est;
 
         let total = py.allow_threads(|| -> Result<u64, String> {
-            // Byte-budget chunks of shard paths (mirrors 3D run_native_partitioned).
-            let mut chunks: Vec<Vec<std::path::PathBuf>> = Vec::new();
-            let n = shard_paths.len();
-            let mut cursor = 0usize;
-            while cursor < n {
-                let start = cursor;
-                let mut est = 0usize;
-                let mut end = start;
-                while end < n && (end == start || est < budget) {
-                    est += std::fs::metadata(&shard_paths[end])
-                        .map(|m| m.len() as usize * 3)
-                        .unwrap_or(0);
-                    end += 1;
-                }
-                chunks.push(shard_paths[start..end].to_vec());
-                cursor = end;
-            }
+            // Chunks of whole shard files, each within the budget once its
+            // estimate is multiplied by PARQUET_RESIDENT_FACTOR (`shard_chunks`),
+            // counted by each shard's recorded estimate; a file without one
+            // (none this generator wrote) by the old guess, its size times 3.
+            let chunks = shard_chunks(&shard_paths, |p| match shard_est.get(p) {
+                Some(&est) => est as usize,
+                None => std::fs::metadata(p).map(|m| m.len() as usize * 3).unwrap_or(0),
+            }, budget);
             // One chunk resident at a time; persistent per-zoom part numbering.
             let mut part_base: HashMap<u32, u32> = HashMap::new();
             let mut total = 0u64;
             for chunk in chunks {
                 let mut reader = Fragment2DReader::from_paths(chunk).map_err(|e| e.to_string())?;
                 let groups = reader.read_all_grouped().map_err(|e| e.to_string())?;
+                // What the chunk holds, read back (not the recorded estimates).
+                observe_resident_frag_bytes(
+                    groups.values().flatten().map(|f| f.estimate_bytes()).sum(),
+                );
                 let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
                 total += write_parquet_native(
                     &tiles, &out_dir, &world_bounds, max_zoom,
-                    simplify, &tags_snapshot, &comp, &mut part_base, &tmz_snapshot,
+                    simplify, tags_snapshot, records, &comp, &mut part_base, &tmz_snapshot,
                     poly_tol.as_deref(), min_verts,
                 )?;
             }
@@ -1567,11 +2069,9 @@ impl StreamingTileGenerator2D {
         layer_name: &str,
         compression: &str,
     ) -> PyResult<(u32, u64)> {
+        self.check_usable()?;
         // Flush fragment writer
-        if let Some(mut writer) = self.fragment_writer.take() {
-            writer.flush()
-                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
+        self.finish_feature_writer()?;
 
         // Read all fragments once
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
@@ -1582,7 +2082,8 @@ impl StreamingTileGenerator2D {
         let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
         let min_zoom = self.min_zoom;
-        let tags_snapshot: HashMap<u32, Vec<(String, TagValue)>> = self.tags_registry.clone();
+        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let pbf_out = pbf_dir.to_string();
         let pq_out = parquet_dir.to_string();
@@ -1596,12 +2097,12 @@ impl StreamingTileGenerator2D {
             rayon::join(
                 || generate_pbf_tiles(
                     &tiles, &pbf_out, &world_bounds, max_zoom, extent,
-                    simplify, &ln, &tags_snapshot, &tmz_snapshot,
+                    simplify, &ln, tags_snapshot, records, &tmz_snapshot,
                     poly_tol.as_deref(), min_verts,
                 ),
                 || write_parquet_native(
                     &tiles, &pq_out, &world_bounds, max_zoom,
-                    simplify, &tags_snapshot, &comp, &mut HashMap::new(), &tmz_snapshot,
+                    simplify, tags_snapshot, records, &comp, &mut HashMap::new(), &tmz_snapshot,
                     poly_tol.as_deref(), min_verts,
                 ),
             )
@@ -1641,9 +2142,128 @@ impl StreamingTileGenerator2D {
     }
 }
 
+impl StreamingTileGenerator2D {
+    /// Counts what `writer` wrote toward the layer's estimate and records each
+    /// of its files with its estimate (the finished ones and the open one).
+    /// Once per writer, before its last file is finished: a flush that fails
+    /// leaves nothing uncounted.
+    fn record_shards(&mut self, writer: &RotatingFragment2DWriter) {
+        self.frag_est_bytes += writer.est_bytes();
+        for (path, est) in writer.files() {
+            self.shard_est.insert(path.to_path_buf(), est);
+        }
+    }
+
+    /// Records and finishes the single-feature writer (`add_feature`,
+    /// `add_geojson`), if it is still open.
+    fn finish_feature_writer(&mut self) -> PyResult<()> {
+        if let Some(mut writer) = self.fragment_writer.take() {
+            self.record_shards(&writer);
+            writer.flush()
+                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// `RuntimeError` once an ingest call has failed after it may have
+    /// written fragments (`ingest_failure`). Every ingest and generate method
+    /// calls this first.
+    fn check_usable(&self) -> PyResult<()> {
+        match &self.ingest_failure {
+            None => Ok(()),
+            Some(first) => Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "this generator is unusable after a failed ingest: its fragment folder holds \
+                 fragments of a call that did not complete (first failure: {}). Create a new \
+                 StreamingTileGenerator2D and ingest again.",
+                first
+            ))),
+        }
+    }
+}
+
+/// Keeps `err` as the generator's ingest failure unless one is kept already
+/// (`ingest_failure`, which `slot` is), and returns it. Takes the field, not
+/// the generator, so that a closure can call it while a writer borrows the
+/// generator.
+fn record_ingest_failure(slot: &mut Option<String>, err: PyErr) -> PyErr {
+    if slot.is_none() {
+        *slot = Some(err.to_string());
+    }
+    err
+}
+
+/// Remove the generator's fragment folder (shards, and any buckets) on drop,
+/// as the 3D generator does. The folder is this generator's own (created by
+/// it under a name with a nonce, `create_frag_dir`), so no other generator's
+/// files go.
+impl Drop for StreamingTileGenerator2D {
+    fn drop(&mut self) {
+        // Release the file handles first
+        self.fragment_writer.take();
+        self.fragment_reader.take();
+        std::fs::remove_dir_all(&self.frag_dir).ok();
+    }
+}
+
+/// Creates a new fragment folder in `base` (made first if missing), named
+/// `microjson_frags2d_<pid>_<gen_id>_<nonce>`: the nonce is the system clock's
+/// nanoseconds mixed with a process-wide counter, in hex. The folder is made
+/// with a call that fails if it exists, and a name that exists is tried again
+/// with a new nonce, so an existing folder is never adopted: not one left by a
+/// killed process whose pid has come round again (its shards would enter this
+/// generator's output), nor a live one (dropping this generator would remove
+/// it).
+fn create_frag_dir(base: &Path, gen_id: u32) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    for _ in 0..FRAG_DIR_ATTEMPTS {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let count = FRAG_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = nanos ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let dir = base.join(format!(
+            "microjson_frags2d_{}_{}_{:016x}", std::process::id(), gen_id, nonce
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no new fragment folder name in {} after {} tries", base.display(), FRAG_DIR_ATTEMPTS),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Parquet generation (pure Rust, parallel row collection + sequential write)
 // ---------------------------------------------------------------------------
+
+/// The chunks of `paths`, in their order, that the partitioned Parquet path
+/// reads one at a time: a chunk takes the next shard while the shards'
+/// `bytes_of` add up to no more than `budget / PARQUET_RESIDENT_FACTOR`, so
+/// a chunk holds more than that only when it is one shard larger than that.
+/// Every path is in one chunk; shards whose total times the factor is within
+/// the budget are all one chunk.
+fn shard_chunks(paths: &[PathBuf], bytes_of: impl Fn(&Path) -> usize, budget: usize) -> Vec<Vec<PathBuf>> {
+    let mut chunks: Vec<Vec<PathBuf>> = Vec::new();
+    let n = paths.len();
+    let fits = |est: usize| est as f64 * PARQUET_RESIDENT_FACTOR <= budget as f64;
+    let mut cursor = 0usize;
+    while cursor < n {
+        let start = cursor;
+        let mut est = 0usize;
+        let mut end = start;
+        while end < n && (end == start || fits(est.saturating_add(bytes_of(&paths[end])))) {
+            est = est.saturating_add(bytes_of(&paths[end]));
+            end += 1;
+        }
+        chunks.push(paths[start..end].to_vec());
+        cursor = end;
+    }
+    chunks
+}
 
 fn write_parquet_native(
     tiles: &[((u32, u32, u32), Vec<Fragment2D>)],
@@ -1652,6 +2272,7 @@ fn write_parquet_native(
     max_zoom: u32,
     simplify: bool,
     tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    records: &[PointRecord],
     compression: &str,
     // G1 (streaming_review.md §G): persistent per-zoom part-number base so the
     // bounded partitioned path can call this once per shard-chunk without part
@@ -1754,38 +2375,24 @@ fn write_parquet_native(
             zoom_tiles.chunks(chunk_size).enumerate().collect();
         chunks.par_iter().try_for_each(|(part_idx, tile_chunk)| -> Result<(), String> {
             let part_idx = *part_idx;
-            // Collect rows for this chunk of tiles (Rayon parallel internally)
-            let mut tiles_owned: Vec<((u32, u32, u32), Vec<Fragment2D>)> = tile_chunk
+            // Collect rows for this chunk of tiles (Rayon parallel internally),
+            // borrowing the fragments: only their order is the part's own
+            let mut tiles_sorted: Vec<((u32, u32, u32), Vec<&Fragment2D>)> = tile_chunk
                 .iter()
-                .map(|&entry| entry.clone())
+                .map(|&entry| (entry.0, entry.1.iter().collect()))
                 .collect();
-            // H1a: canonicalize within-tile fragment order. Fragment2D has no
-            // frag_cmp; sort by (feature_id, geom_type, ring_lengths, xy bits)
-            // — a total order over the fields, deterministic across readers.
-            for (_k, frags) in tiles_owned.iter_mut() {
-                frags.sort_by(|a, b| {
-                    a.feature_id
-                        .cmp(&b.feature_id)
-                        .then_with(|| a.geom_type.cmp(&b.geom_type))
-                        .then_with(|| a.ring_lengths.cmp(&b.ring_lengths))
-                        .then_with(|| a.xy.len().cmp(&b.xy.len()))
-                        .then_with(|| {
-                            a.xy.iter()
-                                .zip(b.xy.iter())
-                                .find_map(|(x, y)| match x.total_cmp(y) {
-                                    std::cmp::Ordering::Equal => None,
-                                    o => Some(o),
-                                })
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                });
+            // H1a: canonicalize within-tile fragment order with `frag2d_cmp`
+            // (feature_id, geom_type, ring_lengths, xy bits, ...) — a total
+            // order over the fields, deterministic across readers.
+            for (_k, frags) in tiles_sorted.iter_mut() {
+                frags.sort_by(|a, b| frag2d_cmp(a, b));
             }
-            let rows = collect_parquet_rows_2d(&tiles_owned, world_bounds, max_zoom, simplify, per_zoom_tolerances, min_verts);
-            drop(tiles_owned);
+            let rows = collect_parquet_rows_2d(&tiles_sorted, world_bounds, max_zoom, simplify, per_zoom_tolerances, min_verts);
+            drop(tiles_sorted);
 
             if rows.is_empty() { return Ok(()); }
 
-            // muDM tile-geometry parquet (custom schema, NOT GeoParquet) — see mudm-data .mu.parquet convention
+            // muDM tile-geometry Parquet (custom schema, NOT GeoParquet): named `.mu.parquet`
             let file_path =
                 zoom_dir.join(format!("part_{:03}.mu.parquet", part_base_z as usize + part_idx));
             let file = std::fs::File::create(&file_path)
@@ -1810,20 +2417,18 @@ fn write_parquet_native(
                 rl_builder.values().append_slice(&row.ring_lengths);
                 rl_builder.append(true);
 
-                if let Some(tag_vec) = tags.get(&row.feature_id) {
-                    for (k, v) in tag_vec {
-                        // LOD gate (Path B): skip tags whose tag_min_zoom exceeds
-                        // this zoom (e.g. per-cell expression on coarse tiles).
-                        if tag_min_zoom.get(k).map_or(false, |&mz| zoom < mz) {
-                            continue;
-                        }
-                        map_builder.keys().append_value(k);
-                        match v {
-                            TagValue::Str(s) => map_builder.values().append_value(s),
-                            TagValue::Int(i) => map_builder.values().append_value(i.to_string()),
-                            TagValue::Float(f) => map_builder.values().append_value(f.to_string()),
-                            TagValue::Bool(b) => map_builder.values().append_value(b.to_string()),
-                        }
+                for (k, v) in resolve_tags(tags, records, row.feature_id, row.attr).iter() {
+                    // LOD gate (Path B): skip tags whose tag_min_zoom exceeds
+                    // this zoom (e.g. per-cell expression on coarse tiles).
+                    if tag_min_zoom.get(k).map_or(false, |&mz| zoom < mz) {
+                        continue;
+                    }
+                    map_builder.keys().append_value(k);
+                    match v {
+                        TagValue::Str(s) => map_builder.values().append_value(s),
+                        TagValue::Int(i) => map_builder.values().append_value(i.to_string()),
+                        TagValue::Float(f) => map_builder.values().append_value(f.to_string()),
+                        TagValue::Bool(b) => map_builder.values().append_value(b.to_string()),
                     }
                 }
                 map_builder.append(true).map_err(|e| format!("map: {}", e))?;
@@ -1856,6 +2461,157 @@ fn write_parquet_native(
 }
 
 // ---------------------------------------------------------------------------
+// Vector tiles in bounded memory: buckets of whole tiles
+// ---------------------------------------------------------------------------
+
+/// The bucket count `generate_pbf` wants for a layer whose fragments' summed
+/// `estimate_bytes()` is `est_bytes`, under `budget` bytes, before the cap:
+/// `max(1, ceil(est × PBF_RESIDENT_FACTOR / budget))`. A zero budget counts as
+/// one byte.
+fn ideal_bucket_count(est_bytes: u64, budget: usize) -> usize {
+    let k = (est_bytes as f64 * PBF_RESIDENT_FACTOR / budget.max(1) as f64).ceil();
+    (k as usize).max(1)
+}
+
+/// `ideal_bucket_count` capped at `MAX_BUCKET_WRITERS`. Past the cap the
+/// buckets are larger than the budget, and `generate_pbf` warns.
+fn bucket_count(est_bytes: u64, budget: usize) -> usize {
+    ideal_bucket_count(est_bytes, budget).min(MAX_BUCKET_WRITERS)
+}
+
+/// The soft limit on open files (`RLIMIT_NOFILE`), read through Python's
+/// `resource` module; None where the module is missing (not POSIX) or the
+/// limit is unlimited or not a positive number. Never changes the limit.
+fn soft_open_file_limit(py: Python<'_>) -> Option<u64> {
+    let resource = py.import("resource").ok()?;
+    let which = resource.getattr("RLIMIT_NOFILE").ok()?;
+    let limits = resource.call_method1("getrlimit", (which,)).ok()?;
+    let soft: i64 = limits.get_item(0).ok()?.extract().ok()?;
+    let unlimited: Option<i64> = resource.getattr("RLIM_INFINITY").ok().and_then(|v| v.extract().ok());
+    if soft <= 0 || Some(soft) == unlimited {
+        return None;
+    }
+    Some(soft as u64)
+}
+
+/// The most files the routing pass holds open at once (bucket writers and one
+/// shard reader per group): `MAX_BUCKET_WRITERS`, or the soft open-file limit
+/// less `OPEN_FILE_HEADROOM` when that is lower, but never below
+/// `MIN_ROUTING_FILES`. Without a usable limit, `MAX_BUCKET_WRITERS`.
+fn routing_file_cap(soft_limit: Option<u64>) -> usize {
+    match soft_limit {
+        None => MAX_BUCKET_WRITERS,
+        Some(n) => n
+            .saturating_sub(OPEN_FILE_HEADROOM as u64)
+            .clamp(MIN_ROUTING_FILES as u64, MAX_BUCKET_WRITERS as u64) as usize,
+    }
+}
+
+/// Shard groups the routing pass reads in parallel, each with its own `k`
+/// bucket writers and one shard reader: one per thread, but few enough that
+/// `groups × (k + 1)` stays within `cap` (`k < cap`), so `groups × k` does too
+/// (the 3D spill's `n_groups`, `streaming.rs`, with the readers counted).
+fn bucket_writer_groups(threads: usize, k: usize, cap: usize) -> usize {
+    threads.max(1).min((cap / (k + 1)).max(1))
+}
+
+/// The bucket of tile (z, x, y) among `k`. A fixed hash of the key, the same in
+/// every process, on every platform and with every toolchain: SplitMix64
+/// (Steele, Lea and Flood, 2014; constants fixed, u64 wrapping arithmetic) over
+/// (x, y), mixed with z, then again. Not std's `DefaultHasher`, whose algorithm
+/// may change between releases, nor a seeded `RandomState`.
+fn tile_bucket(z: u32, x: u32, y: u32, k: usize) -> usize {
+    fn splitmix64(v: u64) -> u64 {
+        let mut v = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^ (v >> 31)
+    }
+    let h = splitmix64(splitmix64(((x as u64) << 32) | y as u64) ^ z as u64);
+    (h % k.max(1) as u64) as usize
+}
+
+/// Removes a folder when dropped (errors ignored): at the end of a call, on an
+/// error and during a panic.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One streaming pass over the shard files in `frag_dir` (`*.mf2d`, so not the
+/// `buckets` folder) that writes each fragment, unchanged, to bucket
+/// `tile_bucket(its tile, k)` in `bucket_dir`: every bucket then holds whole
+/// tiles. As the 3D `redistribute_fragments_to_buckets`: the sorted shard
+/// files are split into `bucket_writer_groups` runs read in parallel, each
+/// with its own lazily opened bucket writers (`g{group}_b{bucket}.mf2d`) and
+/// one shard reader, so no more than `file_cap` files are open at once
+/// (`k < file_cap`). Returns each bucket's files, in group order (an empty
+/// bucket has none), and the number of groups.
+fn route_fragments_to_buckets(
+    frag_dir: &Path,
+    bucket_dir: &Path,
+    k: usize,
+    file_cap: usize,
+) -> std::io::Result<(Vec<Vec<PathBuf>>, usize)> {
+    let mut shard_paths: Vec<PathBuf> = std::fs::read_dir(frag_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map_or(false, |ext| ext == "mf2d"))
+        .collect();
+    shard_paths.sort();
+    std::fs::create_dir_all(bucket_dir)?;
+
+    let mut buckets: Vec<Vec<PathBuf>> = vec![Vec::new(); k];
+    if shard_paths.is_empty() {
+        return Ok((buckets, 0));
+    }
+    let n_groups = bucket_writer_groups(rayon::current_num_threads(), k, file_cap);
+    let chunk_size = shard_paths.len().div_ceil(n_groups).max(1);
+    let groups: Vec<&[PathBuf]> = shard_paths.chunks(chunk_size).collect();
+
+    let written: Vec<Vec<(usize, PathBuf)>> = groups
+        .par_iter()
+        .enumerate()
+        .map(|(g, shards)| -> std::io::Result<Vec<(usize, PathBuf)>> {
+            let mut writers: Vec<Option<(PathBuf, Fragment2DWriter)>> = (0..k).map(|_| None).collect();
+            for shard in shards.iter() {
+                let mut reader = Fragment2DReader::new(shard)?;
+                while let Some(frag) = reader.read_next()? {
+                    let b = tile_bucket(frag.tile_z, frag.tile_x, frag.tile_y, k);
+                    if writers[b].is_none() {
+                        let path = bucket_dir.join(format!("g{:04}_b{:04}.mf2d", g, b));
+                        let writer = Fragment2DWriter::new(&path)?;
+                        writers[b] = Some((path, writer));
+                    }
+                    if let Some((_, w)) = writers[b].as_mut() {
+                        w.write(&frag)?;
+                    }
+                }
+            }
+            // Finish every file here, so a failed flush is an error, not lost.
+            let mut files = Vec::new();
+            for (b, slot) in writers.into_iter().enumerate() {
+                if let Some((path, mut w)) = slot {
+                    w.flush()?;
+                    files.push((b, path));
+                }
+            }
+            Ok(files)
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+
+    for files in written {
+        for (b, path) in files {
+            buckets[b].push(path);
+        }
+    }
+    Ok((buckets, groups.len()))
+}
+
+// ---------------------------------------------------------------------------
 // PBF generation (pure Rust, parallel)
 // ---------------------------------------------------------------------------
 
@@ -1868,6 +2624,7 @@ fn generate_pbf_tiles(
     simplify: bool,
     layer_name: &str,
     tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    records: &[PointRecord],
     tag_min_zoom: &HashMap<String, u32>,
     per_zoom_tolerances: Option<&[f64]>,
     min_verts: usize,
@@ -1881,6 +2638,11 @@ fn generate_pbf_tiles(
         let do_simplify = simplify && tz < max_zoom;
 
         let mut mvt_features: Vec<encoder_mvt::MvtFeature> = Vec::new();
+
+        // Features in `frag2d_cmp` order, not the order the fragments were
+        // read in, so the tile's bytes do not depend on threads or buckets.
+        let mut frags: Vec<&Fragment2D> = frags.iter().collect();
+        frags.sort_by(|a, b| frag2d_cmp(a, b));
 
         for frag in frags {
             let n_verts = frag.xy.len() / 2;
@@ -1931,9 +2693,7 @@ fn generate_pbf_tiles(
             // Collect tags for this feature. LOD gate (Path B): drop tags whose
             // tag_min_zoom exceeds this tile's zoom (e.g. per-cell expression on
             // coarse tiles), so heavy tags ride only the fine tiles.
-            let mut tags = tags_registry.get(&frag.feature_id)
-                .cloned()
-                .unwrap_or_default();
+            let mut tags = resolve_tags(tags_registry, records, frag.feature_id, frag.attr).into_owned();
             if !tag_min_zoom.is_empty() {
                 tags.retain(|(k, _)| tag_min_zoom.get(k).map_or(true, |&mz| tz >= mz));
             }
@@ -2023,6 +2783,7 @@ fn build_python_dict(
     py: Python<'_>,
     rows: &[ParquetRow2D],
     tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    records: &[PointRecord],
 ) -> PyResult<PyObject> {
     let n = rows.len();
 
@@ -2054,16 +2815,14 @@ fn build_python_dict(
 
         // Tags
         let tag_pairs = PyList::empty(py);
-        if let Some(tags) = tags_registry.get(&row.feature_id) {
-            for (k, v) in tags {
-                let vs = match v {
-                    TagValue::Str(s) => s.clone(),
-                    TagValue::Int(i) => i.to_string(),
-                    TagValue::Float(f) => f.to_string(),
-                    TagValue::Bool(b) => b.to_string(),
-                };
-                tag_pairs.append((k.as_str(), vs.as_str()))?;
-            }
+        for (k, v) in resolve_tags(tags_registry, records, row.feature_id, row.attr).iter() {
+            let vs = match v {
+                TagValue::Str(s) => s.clone(),
+                TagValue::Int(i) => i.to_string(),
+                TagValue::Float(f) => f.to_string(),
+                TagValue::Bool(b) => b.to_string(),
+            };
+            tag_pairs.append((k.as_str(), vs.as_str()))?;
         }
         tags_list.append(tag_pairs)?;
     }
@@ -2131,5 +2890,292 @@ mod tests {
         let features = extract_geojson_features(&json);
         assert_eq!(features.len(), 1);
         assert_eq!(features[0].0, "Point");
+    }
+
+    fn point_record(fid_start: u32, fid_end: u32, layer: &str, prop: &str, dict: &[&str]) -> PointRecord {
+        PointRecord {
+            fid_start,
+            fid_end,
+            layer_type: layer.to_string(),
+            prop_name: prop.to_string(),
+            dict: dict.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// Tags as (key, text) pairs in their order; every value must be a string,
+    /// which is what the point path has always stored.
+    fn str_pairs(tags: &[(String, TagValue)]) -> Vec<(String, String)> {
+        tags.iter()
+            .map(|(k, v)| match v {
+                TagValue::Str(s) => (k.clone(), s.clone()),
+                other => panic!("tag {} is not a string: {:?}", k, other),
+            })
+            .collect()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn resolve_prefers_registry_then_record() {
+        let records = vec![point_record(10, 20, "transcripts", "gene_name", &["g0", "g1"])];
+        let mut registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        registry.insert(5, vec![
+            ("layer_type".to_string(), TagValue::Str("cells".to_string())),
+            ("cell_id".to_string(), TagValue::Str("cell-00001".to_string())),
+        ]);
+        // an entry inside the record's range: the registry still wins
+        registry.insert(12, vec![("layer_type".to_string(), TagValue::Str("from-registry".to_string()))]);
+
+        // registry hit
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 5, NO_ATTR)),
+            pairs(&[("layer_type", "cells"), ("cell_id", "cell-00001")])
+        );
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 12, 1)),
+            pairs(&[("layer_type", "from-registry")])
+        );
+        // record hit with a value: layer_type first, then the property
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 11, 1)),
+            pairs(&[("layer_type", "transcripts"), ("gene_name", "g1")])
+        );
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 13, 0)),
+            pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")])
+        );
+        // NO_ATTR -> layer_type only
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 14, NO_ATTR)),
+            pairs(&[("layer_type", "transcripts")])
+        );
+        // no hit -> empty
+        assert!(resolve_tags(&registry, &records, 4, NO_ATTR).is_empty());
+        assert!(resolve_tags(&registry, &records, 20, 0).is_empty());
+        assert!(resolve_tags(&registry, &[], 11, 0).is_empty());
+    }
+
+    #[test]
+    fn resolve_picks_the_record_that_holds_the_id() {
+        // two calls with overlapping values in different orders, ids 4..6 between
+        // them belonging to something else (not in this registry)
+        let records = vec![
+            point_record(0, 4, "transcripts", "gene_name", &["x", "y"]),
+            point_record(6, 9, "spots", "marker", &["y", "x"]),
+        ];
+        let registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        let at = |fid: u32, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
+
+        // both edges of the first range
+        assert_eq!(at(0, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "x")]));
+        assert_eq!(at(3, 1), pairs(&[("layer_type", "transcripts"), ("gene_name", "y")]));
+        // the gap and the first range's (exclusive) end
+        assert!(at(4, 0).is_empty());
+        assert!(at(5, 0).is_empty());
+        // both edges of the second range: its own dictionary and property name
+        assert_eq!(at(6, 0), pairs(&[("layer_type", "spots"), ("marker", "y")]));
+        assert_eq!(at(8, 1), pairs(&[("layer_type", "spots"), ("marker", "x")]));
+        // past the last range
+        assert!(at(9, 0).is_empty());
+        assert!(at(u32::MAX, NO_ATTR).is_empty());
+    }
+
+    #[test]
+    fn resolve_skips_an_empty_range() {
+        // ingest leaves no record for a call without points; if one were there,
+        // an empty range must not capture the next call's first id
+        let records = vec![
+            point_record(0, 4, "a", "p", &["v0"]),
+            point_record(4, 4, "empty", "q", &[]),
+            point_record(4, 7, "b", "r", &["w0"]),
+        ];
+        let registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 4, 0)),
+            pairs(&[("layer_type", "b"), ("r", "w0")])
+        );
+        assert_eq!(
+            str_pairs(&resolve_tags(&registry, &records, 3, 0)),
+            pairs(&[("layer_type", "a"), ("p", "v0")])
+        );
+    }
+
+    #[test]
+    fn resolve_lends_registry_tags_and_builds_point_tags() {
+        let records = vec![point_record(10, 20, "transcripts", "gene_name", &["g0"])];
+        let mut registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        registry.insert(5, vec![("layer_type".to_string(), TagValue::Str("cells".to_string()))]);
+
+        // a registry hit lends the entry itself: no copy
+        match resolve_tags(&registry, &records, 5, NO_ATTR) {
+            Cow::Borrowed(tags) => assert!(std::ptr::eq(tags, registry[&5].as_slice())),
+            Cow::Owned(_) => panic!("a registry hit must be borrowed"),
+        }
+        // a point record hit is built
+        assert!(matches!(resolve_tags(&registry, &records, 11, 0), Cow::Owned(_)));
+        assert!(matches!(resolve_tags(&registry, &records, 11, NO_ATTR), Cow::Owned(_)));
+        // no hit: an empty borrowed slice, nothing allocated
+        assert!(matches!(resolve_tags(&registry, &records, 30, 0), Cow::Borrowed(t) if t.is_empty()));
+    }
+
+    #[test]
+    fn checked_next_fid_errors_at_the_limit() {
+        assert_eq!(checked_next_fid(0, 0), Ok(0));
+        assert_eq!(checked_next_fid(7, 3), Ok(10));
+        assert_eq!(checked_next_fid(u32::MAX - 1, 1), Ok(u32::MAX));
+        assert_eq!(
+            checked_next_fid(u32::MAX - 1, 2),
+            Err("feature ids exhausted: 4294967294 + 2 exceeds 4294967295".to_string())
+        );
+        assert!(checked_next_fid(u32::MAX, 1).is_err());
+        assert!(checked_next_fid(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn generate_paths_do_not_clone_the_registry() {
+        // Needles are built at run time so this test does not match itself.
+        let src = include_str!("streaming2d.rs");
+        for field in ["tags_registry", "tags_reg"] {
+            let needle = format!("{}{}", field, ".clone()");
+            assert!(!src.contains(&needle), "registry cloned via {}", needle);
+        }
+    }
+
+    #[test]
+    fn bucket_count_is_one_under_the_budget_and_capped() {
+        assert_eq!(bucket_count(1000, 4000), 1);
+        assert_eq!(bucket_count(10_000, 4000), 5);
+        assert_eq!(bucket_count(u64::MAX, 4000), MAX_BUCKET_WRITERS);
+        assert_eq!(MAX_BUCKET_WRITERS, 512);
+        // the ceiling: a whole number of budgets, then one byte past it
+        assert_eq!(bucket_count(2000, 4000), 1);
+        assert_eq!(bucket_count(2001, 4000), 2);
+        // just under the cap, and past it
+        assert_eq!(bucket_count(511 * 2000, 4000), 511);
+        assert_eq!(bucket_count(513 * 2000, 4000), MAX_BUCKET_WRITERS);
+        // nothing ingested; a zero budget counts as one byte, never a division by zero
+        assert_eq!(bucket_count(0, 4000), 1);
+        assert_eq!(bucket_count(0, 0), 1);
+        assert_eq!(bucket_count(100, 0), 200);
+    }
+
+    #[test]
+    fn bucket_writer_groups_stay_within_the_cap() {
+        for cap in [MIN_ROUTING_FILES, 64, 192, MAX_BUCKET_WRITERS] {
+            for threads in [1usize, 2, 7, 64, 1000] {
+                // K is at most cap - 1: one group's writers and its reader fit
+                for k in 1..cap {
+                    let groups = bucket_writer_groups(threads, k, cap);
+                    assert!(groups >= 1 && groups <= threads, "cap {} threads {} k {}", cap, threads, k);
+                    // writers and one shard reader per group
+                    assert!(groups * (k + 1) <= cap, "cap {} threads {} k {}: {} groups", cap, threads, k, groups);
+                }
+            }
+        }
+        // the cap is spent on groups when K is small
+        assert_eq!(bucket_writer_groups(64, 7, 512), 64);
+        assert_eq!(bucket_writer_groups(1000, 7, 512), 64);
+        assert_eq!(bucket_writer_groups(64, 17, 64), 3);
+        assert_eq!(bucket_writer_groups(16, MAX_BUCKET_WRITERS - 1, MAX_BUCKET_WRITERS), 1);
+        assert_eq!(bucket_writer_groups(0, 4, 512), 1);
+    }
+
+    #[test]
+    fn routing_file_cap_follows_the_soft_limit() {
+        // no usable limit, or one far above the fixed cap: the fixed cap
+        assert_eq!(routing_file_cap(None), MAX_BUCKET_WRITERS);
+        assert_eq!(routing_file_cap(Some(1_048_576)), MAX_BUCKET_WRITERS);
+        assert_eq!(routing_file_cap(Some(u64::MAX)), MAX_BUCKET_WRITERS);
+        assert_eq!(routing_file_cap(Some((MAX_BUCKET_WRITERS + OPEN_FILE_HEADROOM) as u64)), MAX_BUCKET_WRITERS);
+        // a lower limit, less the headroom for the rest of the process
+        assert_eq!(OPEN_FILE_HEADROOM, 64);
+        assert_eq!(routing_file_cap(Some(256)), 192);
+        assert_eq!(routing_file_cap(Some(128)), 64);
+        // a very low limit still gives a working cap
+        assert_eq!(MIN_ROUTING_FILES, 16);
+        assert_eq!(routing_file_cap(Some(70)), MIN_ROUTING_FILES);
+        assert_eq!(routing_file_cap(Some(1)), MIN_ROUTING_FILES);
+    }
+
+    #[test]
+    fn shard_chunks_stay_within_the_budget() {
+        let sizes = [0usize, 40, 50, 30, 250, 10, 100, 100];
+        let paths: Vec<PathBuf> = (0..sizes.len()).map(|i| PathBuf::from(format!("shard_{:03}.mf2d", i))).collect();
+        let bytes_of = |p: &Path| sizes[paths.iter().position(|q| q == p).unwrap()];
+        let index = |chunks: &[Vec<PathBuf>]| -> Vec<Vec<usize>> {
+            chunks.iter()
+                .map(|c| c.iter().map(|p| paths.iter().position(|q| q == p).unwrap()).collect())
+                .collect()
+        };
+
+        // a chunk holds a third of the budget in estimate at most
+        assert_eq!(PARQUET_RESIDENT_FACTOR, 3.0);
+        let chunks = shard_chunks(&paths, bytes_of, 300);
+        // every shard once, in the given order
+        assert_eq!(chunks.concat(), paths);
+        // whole shards up to 100 bytes and no further; the 250-byte shard is
+        // the one chunk over it, alone
+        assert_eq!(index(&chunks), vec![vec![0, 1, 2], vec![3], vec![4], vec![5], vec![6], vec![7]]);
+        for c in &chunks {
+            let est: usize = c.iter().map(|p| bytes_of(p)).sum();
+            assert!(3 * est <= 300 || c.len() == 1, "{:?}: {} bytes", c, est);
+        }
+        // one byte less and the 90 bytes of shards 0-2 no longer fit together
+        assert_eq!(index(&shard_chunks(&paths, bytes_of, 269))[..2], [vec![0, 1], vec![2, 3]]);
+
+        // a layer whose estimate times three is within the budget is one
+        // chunk, also when it fills it exactly; the layer's own estimate is not
+        let layer: usize = sizes.iter().sum();
+        assert_eq!(shard_chunks(&paths, bytes_of, 3 * layer).len(), 1);
+        assert_eq!(shard_chunks(&paths, bytes_of, usize::MAX).len(), 1);
+        assert_eq!(shard_chunks(&paths, bytes_of, 3 * layer - 1).len(), 2);
+        assert!(shard_chunks(&paths, bytes_of, layer).len() > 2);
+        // a budget below every shard: one shard per chunk
+        assert_eq!(index(&shard_chunks(&paths, bytes_of, 1)), (0..8).map(|i| vec![i]).collect::<Vec<_>>());
+        // no shards, no chunks
+        assert!(shard_chunks(&[], bytes_of, 100).is_empty());
+    }
+
+    #[test]
+    fn frag_dirs_are_new_folders_with_a_nonce() {
+        let base = std::env::temp_dir().join(format!("test_frag2d_dirs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // the base is made when missing; each call gives a folder of its own
+        let a = create_frag_dir(&base, 7).unwrap();
+        let b = create_frag_dir(&base, 7).unwrap();
+        assert!(a.is_dir() && b.is_dir() && a != b);
+        let prefix = format!("microjson_frags2d_{}_7_", std::process::id());
+        for d in [&a, &b] {
+            let name = d.file_name().unwrap().to_str().unwrap();
+            let nonce = name.strip_prefix(&prefix).unwrap_or_else(|| panic!("{}", name));
+            assert!(nonce.len() == 16 && nonce.chars().all(|c| c.is_ascii_hexdigit()), "{}", name);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tile_bucket_is_stable() {
+        // fixed values: a changed hash (or a seeded one) fails here
+        assert_eq!(tile_bucket(0, 0, 0, 7), 2);
+        assert_eq!(tile_bucket(4, 3, 9, 7), 4);
+        assert_eq!(tile_bucket(16, 40000, 51234, 7), 5);
+
+        // in range, all in one bucket when there is one, and spread over all of them
+        let mut per_bucket = [0usize; 7];
+        for z in 0..=4u32 {
+            for x in 0..(1u32 << z) {
+                for y in 0..(1u32 << z) {
+                    let b = tile_bucket(z, x, y, 7);
+                    assert!(b < 7);
+                    assert_eq!(tile_bucket(z, x, y, 1), 0);
+                    per_bucket[b] += 1;
+                }
+            }
+        }
+        // the 341 tiles of zooms 0-4: each bucket gets at least half its share
+        assert_eq!(per_bucket.iter().sum::<usize>(), 341);
+        assert!(per_bucket.iter().all(|&n| n >= 341 / 7 / 2), "{:?}", per_bucket);
     }
 }

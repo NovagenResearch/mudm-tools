@@ -55,40 +55,78 @@ def select_facet_keys(
     return facet, inline
 
 
+_PARQUET = "application/vnd.apache.parquet"
+
+
 def emit_facet_store(
-    out_dir, cell_ids, attributes, policy: FacetPolicy, *, long_table=None
+    out_dir,
+    cell_ids,
+    attributes,
+    policy: FacetPolicy,
+    *,
+    long_table=None,
+    facet: str = "gene",
+    stem: str = "expression",
+    value: str = "count",
+    terms=None,
+    layer: str = "cells",
 ) -> dict:
+    """Write one facet store under ``<out_dir>/facets/`` and return its metadata block.
+
+    A store is a table of values about the features of one vector ``layer``, joined by ``policy.key``.
+    Its asset describes itself: ``name`` (the file stem, how a client addresses the store), ``layer``,
+    ``key``, ``layout``, ``columns`` and the ``fields`` it provides.
+
+    Wide form (default): one column per entry of ``attributes``, written to ``markers.parquet``.
+
+    Long form (``long_table`` given): the table is written as ``<stem>.parquet``. ``facet`` is its name
+    column, which it must be sorted by, and ``value`` its value column. ``terms``, when given, is a table
+    with one row per name (keyed by the ``facet`` column); it is written beside the store as
+    ``<stem>_terms.parquet`` and referenced from the asset's ``terms`` member.
+    """
     facets_dir = Path(out_dir) / "facets"
     facets_dir.mkdir(parents=True, exist_ok=True)
-    if long_table is not None:  # sparse long form (Xenium genes)
-        href = "facets/expression.parquet"
+    if long_table is not None:  # sparse long form (one row per stored value)
+        href = f"facets/{stem}.parquet"
         pq.write_table(
             long_table,
-            facets_dir / "expression.parquet",
+            facets_dir / f"{stem}.parquet",
             compression=policy.codec,
             row_group_size=_RG,
         )
-        rows = long_table.num_rows
+        fields = {facet: "vector<int>"}
         asset = {
             "role": "facets",
+            "name": stem,
             "href": href,
-            "media_type": "application/vnd.apache.parquet",
-            "facet": "gene",
+            "media_type": _PARQUET,
+            "facet": facet,
             "layout": "long",
             "key": policy.key,
-            "columns": ["cell_id", "gene", "count"],
-            "sorted_by": "gene",
-            "rows": int(rows),
+            "layer": layer,
+            "columns": list(long_table.column_names),
+            "value": value,
+            "sorted_by": facet,
+            "rows": int(long_table.num_rows),
+            "fields": dict(fields),
         }
-        block = {
-            "layer": "cells",
+        if terms is not None:
+            pq.write_table(terms, facets_dir / f"{stem}_terms.parquet", compression=policy.codec)
+            asset["terms"] = {
+                "href": f"facets/{stem}_terms.parquet",
+                "media_type": _PARQUET,
+                "key": facet,
+                "columns": list(terms.column_names),
+                "rows": int(terms.num_rows),
+            }
+        return {
+            "layer": layer,
             "key": policy.key,
             "storage": "asset",
             "layout": "long",
-            "fields": {"gene": "vector<int>"},
+            "fields": fields,
             "assets": [asset],
         }
-        return block
     # wide form (markers): one float column per attribute
     names = list(attributes.keys())
     cols = {"cell_id": pa.array([str(c) for c in cell_ids], pa.string())}
@@ -115,20 +153,24 @@ def emit_facet_store(
         use_byte_stream_split=bss,
     )
     size_mb = (facets_dir / "markers.parquet").stat().st_size / 1e6
+    fields = {k: "scalar<float>" for k in names}
     asset = {
         "role": "facets",
+        "name": "markers",
         "href": href,
-        "media_type": "application/vnd.apache.parquet",
+        "media_type": _PARQUET,
         "layout": "wide",
         "key": policy.key,
+        "layer": layer,
         "columns": ["cell_id"] + names,
+        "fields": dict(fields),
     }
     return {
-        "layer": "cells",
+        "layer": layer,
         "key": policy.key,
         "storage": "asset",
         "layout": "wide",
-        "fields": {k: "scalar<float>" for k in names},
+        "fields": fields,
         "assets": [asset],
         "prefetch": bool(size_mb <= policy.prefetch_max_mb),
     }

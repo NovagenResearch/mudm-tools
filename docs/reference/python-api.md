@@ -65,10 +65,12 @@ StreamingTileGenerator2D(min_zoom=0, max_zoom=4, buffer=0.0, temp_dir=None)
 | `add_geojson_files` | `add_geojson_files(paths, bounds) -> list[int]` (parallel; no point decimation) |
 | `add_feature` | `add_feature(feat) -> int` (feature must be pre-normalized to `[0, 1]²`) |
 | `add_parquet_points` | `add_parquet_points(path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0) -> int` |
-| `add_parquet_polygons` | `add_parquet_polygons(path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0) -> int` |
-| `generate_pbf` | `generate_pbf(output_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer") -> int` |
-| `generate_parquet_native` | `generate_parquet_native(output_dir, world_bounds, simplify=True, compression="zstd") -> int` (writes a **partitioned directory**) |
-| `generate_all` | `generate_all(pbf_dir, parquet_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", compression="zstd")` |
+| `add_parquet_polygons` | `add_parquet_polygons(path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0, ring_col=None) -> int` (rows of one polygon must be consecutive; `ring_col` splits an id into rings) |
+| `attach_tags_by_id` | `attach_tags_by_id(id_key, attrs) -> int` (polygon and GeoJSON features only; raises `ValueError` on point layers) |
+| `generate_pbf` | `generate_pbf(output_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", max_batch_bytes=2_000_000_000) -> int` (memory-bounded; see [Memory](../guides/2d-tiling.md#memory)) |
+| `generate_parquet_native` | `generate_parquet_native(output_dir, world_bounds, simplify=True, compression="zstd") -> int` (writes a **partitioned directory**; reads the whole layer at once) |
+| `generate_parquet_native_partitioned` | `generate_parquet_native_partitioned(output_dir, world_bounds, simplify=True, compression="zstd", max_batch_bytes=2_000_000_000) -> int` (same output as `generate_parquet_native`, read in chunks of shard files whose estimate is at most a third of `max_batch_bytes`; see [Memory](../guides/2d-tiling.md#parquet)) |
+| `generate_all` | `generate_all(pbf_dir, parquet_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", compression="zstd")` (reads the whole layer at once) |
 
 !!! note "`buffer` is in normalized space"
     `buffer` is a fraction of the full `[0, 1]` extent, not a per-tile pixel

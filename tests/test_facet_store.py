@@ -63,7 +63,18 @@ def _square(cell_id: str, x0: float, y0: float, s: float) -> dict:
     }
 
 
-def _build_bundle(tmp_path: Path) -> Path:
+def _feature_line(feature) -> str:
+    """One features.tsv line from an (id, name[, type]) tuple."""
+    return "\t".join(feature) + "\n"
+
+
+def _build_bundle(tmp_path: Path, features=None, nonzeros=None) -> Path:
+    """A tiny bundle. ``features`` are (id, name[, type]) tuples in matrix-row order and ``nonzeros``
+    1-based (row, cell, value) triples; the defaults are the 4-gene matrix above."""
+    if features is None:
+        features = [(f"ENSG_{g[-1]}", g, "Gene Expression") for g in GENES]
+    if nonzeros is None:
+        nonzeros = NONZEROS
     bundle = tmp_path / "bundle"
     bundle.mkdir()
 
@@ -85,15 +96,15 @@ def _build_bundle(tmp_path: Path) -> Path:
     header = (
         "%%MatrixMarket matrix coordinate integer general\n"
         "%\n"
-        f"{len(GENES)} {len(BARCODES)} {len(NONZEROS)}\n"
+        f"{len(features)} {len(BARCODES)} {len(nonzeros)}\n"
     )
-    body = "".join(f"{r} {c} {v}\n" for (r, c, v) in NONZEROS)
+    body = "".join(f"{r} {c} {v}\n" for (r, c, v) in nonzeros)
     with gzip.open(mtx_dir / "matrix.mtx.gz", "wt") as f:
         f.write(header + body)
     with gzip.open(mtx_dir / "barcodes.tsv.gz", "wt") as f:
         f.write("\n".join(BARCODES) + "\n")
     with gzip.open(mtx_dir / "features.tsv.gz", "wt") as f:
-        f.write("".join(f"ENSG_{g[-1]}\t{g}\tGene Expression\n" for g in GENES))
+        f.write("".join(_feature_line(ft) for ft in features))
 
     # NO morphology image -> raster auto-skips.
     return bundle
@@ -225,3 +236,293 @@ def test_emit_zarr_appends_zarr_asset(tmp_path):
     zarr_asset = next(a for a in meta["facets"]["assets"] if a["media_type"] == "application/zarr")
     assert zarr_asset["href"] == "facets/expression.zarr"
     assert zarr_asset["layout"] == "csc"
+
+
+# ---------------------------------------------------------------------------
+# Genes and proteins kept apart: one name under both types, and rows of other types
+# ---------------------------------------------------------------------------
+
+# Matrix-row order (1-based): two genes, three rows of other non-protein types, two proteins. ALPHA is
+# both a gene (row 1) and a protein (row 6). Only rows 1 and 2 have an id of the Ensembl gene form.
+MIXED = [
+    ("ENSG00000000101", "ALPHA", "Gene Expression"),
+    ("ENSG00000000102", "BETA", "Gene Expression"),
+    ("NegControlProbe_00001", "NegControlProbe_00001", "Negative Control Probe"),
+    ("Intergenic_1", "Intergenic_1", "Genomic Control"),
+    ("DeprecatedCodeword_7", "DeprecatedCodeword_7", "Deprecated Codeword"),
+    ("PROT_ALPHA", "ALPHA", "Protein Expression"),
+    ("PROT_GAMMA", "GAMMA", "Protein Expression"),
+]
+MIXED_GENES = ["ALPHA", "BETA", "NegControlProbe_00001", "Intergenic_1", "DeprecatedCodeword_7"]
+MIXED_PROTEINS = ["ALPHA", "GAMMA"]
+MIXED_NONZEROS = [
+    (1, 1, 4),  # ALPHA gene, cell 1
+    (2, 1, 2),  # BETA, cell 1
+    (6, 1, 690),  # ALPHA protein, cell 1
+    (3, 2, 1),  # control probe, cell 2
+    (5, 2, 3),  # deprecated codeword, cell 2
+    (7, 2, 55),  # GAMMA protein, cell 2
+    (1, 3, 7),  # ALPHA gene, cell 3
+    (6, 3, 1200),  # ALPHA protein, cell 3
+]
+# Sums over the non-protein rows only.
+MIXED_TOTALS = {"1": 6, "2": 4, "3": 7}
+ENSEMBL = "https://identifiers.org/ensembl:"
+
+
+def _emit(tmp_path, features=None, nonzeros=None, cfg=None):
+    """Run the facet step alone on a tiny bundle; returns (out_dir, result)."""
+    from mudm_tools.converters.xenium import _emit_facet_store
+
+    bundle = _build_bundle(tmp_path, features, nonzeros)
+    out = tmp_path / "out"
+    out.mkdir()
+    return out, _emit_facet_store(bundle / "cell_feature_matrix", out, cfg or {})
+
+
+@pytest.fixture
+def mixed(tmp_path):
+    return _emit(tmp_path, MIXED, MIXED_NONZEROS)
+
+
+def _rows(path, *columns):
+    t = pq.read_table(path)
+    return list(zip(*(t.column(c).to_pylist() for c in columns)))
+
+
+def test_gene_store_holds_the_gene_rows_values_only(mixed):
+    out, _ = mixed
+    rows = _rows(out / "facets" / "expression.parquet", "cell_id", "gene", "count")
+    assert [r for r in rows if r[1] == "ALPHA"] == [("1", "ALPHA", 4), ("3", "ALPHA", 7)]
+    assert {r[1] for r in rows} == {
+        "ALPHA",
+        "BETA",
+        "NegControlProbe_00001",
+        "DeprecatedCodeword_7",
+    }
+    assert len(rows) == 5
+
+
+def test_protein_store_holds_the_protein_rows_values_only(mixed):
+    out, _ = mixed
+    rows = _rows(out / "facets" / "protein.parquet", "cell_id", "protein", "intensity")
+    assert rows == [("1", "ALPHA", 690), ("3", "ALPHA", 1200), ("2", "GAMMA", 55)]
+
+
+def test_gene_store_columns_carry_source_id_and_type(mixed):
+    out, _ = mixed
+    path = out / "facets" / "expression.parquet"
+    assert pq.read_schema(path).names == ["cell_id", "gene", "gene_id", "feature_type", "count"]
+    per_gene = set(_rows(path, "gene", "gene_id", "feature_type"))
+    assert per_gene == {
+        ("ALPHA", "ENSG00000000101", "Gene Expression"),
+        ("BETA", "ENSG00000000102", "Gene Expression"),
+        ("NegControlProbe_00001", "NegControlProbe_00001", "Negative Control Probe"),
+        ("DeprecatedCodeword_7", "DeprecatedCodeword_7", "Deprecated Codeword"),
+    }
+
+
+def test_protein_store_columns(mixed):
+    out, _ = mixed
+    schema = pq.read_schema(out / "facets" / "protein.parquet")
+    assert schema.names == ["cell_id", "protein", "protein_id", "intensity"]
+    assert str(schema.field("intensity").type) == "int32"
+    ids = set(_rows(out / "facets" / "protein.parquet", "protein", "protein_id"))
+    assert ids == {("ALPHA", "PROT_ALPHA"), ("GAMMA", "PROT_GAMMA")}
+
+
+def test_block_lists_each_name_once_per_store(mixed):
+    _, result = mixed
+    facets = result["facets"]
+    assert facets["fieldenums"] == {"gene": MIXED_GENES, "protein": MIXED_PROTEINS}
+    assert facets["fields"] == {"gene": "vector<int>", "protein": "vector<int>"}
+    assert "featuretypes" not in facets
+
+
+def test_two_assets_gene_first_each_describing_itself(mixed):
+    out, result = mixed
+    gene, protein = result["facets"]["assets"]
+    assert (gene["name"], gene["href"], gene["facet"]) == (
+        "expression",
+        "facets/expression.parquet",
+        "gene",
+    )
+    assert (protein["name"], protein["href"], protein["facet"]) == (
+        "protein",
+        "facets/protein.parquet",
+        "protein",
+    )
+    for asset, value in ((gene, "count"), (protein, "intensity")):
+        assert asset["role"] == "facets"
+        assert asset["layer"] == "cells" and asset["key"] == "cell_id" and asset["layout"] == "long"
+        assert asset["value"] == value
+        assert asset["sorted_by"] == asset["facet"]
+        assert asset["fields"] == {asset["facet"]: "vector<int>"}
+        assert asset["columns"] == pq.read_schema(out / asset["href"]).names
+        assert asset["rows"] == pq.read_metadata(out / asset["href"]).num_rows
+    assert "value_metric" not in protein and "value_scale" not in protein
+
+
+def test_per_name_tables(mixed):
+    out, result = mixed
+    gene, protein = result["facets"]["assets"]
+    assert gene["terms"] == {
+        "href": "facets/expression_terms.parquet",
+        "media_type": "application/vnd.apache.parquet",
+        "key": "gene",
+        "columns": ["gene", "gene_id", "feature_type", "uri"],
+        "rows": 5,
+    }
+    assert _rows(out / gene["terms"]["href"], "gene", "gene_id", "feature_type", "uri") == [
+        ("ALPHA", "ENSG00000000101", "Gene Expression", ENSEMBL + "ENSG00000000101"),
+        ("BETA", "ENSG00000000102", "Gene Expression", ENSEMBL + "ENSG00000000102"),
+        ("NegControlProbe_00001", "NegControlProbe_00001", "Negative Control Probe", None),
+        ("Intergenic_1", "Intergenic_1", "Genomic Control", None),
+        ("DeprecatedCodeword_7", "DeprecatedCodeword_7", "Deprecated Codeword", None),
+    ]
+    assert protein["terms"]["href"] == "facets/protein_terms.parquet"
+    assert protein["terms"]["key"] == "protein"
+    assert protein["terms"]["columns"] == ["protein", "protein_id", "feature_type"]
+    assert _rows(out / protein["terms"]["href"], "protein", "protein_id", "feature_type") == [
+        ("ALPHA", "PROT_ALPHA", "Protein Expression"),
+        ("GAMMA", "PROT_GAMMA", "Protein Expression"),
+    ]
+
+
+def test_gene_vocabulary_has_a_term_for_ensembl_ids_only(mixed):
+    _, result = mixed
+    assert result["facets"]["vocabularies"] == {
+        "gene": {
+            "namespace": ENSEMBL,
+            "terms": {
+                "ALPHA": {"uri": ENSEMBL + "ENSG00000000101", "label": "ALPHA"},
+                "BETA": {"uri": ENSEMBL + "ENSG00000000102", "label": "BETA"},
+            },
+        }
+    }
+
+
+def test_no_vocabulary_without_an_ensembl_id(tmp_path):
+    _, result = _emit(tmp_path)  # the default matrix: ids like "ENSG_C"
+    assert "vocabularies" not in result["facets"]
+
+
+def test_large_panel_keeps_uris_in_the_table_only(tmp_path, monkeypatch):
+    import mudm_tools.converters.xenium as xen
+
+    monkeypatch.setattr(xen, "INLINE_VOCABULARY_MAX", 4)  # the mixed matrix has 5 gene-store names
+    out, result = _emit(tmp_path, MIXED, MIXED_NONZEROS)
+    assert "vocabularies" not in result["facets"]
+    uris = dict(_rows(out / "facets" / "expression_terms.parquet", "gene", "uri"))
+    assert uris["ALPHA"] == ENSEMBL + "ENSG00000000101"
+    assert result["facets"]["fieldenums"]["gene"] == MIXED_GENES
+
+
+def test_total_counts_sum_the_gene_rows_only(mixed):
+    _, result = mixed
+    assert result["total_counts"] == MIXED_TOTALS
+
+
+def test_converted_cells_carry_gene_only_totals(tmp_path):
+    bundle = _build_bundle(tmp_path, MIXED, MIXED_NONZEROS)
+    out = tmp_path / "out"
+    XeniumConverter().convert(
+        str(bundle),
+        str(out),
+        {"facets": {"enabled": True}, "max_zoom": 1, "temp_dir": str(tmp_path / "t")},
+    )
+    seen = {t["cell_id"]: int(t["total_counts"]) for t in _all_cells_tags(out)}
+    assert seen == MIXED_TOTALS
+    meta = json.loads((out / "metadata.json").read_text())
+    assert [a["name"] for a in meta["facets"]["assets"]] == ["expression", "protein"]
+
+
+def test_protein_value_meaning_from_config(tmp_path):
+    cfg = {"protein": {"value_metric": "mean intensity", "value_scale": 10}}
+    _, result = _emit(tmp_path, MIXED, MIXED_NONZEROS, cfg)
+    gene, protein = result["facets"]["assets"]
+    assert protein["value_metric"] == "mean intensity" and protein["value_scale"] == 10
+    assert "value_metric" not in gene and "value_scale" not in gene
+
+
+def test_without_protein_rows_only_the_gene_store(tmp_path):
+    out, result = _emit(tmp_path)
+    facets = result["facets"]
+    assert [a["name"] for a in facets["assets"]] == ["expression"]
+    assert not (out / "facets" / "protein.parquet").exists()
+    assert not (out / "facets" / "protein_terms.parquet").exists()
+    assert {
+        k: facets[k] for k in ("layer", "key", "storage", "layout", "fields", "fieldenums")
+    } == {
+        "layer": "cells",
+        "key": "cell_id",
+        "storage": "asset",
+        "layout": "long",
+        "fields": {"gene": "vector<int>"},
+        "fieldenums": {"gene": GENES},
+    }
+    assert _rows(out / "facets" / "expression.parquet", "cell_id", "gene", "count") == [
+        ("1", "GENE_A", 5),
+        ("3", "GENE_A", 9),
+        ("1", "GENE_B", 3),
+        ("2", "GENE_C", 1),
+    ]
+
+
+def test_two_column_features_file_reads_as_gene_expression(tmp_path):
+    features = [(f"ID_{g[-1]}", g) for g in GENES]
+    out, result = _emit(tmp_path, features)
+    types = {r[0] for r in _rows(out / "facets" / "expression.parquet", "feature_type")}
+    assert types == {"Gene Expression"}
+    assert result["facets"]["fieldenums"] == {"gene": GENES}
+
+
+def test_name_twice_among_the_gene_rows_raises(tmp_path):
+    features = MIXED[:4] + [("DeprecatedCodeword_7", "BETA", "Deprecated Codeword")] + MIXED[5:]
+    with pytest.raises(ValueError, match="'BETA'.*ENSG00000000102.*DeprecatedCodeword_7"):
+        _emit(tmp_path, features, MIXED_NONZEROS)
+
+
+def test_missing_features_file_is_named_in_the_error(tmp_path):
+    from mudm_tools.converters.xenium import _emit_facet_store
+
+    bundle = _build_bundle(tmp_path)
+    (bundle / "cell_feature_matrix" / "features.tsv.gz").unlink()
+    with pytest.raises(FileNotFoundError, match=r"features\.tsv\.gz.*cell_feature_matrix\.h5"):
+        _emit_facet_store(bundle / "cell_feature_matrix", tmp_path, {})
+
+
+def test_sparse_per_cell_loader_uses_gene_rows_only(tmp_path):
+    from mudm_tools.converters.xenium import _load_cell_expression_sparse
+
+    bundle = _build_bundle(tmp_path, MIXED, MIXED_NONZEROS)
+    got = _load_cell_expression_sparse(bundle / "cell_feature_matrix")
+    assert json.loads(got["1"][0]) == {"ALPHA": 4, "BETA": 2}
+    assert {cid: int(v[1]) for cid, v in got.items()} == MIXED_TOTALS
+
+
+def test_dense_per_cell_loader_uses_gene_rows_only(tmp_path):
+    from mudm_tools.converters.xenium import _load_xenium_expression_mtx
+
+    bundle = _build_bundle(tmp_path, MIXED, MIXED_NONZEROS)
+    by_cell, panel = _load_xenium_expression_mtx(bundle / "cell_feature_matrix", None)
+    assert panel == MIXED_GENES
+    assert by_cell["1"] == [4, 2, 0, 0, 0]
+
+
+def test_zarr_companion_holds_the_gene_rows_only(tmp_path):
+    zarr = pytest.importorskip("zarr")
+    out, result = _emit(tmp_path, MIXED, MIXED_NONZEROS, {"emit_zarr": True})
+    root = zarr.open_group(str(out / "facets" / "expression.zarr"), mode="r")
+    assert list(root["var"]["gene"][:]) == MIXED_GENES
+    assert list(root.attrs["shape"]) == [3, 5]
+    asset = next(a for a in result["facets"]["assets"] if a["media_type"] == "application/zarr")
+    assert asset["name"] == "expression_zarr" and asset["layer"] == "cells"
+    names = [a["name"] for a in result["facets"]["assets"]]
+    assert len(names) == len(set(names))
+
+
+def test_features_line_without_a_name_is_reported(tmp_path):
+    features = [("ONLY_AN_ID",)] + [(f"ID_{g[-1]}", g) for g in GENES[1:]]
+    with pytest.raises(ValueError, match=r"features\.tsv\.gz, line 1"):
+        _emit(tmp_path, features)
