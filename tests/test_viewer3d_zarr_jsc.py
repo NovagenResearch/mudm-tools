@@ -65,7 +65,6 @@ REQUIRED = (
     "rank 3 store loads",
     "rank 5 store with a time axis of 1 loads",
     "time axis of 2 is refused",
-    "a server ignoring Range fails with range requests not supported",
     "loadTexture lands the preview, then the chosen level",
     "affineOf places each level as the bricks' levelMatrix",
     "shard runs read only the wanted chunks",
@@ -75,7 +74,16 @@ REQUIRED = (
     "a coarsest level above the level budget is refused",
     "a coarsest level above the texture size is refused",
     "a Zarr v2 store is refused",
+    "a blosc store with zlib inside is refused when it is opened",
     "a gzip store's array parses with gzip",
+    "arrays name their compressor: none, gzip, blosc, zstd",
+    "blosc and zstd stores (a chunk file each) load to the source voxels",
+    "sharded blosc, lz4, zstd stores load to the source voxels and to their uncompressed twin",
+    "compressed sharded stores through a host that ignores Range: one whole-file request per shard, same voxels",
+    "a host that ignores Range: a later load fetches each shard once, for all its runs",
+    "a 403 on a shard or chunk file is the fill value, with one warning per store",
+    "a 403 on a level's zarr.json stays an error",
+    "a blosc frame the decoder refuses fails with the decoder's message",
     "parseShardIndex maps the sentinel to an empty entry",
     "chooseLevel picks the finest level within the budget",
 )
@@ -116,9 +124,10 @@ def _ranges_of(ds: Path, channel_index: int, zoom: int, k: int) -> np.ndarray:
     return np.asarray(group["mudm"]["ranges"][str(k - zoom)][channel_index])
 
 
-def _hand_store(root: Path, name: str, shape: tuple[int, ...], chunks: tuple[int, ...], axes: list[dict]) -> np.ndarray:
+def _hand_store(root: Path, name: str, shape: tuple[int, ...], chunks: tuple[int, ...], axes: list[dict],
+                compressors=None) -> np.ndarray:
     g = zarr.open_group(root / name, mode="w")
-    arr = g.create_array("0", shape=shape, chunks=chunks, dtype="uint8", compressors=None, fill_value=0,
+    arr = g.create_array("0", shape=shape, chunks=chunks, dtype="uint8", compressors=compressors, fill_value=0,
                          dimension_names=[a["name"] for a in axes])
     data = (np.arange(int(np.prod(shape))) % 251 + 1).astype(np.uint8).reshape(shape)
     arr[...] = data
@@ -202,7 +211,61 @@ def _fixtures(root: Path) -> None:
         for i, a in enumerate(described["assets"]):
             _dump(root, name, a["channel"], 0, data if data.ndim == 3 else data[0, i])
         stores[name] = {"assets": described["assets"], "maxZoom": 0}
-    stores["t2"] = {"assets": [{"role": "raster", "href": "t2", "media_type": OME_ZARR_MEDIA_TYPE, "channel": "c0"}]}
+    # Compressed stores the layer decodes through ZarrDecode.js: unsharded uint8 (a chunk file each), and sharded
+    # uint16 (byte shuffle means something there) with every inner codec; "sraw" is their uncompressed twin.
+    # Each is dumped as the bytes the viewer shows. gzip needs the browser's DecompressionStream, which
+    # JavaScriptCore lacks; a gzip store's metadata is parsed below and its voxels are checked in the browser.
+    for name, codec in (("blosc", zarr.codecs.BloscCodec(cname="zstd", clevel=5, shuffle="shuffle")), ("zstd", zarr.codecs.ZstdCodec(level=3))):
+        data = _hand_store(root, name, (5, 6, 7), (2, 4, 4), space, compressors=codec)
+        (asset,) = describe_ome_zarr(root / name, name)["assets"]
+        _dump(root, name, asset["channel"], 0, data)
+        stores[name] = {"assets": [asset], "maxZoom": 0}
+    codecs = {
+        "sblosc": zarr.codecs.BloscCodec(cname="zstd", clevel=5, shuffle="shuffle"),
+        "slz4": zarr.codecs.BloscCodec(cname="lz4", clevel=5, shuffle="noshuffle"),
+        "szstd": zarr.codecs.ZstdCodec(level=3),
+        "sraw": None,
+    }
+    for name, codec in codecs.items():
+        shape = (20, 40, 50)
+        data = ((np.arange(int(np.prod(shape))) * 7) % 4001).astype(np.uint16).reshape(shape)
+        data[0:8, 0:16, 0:16] = 0     # an inner chunk equal to the fill value: not stored
+        data[16:20, 32:40, 32:50] = 0   # a whole shard equal to the fill value: no shard file
+        g = zarr.open_group(root / name, mode="w")
+        arr = g.create_array("0", shape=shape, chunks=(8, 16, 16), shards=(16, 32, 32), dtype="uint16", compressors=codec,
+                             fill_value=0, dimension_names=["z", "y", "x"])
+        arr[...] = data
+        g.attrs["ome"] = {"version": "0.5", "multiscales": [{"axes": space, "datasets": [
+            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0] * 3}]}]}],
+            "omero": {"channels": [{"label": name, "window": {"start": 200.0, "end": 3800.0}}]}}
+        (asset,) = describe_ome_zarr(root / name, name)["assets"]
+        lo, hi = asset["mudm:window"]
+        shown = _display16(data, lo, hi)
+        _dump(root, name, asset["channel"], 0, shown)
+        # The same voxels with the first shard (z 0..16, y 0..32, x 0..32) answering 403: its chunks are the fill value.
+        shown[0:16, 0:32, 0:32] = _display16(np.zeros(1, np.uint16), lo, hi)[0]
+        _dump(root, name + "-forbidden", asset["channel"], 0, shown)
+        stores[name] = {"assets": [asset], "maxZoom": 0}
+        if name != "sraw":
+            assert (root / name / "0" / "c" / "0" / "0" / "0").is_file() and not (root / name / "0" / "c" / "1" / "1" / "1").exists()
+    # The unsharded stores with the chunk (0, 0, 0) answering 403: its region (z 0..2, y 0..4, x 0..4) is the fill value.
+    for name in ("blosc", "zstd"):
+        shown = np.fromfile(root / "raw" / name / stores[name]["assets"][0]["channel"] / "0.raw", np.uint8).reshape(5, 6, 7)
+        shown[0:2, 0:4, 0:4] = 0
+        _dump(root, name + "-forbidden", stores[name]["assets"][0]["channel"], 0, shown)
+    # A blosc store with the header of one chunk file damaged (cbytes beyond the file): the decoder refuses it.
+    shutil.copytree(root / "blosc", root / "badblosc")
+    damaged = root / "badblosc" / "0" / "c" / "0" / "0" / "0"
+    frame = bytearray(damaged.read_bytes())
+    frame[12:16] = b"\xff\xff\xff\xff"
+    damaged.write_bytes(bytes(frame))
+    stores["badblosc"] = stores["blosc"] | {"assets": [{**a, "href": "badblosc"} for a in stores["blosc"]["assets"]]}
+    # A blosc store with zlib inside: the parser refuses it when the store is opened, before any chunk is asked.
+    _hand_store(root, "zlibblosc", (5, 6, 7), (2, 4, 4), space,
+                compressors=zarr.codecs.BloscCodec(cname="zlib", clevel=5, shuffle="shuffle"))
+    (asset,) = describe_ome_zarr(root / "zlibblosc", "zlibblosc")["assets"]
+    stores["zlibblosc"] = {"assets": [asset], "maxZoom": 0}
+    stores["t2"] ={"assets": [{"role": "raster", "href": "t2", "media_type": OME_ZARR_MEDIA_TYPE, "channel": "c0"}]}
 
     # Sharded with the index at the start of each shard (big-endian, no crc32c) and fill value 7; only part of it
     # is written, so some inner chunks are sentinels in their shard and some shards have no file at all.

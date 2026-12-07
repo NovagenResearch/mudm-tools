@@ -11,9 +11,12 @@
  * then the channel axis.
  *
  * Read: `chunk_grid` regular; `chunk_key_encoding` default (separator '/' or '.'); data types uint8,
- * int8, uint16, int16, float32; codecs `bytes` optionally followed by `gzip`, or `sharding_indexed`
- * whose inner codecs are those and whose index codecs are `bytes` optionally followed by `crc32c`.
- * Not read: Zarr v2 (OME-NGFF 0.4), blosc, zstd, transpose and every other codec.
+ * int8, uint16, int16, float32; codecs `bytes` optionally followed by one compressor (`gzip`, `blosc`
+ * or `zstd`; blosc only with zstd, lz4 or lz4hc inside and byte shuffle or none), or `sharding_indexed`
+ * whose inner codecs are those and whose index codecs are `bytes` optionally followed by `crc32c`. The
+ * array reports the compressor (parseArray's `compressor`); both viewers decode all three through
+ * ZarrDecode.js.
+ * Not read: Zarr v2 (OME-NGFF 0.4), transpose and every other codec.
  *
  * Levels: zoom 0 is the coarsest dataset (the last), zoom levels.length - 1 the finest (dataset 0),
  * as the bricks number them. Level i's placement relative to level 0, per space axis: f = s_i / s_0
@@ -87,19 +90,33 @@ export function parseGroup(json) {
     return { multiscale: { axes, datasets }, channels, rangesPath: typeof ranges === 'string' && ranges ? ranges : null };
 }
 
-/** The codec list `codecs` as {endian, gzip}: `bytes` (its endianness, little by default), then optionally `gzip`. */
+/** The compressors a chain may end in (at most one). */
+const COMPRESSORS = ['gzip', 'blosc', 'zstd'];
+
+/** The compressors a blosc frame may hold inside (the ones ZarrDecode.js decodes). */
+const BLOSC_INNER = ['zstd', 'lz4', 'lz4hc'];
+
+/**
+ * The codec list `codecs` as {endian, gzip, compressor}: `bytes` (its endianness, little by default),
+ * then optionally one compressor (`gzip`, `blosc` with zstd, lz4 or lz4hc inside and not bit-shuffled,
+ * `zstd`).
+ */
 function parseCodecs(codecs) {
     if (!Array.isArray(codecs) || codecs.length === 0) throw new Error('unsupported Zarr codec: none');
     const [bytes, ...rest] = codecs;
     if (bytes?.name !== 'bytes') throw new Error(`unsupported Zarr codec: ${bytes?.name}`);
     const endian = bytes.configuration?.endian ?? 'little';
     if (endian !== 'little' && endian !== 'big') throw new Error(`unsupported Zarr codec: bytes (${endian})`);
-    let gzip = false;
+    let compressor = null;
     for (const c of rest) {
-        if (c?.name === 'gzip' && !gzip) gzip = true;
-        else throw new Error(`unsupported Zarr codec: ${c?.name}`);
+        if (!COMPRESSORS.includes(c?.name) || compressor) throw new Error(`unsupported Zarr codec: ${c?.name}`);
+        if (c.name === 'blosc' && c.configuration?.shuffle === 'bitshuffle') throw new Error('unsupported Zarr codec: blosc (bitshuffle)');
+        if (c.name === 'blosc' && !BLOSC_INNER.includes(c.configuration?.cname)) {
+            throw new Error(`unsupported Zarr codec: blosc (${c.configuration?.cname})`);
+        }
+        compressor = c.name;
     }
-    return { endian, gzip };
+    return { endian, gzip: compressor === 'gzip', compressor };
 }
 
 /**
@@ -107,10 +124,12 @@ function parseCodecs(codecs) {
  * @param {object} json - the array's parsed `zarr.json`
  * @param {string} [name='the array'] - the array in messages, e.g. 'level 0'
  * @returns {{shape: number[], chunk: number[], shard: number[]|null, dtype: string, endian: string,
- *   gzip: boolean, indexLocation: string|null, indexCrc: boolean, indexEndian: string|null,
+ *   gzip: boolean, compressor: null|'gzip'|'blosc'|'zstd', indexLocation: string|null, indexCrc: boolean, indexEndian: string|null,
  *   separator: string, fillValue: number}} chunk is the inner chunk (the stored unit), shard the outer
  *   chunk of a sharded array (one file each) or null; indexLocation 'end' or 'start' (sharded only)
- * @throws {Error} 'unsupported Zarr codec: <name>', 'unsupported Zarr data type: <type>',
+ * @throws {Error} 'unsupported Zarr codec: <name>' (also a second compressor,
+ *   'unsupported Zarr codec: blosc (bitshuffle)' and 'unsupported Zarr codec: blosc (<compressor inside>)'),
+ *   'unsupported Zarr data type: <type>',
  *   'unsupported chunk key encoding', '<name> is not a Zarr array' (no object, or no shape), or the v2
  *   message for zarr_format other than 3
  */
@@ -132,14 +151,14 @@ export function parseArray(json, name = 'the array') {
     const separator = keys?.configuration?.separator ?? '/';
     if (keys?.name !== 'default' || (separator !== '/' && separator !== '.')) throw new Error('unsupported chunk key encoding');
     const codecs = json.codecs;
-    let chunk = outer, shard = null, indexLocation = null, indexCrc = false, indexEndian = null, endian, gzip;
+    let chunk = outer, shard = null, indexLocation = null, indexCrc = false, indexEndian = null, endian, gzip, compressor;
     if (Array.isArray(codecs) && codecs.length === 1 && codecs[0]?.name === 'sharding_indexed') {
         const config = codecs[0].configuration ?? {};
         const inner = config.chunk_shape;
         if (!Array.isArray(inner) || inner.length !== shape.length || inner.some((c, a) => !(c > 0) || outer[a] % c !== 0)) {
             throw new Error('unsupported Zarr codec: sharding_indexed');
         }
-        ({ endian, gzip } = parseCodecs(config.codecs));
+        ({ endian, gzip, compressor } = parseCodecs(config.codecs));
         const index = config.index_codecs ?? [{ name: 'bytes', configuration: { endian: 'little' } }, { name: 'crc32c' }];
         const [ib, ...irest] = index;
         if (ib?.name !== 'bytes') throw new Error(`unsupported Zarr codec: ${ib?.name}`);
@@ -154,10 +173,10 @@ export function parseArray(json, name = 'the array') {
         chunk = inner;
         shard = outer;
     } else {
-        ({ endian, gzip } = parseCodecs(codecs));
+        ({ endian, gzip, compressor } = parseCodecs(codecs));
     }
     return {
-        shape: [...shape], chunk: [...chunk], shard: shard ? [...shard] : null, dtype, endian, gzip,
+        shape: [...shape], chunk: [...chunk], shard: shard ? [...shard] : null, dtype, endian, gzip, compressor,
         indexLocation, indexCrc, indexEndian, separator, fillValue: fillValueOf(json.fill_value, dtype),
     };
 }

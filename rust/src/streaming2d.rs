@@ -33,6 +33,63 @@ use crate::simplify2d;
 use crate::streaming::{TagValue, extract_tags};
 use crate::encoder_mvt;
 
+/// Whether a Parquet text column of this type is read as text: `Utf8`,
+/// `LargeUtf8`, or a dictionary of either (any integer key type).
+pub(crate) fn is_dictionary_text(dt: &arrow::datatypes::DataType) -> bool {
+    use arrow::datatypes::DataType;
+    match dt {
+        DataType::Dictionary(key, value) => {
+            key.is_integer() && matches!(value.as_ref(), DataType::Utf8 | DataType::LargeUtf8)
+        }
+        _ => false,
+    }
+}
+
+/// Checks one column's type against the file's schema, before any row is read.
+/// A column that is not in the file passes (what a missing column does is
+/// decided where the column is read). An unsupported type is a `ValueError`.
+pub(crate) fn check_column_type(
+    schema: &arrow::datatypes::Schema,
+    path: &str,
+    role: &str,
+    name: &str,
+    supported: impl Fn(&arrow::datatypes::DataType) -> bool,
+) -> PyResult<()> {
+    if let Ok(idx) = schema.index_of(name) {
+        let dt = schema.field(idx).data_type();
+        if !supported(dt) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{}: {} column {:?} has unsupported type {}", path, role, name, dt
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A dictionary-encoded text column as plain `Utf8`; any other column as is.
+pub(crate) fn plain_text_column(
+    arr: &arrow::array::ArrayRef,
+    path: &str,
+) -> PyResult<arrow::array::ArrayRef> {
+    if is_dictionary_text(arr.data_type()) {
+        arrow::compute::cast(arr, &arrow::datatypes::DataType::Utf8).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "{}: cannot decode a dictionary-encoded column: {}", path, e
+            ))
+        })
+    } else {
+        Ok(arr.clone())
+    }
+}
+
+/// The error of a record batch that cannot be read: an `OSError`, in every
+/// Parquet ingest (a skipped batch would be rows lost without a word).
+pub(crate) fn batch_read_error(path: &str, e: impl std::fmt::Display) -> PyErr {
+    pyo3::exceptions::PyIOError::new_err(format!(
+        "cannot read a record batch of {}: {}", path, e
+    ))
+}
+
 // Geometry type constants
 const POINT: u8 = 1;
 const LINESTRING: u8 = 2;
@@ -869,6 +926,23 @@ impl StreamingTileGenerator2D {
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
+
+            // Column types are checked once against the file's schema: an
+            // unsupported type is an error, not rows skipped or left unnamed.
+            {
+                use arrow::datatypes::DataType;
+                let schema = builder.schema();
+                let float = |dt: &DataType| matches!(dt, DataType::Float32 | DataType::Float64);
+                let checked = check_column_type(schema, &path, "x", &x_col, float)
+                    .and_then(|_| check_column_type(schema, &path, "y", &y_col, float))
+                    .and_then(|_| check_column_type(schema, &path, "property", &prop_col, |dt| {
+                        matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary)
+                            || is_dictionary_text(dt)
+                    }));
+                if let Err(e) = checked {
+                    return (Vec::new(), base_fid, Some(e), false);
+                }
+            }
             let reader = builder.build().expect("Parquet build error");
 
             let mut next_fid = base_fid;
@@ -882,7 +956,7 @@ impl StreamingTileGenerator2D {
             for batch_result in reader {
                 let batch = match batch_result {
                     Ok(b) => b,
-                    Err(_) => continue,
+                    Err(e) => return (dict, next_fid, Some(batch_read_error(&path, e)), wrote),
                 };
 
                 let x_col_idx = batch.schema().index_of(&x_col).unwrap();
@@ -890,7 +964,13 @@ impl StreamingTileGenerator2D {
                 let x_arr = batch.column(x_col_idx);
                 let y_arr = batch.column(y_col_idx);
                 let prop_col_idx = batch.schema().index_of(&prop_col).ok();
-                let prop_arr = prop_col_idx.map(|i| batch.column(i).clone());
+                let prop_arr = match prop_col_idx {
+                    None => None,
+                    Some(i) => match plain_text_column(batch.column(i), &path) {
+                        Ok(a) => Some(a),
+                        Err(e) => return (dict, next_fid, Some(e), wrote),
+                    },
+                };
 
                 // Collect row data for parallel processing: coordinates and the
                 // property's code (NO_ATTR for a null or missing value)
@@ -1132,6 +1212,19 @@ impl StreamingTileGenerator2D {
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
 
+            // The id, x and y columns are checked the same way.
+            {
+                let schema = builder.schema();
+                let float = |dt: &DataType| matches!(dt, DataType::Float32 | DataType::Float64);
+                check_column_type(schema, &path, "id", &id_col, |dt| {
+                    matches!(dt, DataType::Int32 | DataType::Int64 | DataType::Utf8
+                        | DataType::LargeUtf8 | DataType::Binary)
+                        || is_dictionary_text(dt)
+                })?;
+                check_column_type(schema, &path, "x", &x_col, float)?;
+                check_column_type(schema, &path, "y", &y_col, float)?;
+            }
+
             // The ring column, if any, is checked once against the schema every
             // batch carries: an unknown type is an error, not rows skipped.
             let ring_idx: Option<usize> = match ring_col.as_deref() {
@@ -1259,16 +1352,12 @@ impl StreamingTileGenerator2D {
             };
 
             for batch_result in reader {
-                let batch = batch_result.map_err(|e| {
-                    pyo3::exceptions::PyIOError::new_err(format!(
-                        "cannot read a record batch of {}: {}", path, e
-                    ))
-                })?;
+                let batch = batch_result.map_err(|e| batch_read_error(&path, e))?;
 
                 let id_col_idx = batch.schema().index_of(&id_col).unwrap();
                 let x_col_idx = batch.schema().index_of(&x_col).unwrap();
                 let y_col_idx = batch.schema().index_of(&y_col).unwrap();
-                let id_arr = batch.column(id_col_idx);
+                let id_arr = &plain_text_column(batch.column(id_col_idx), &path)?;
                 let x_arr = batch.column(x_col_idx);
                 let y_arr = batch.column(y_col_idx);
                 let ring_arr = ring_idx.map(|i| batch.column(i));

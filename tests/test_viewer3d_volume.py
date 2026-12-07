@@ -531,3 +531,28 @@ def test_volume_layer_reads_stores():
     fetch_into = _method_body(src, "async _fetchInto(")
     assert "const from = (k * sy + j) * sx;" in fetch_into and "this._chunkWork(" in fetch_into
     assert "if (ch.zarr) return this._storeDirectory(ch, zoom);" in _method_body(src, "async _fetchDirectory(")
+
+
+def test_volume_layer_decodes_stores_through_the_shared_decoder():
+    """The store path undoes a level's compression through decodeBytes (a chunk, a ranges chunk) and tolerates a host
+    that ignores Range and a 403; the codec refusal is gone; the brick path keeps its own gunzip and its message."""
+    src = _text(JS / "VolumeLayer.js")
+    assert "import { decodeBytes } from './ZarrDecode.js';" in src
+    assert "import { decompress } from './vendor/fzstd.mjs';" in src
+    chunk_work = _method_body(src, "async _chunkWork(")
+    assert "decodeBytes(stored, meta.compressor, decompress)" in chunk_work
+    directory = _method_body(src, "async _storeDirectory(")
+    assert "decodeBytes(bytes, meta.compressor, decompress)" in directory
+    assert "unsupported Zarr codec" not in src and "decodable(" not in src
+    index = _method_body(src, "    _shardIndex(")
+    for body in (chunk_work, index, directory):
+        assert "range requests not supported" not in body
+        assert "_gunzip(" not in body
+    assert "_gunzip(" not in src
+    assert "_storeBytes(" in chunk_work
+    assert "the host ignores Range requests: files are fetched whole and cut here" in src
+    assert "the store refuses some of its files (HTTP 403, first " in src
+    # the tiler's own bricks and shard files: untouched
+    brick = _method_body(src, "async _fetchBrick(")
+    assert "DecompressionStream('gzip')" in brick
+    assert "range requests not supported" in _method_body(src, "async _fetchDirectory(")

@@ -225,8 +225,8 @@ def add_parquet_points(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `path` | str | — | Parquet file path. |
-| `x_col`, `y_col` | str | — | Coordinate columns (`Float32` or `Float64`). |
-| `prop_col` | str | — | Source column for a string property; if missing/non-string it is ignored. Supports `StringArray`, `BinaryArray` (utf8-decoded), `LargeStringArray`. |
+| `x_col`, `y_col` | str | — | Coordinate columns (`Float32` or `Float64`; any other type raises `ValueError`). |
+| `prop_col` | str | — | Source column for a string property; a column that is not in the file is ignored. Accepts `String`, `LargeString`, `Binary` (utf8-decoded), or a dictionary-encoded string column; any other type raises `ValueError`. |
 | `prop_name` | str | — | Tag key under which the `prop_col` value is stored. |
 | `layer_type` | str | — | Value stored under the **fixed** tag key `'layer_type'`. |
 | `bounds` | tuple | — | World bbox `(xmin, ymin, xmax, ymax)` **after** scaling. |
@@ -265,8 +265,8 @@ def add_parquet_polygons(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `path` | str | — | Parquet file path. |
-| `id_col` | str | — | Polygon identifier column. Accepts `Int32`, `Int64`, `String`, `Binary` (utf8), `LargeString` — stringified. |
-| `x_col`, `y_col` | str | — | Vertex coordinate columns (`Float32`/`Float64`). |
+| `id_col` | str | — | Polygon identifier column. Accepts `Int32`, `Int64`, `String`, `Binary` (utf8), `LargeString` or a dictionary-encoded string column, stringified; any other type raises `ValueError`. |
+| `x_col`, `y_col` | str | — | Vertex coordinate columns (`Float32`/`Float64`; any other type raises `ValueError`). |
 | `layer_type` | str | — | Value for the `'layer_type'` tag. |
 | `bounds` | tuple | — | World bbox `(xmin, ymin, xmax, ymax)` **after** scaling. |
 | `coord_scale` | float | `1.0` | Multiply raw coords before normalization. |
@@ -323,7 +323,7 @@ Ids are deterministic for a given input: the same file ingested into a fresh gen
 
 ### When an ingest fails
 
-An ingest call that fails after it has started writing fragments leaves part of that call's fragments in the generator's fragment folder. The generator is then unusable: every later ingest or `generate_*` call raises `RuntimeError`, naming the first failure. Create a new `StreamingTileGenerator2D` and ingest again. A `ValueError` raised before anything is written, such as a `ring_col` of an unsupported type, leaves the generator as it was. A missing input file, or a missing coordinate or id column, in `add_parquet_points` or `add_parquet_polygons` does not: it raises `PanicException` (which `except Exception` does not catch) after the call's fragment files were created, and every later `generate_*` call then fails with `OSError`. Create a new generator in that case too.
+An ingest call that fails after it has started writing fragments leaves part of that call's fragments in the generator's fragment folder. The generator is then unusable: every later ingest or `generate_*` call raises `RuntimeError`, naming the first failure. Create a new `StreamingTileGenerator2D` and ingest again. A record batch of a Parquet file that cannot be read raises `OSError` in `add_parquet_points` and `add_parquet_polygons`; when it comes after earlier rows of the file were written, it is such a failure. A `ValueError` raised before anything is written, such as a `ring_col` or coordinate column of an unsupported type, leaves the generator as it was. A missing input file, or a missing coordinate or id column, in `add_parquet_points` or `add_parquet_polygons` does not: it raises `PanicException` (which `except Exception` does not catch) after the call's fragment files were created, and every later `generate_*` call then fails with `OSError`. Create a new generator in that case too.
 
 A fragment file that cannot be created, written or finished (on a full disk, say) raises `OSError` with the file's path in the message.
 
@@ -707,6 +707,269 @@ It prints `packed: <dir>`, `unpacked: <dir>` or `unchanged: <dir>` per dataset, 
 
 **Object storage.** An archive is one object: upload it as is, set a long `Cache-Control`, allow `Range` requests and expose `Content-Range`, `Content-Length` and `ETag` in the bucket's CORS rules for browser access.
 
+## OME-Zarr images
+
+A tile pyramid shows the image as someone chose to render it: 8-bit PNG or JPEG tiles, the display window baked in. An **OME-Zarr store** keeps the source's stored values instead: the source's data type (`uint8`, `uint16` or `float32`), every channel, and a pyramid of 2x2 means. A tool that opens the store reads measurements, not display values.
+
+A store is a second carrier for the same image. It sits beside the picture tiles in the descriptor, and nothing is removed: a dataset keeps its tile pyramid, and the store adds the values. The store is a plain OME-Zarr 0.5 image (Zarr v3) that zarr-python and other 0.5 readers open without knowing muDM.
+
+Writing and reading regions need the `zarr` extra:
+
+```bash
+pip install "mudm-tools[zarr]"
+```
+
+The describer and the linker read plain JSON and need no extra. `open_ome_tiff` needs `tifffile` (installed by the `xenium` extra, or `pip install tifffile`), and a tiled or compressed TIFF is read through tifffile's Zarr view, which needs the `zarr` extra as well.
+
+### The asset
+
+The descriptor lists a store as one `role: "raster"` asset per channel, all pointing at the same store:
+
+```json
+{
+  "role": "raster",
+  "href": "raster/image.ome.zarr",
+  "media_type": "application/vnd.ome.zarr",
+  "channel": "nuclei", "title": "nuclei", "is_default": true,
+  "image_size_px": [50000, 40000],
+  "max_zoom": 8,
+  "mudm:channel_index": 0,
+  "mudm:window": [120, 4200],
+  "mudm:color": "ffffff"
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `href` | The store's group folder, relative to the descriptor's folder. |
+| `media_type` | `application/vnd.ome.zarr`. |
+| `channel`, `title`, `is_default` | As on a tile-pyramid asset. |
+| `image_size_px` | `[columns, rows]` of the store's finest level. |
+| `max_zoom` | The zoom at which one pixel of the finest level is one map pixel: `max(0, ceil(log2(max(columns, rows) / 256)))`, the rule the tile pyramids use. When the image is also listed as tiles, both carry the same value. For a store whose levels halve, as this writer's do, dataset `i` of the store is zoom `max_zoom - i`. |
+| `mudm:channel_index` | The index on the store's channel axis. Give it when the store has more than one channel: `read_ome_zarr_region` then requires it, while the 2D viewer, without it, takes the asset's position among the assets with the same `href`, in descriptor order. |
+| `mudm:window` | The display window `[low, high]` in stored units. For `uint8` stores it is informative: the input range that was mapped onto 0..255, present only when the caller gave one. For the other types the writer always sets it, and the store's `omero` block holds the same window. |
+| `mudm:color` | `rrggbb`, the channel's colour. |
+
+There is no `tile_size` and no `mudm:tree`: the store's own metadata gives levels, sizes and chunks. Readers select raster assets by `media_type`; a reader that treats every raster asset as tiles misreads a store. The members are also listed in the [TileJSON reference](../reference/tilejson.md#2d-raster-and-vector-assets).
+
+A reader that wants picture tiles should select raster assets by `media_type`. Store assets are raster assets too and, linked with `first=True`, they come before the tile assets.
+
+### Placement
+
+The descriptor places the image and the store describes itself. Pixel (column, row) of the store's finest level (dataset `0`) is pixel (column, row) of the descriptor's frame, the frame the vector layers use. The store's own level-0 `scale` and `translation` are reported, not applied: the pixel size comes from the descriptor's `multiscale` (else `mudm:um_per_px`, else the store's own scale). A coarser level is placed by the ratio of its scale to level 0's, and its pixels start at multiples of that ratio. For a store this writer makes, the store and the descriptor agree.
+
+### The store the writer makes
+
+`write_ome_zarr_image` writes under `<dataset>/<subdir>/<store_name>/`, by default `raster/image.ome.zarr/`:
+
+```text
+zarr.json                      the group: attributes.ome (version, multiscales, omero)
+0/zarr.json, 0/c/<c>/<Y>/<X>   dataset "0": the finest level, array (C, rows, columns), one file per shard
+1/...                          dataset "1": half the rows and columns
+<k>/...                        the coarsest level: both image axes fit one chunk
+```
+
+- **Pyramid.** Each level is the 2x2 mean of the finer one until both image axes fit one chunk. Integers are rounded half to even, and an odd side is padded by repeating its last pixel. A stack reduces rows and columns only.
+- **Arrays.** Zarr v3, in the source's data type, shape `(C, rows, columns)` with `dimension_names` `["c", "y", "x"]`, or `(C, Z, rows, columns)` with `["c", "z", "y", "x"]` for a stack. The inner chunk is one channel (and one slice) by 512 by 512 pixels, clamped to the level. `fill_value` is 0.
+- **Shards.** 16 by 16 inner chunks, so 8,192 pixels a side, clamped to the level's chunk count. The shard index is at the start of the file, so a reader asks for it with an ordinary range from byte 0, never a suffix range.
+- **No holes.** Every shard file exists, also one whose chunks are all zero.
+- **Codec.** `"blosc"` (the default: zstd, level 5, byte shuffle), `"gzip"` (level 6) or `None` (no compression).
+- **Lossless.** No stored value is changed. A source region whose data type differs from the declared one raises an error; nothing is cast silently.
+- **Group attributes.** `ome.version` is `"0.5"`. One multiscale has the axes `c`, optional `z`, `y` and `x` (space, unit `micrometer`), and per dataset a `scale` (`um_per_px * 2^i` on `y` and `x`) and a `translation` of `um_per_px * (2^i - 1) / 2` (zero for dataset 0, half a pixel of the finest level for dataset 1, and so on). `ome.omero.channels` holds each channel's `label`, `color`, `active` (the default channel) and `window` (`min`, `max`, `start`, `end`).
+
+**Windows.** A channel without a given window gets the 1st and 99.9th percentile of its non-zero, finite pixels, read from the coarsest level whose longer side is at least 1,024 pixels (the finest level for a smaller image). A stack's window is computed from at most 8 evenly spaced slices of that level. A constant or all-zero channel falls back to the data type's range (`float32`: 0 to 1). A `uint8` channel is shown as stored, because its values are already mapped onto 0..255: its `omero` window is `start` 0 and `end` 255 (`min` 0, `max` 255), whatever window you give, and no percentile is computed. A window you give for it goes into the asset's `mudm:window` only, as the informative input range, and the describer never emits `mudm:window` for `uint8`. For `uint16` and `float32`, a given or computed window is in the store's `omero` block and on the asset. The `omero` `min` and `max` are widened where needed so the window lies inside them.
+
+**Why these sizes.** For an invented image of 50,000 by 50,000 pixels with 40 `uint16` channels (200 GB at full resolution, about 267 GB with the pyramid):
+
+| Layout | Files | Note |
+|---|---|---|
+| unsharded, chunks of 512 | about 512,000 | the file-count problem PMTiles was adopted to remove |
+| shards of 8,192 (the default) | about 3,000 | a shard is at most 128 MiB uncompressed (`uint16`), 256 MiB (`float32`) |
+| one shard per channel and level | 320 | a shard of 5 GB must be assembled in memory to be written |
+
+Chunks of 512 give 12 to 20 chunks per channel for a 1920 by 1080 window. Chunks of 256 would be four times the requests, and chunks of 1,024 give fewer requests but 2 MiB each, with more of every chunk off screen. Shards of 8,192 cut the file count by two orders of magnitude and bound the writer's memory by one shard. Both sizes are parameters (`chunk`, `shard_chunks`).
+
+### The functions
+
+All six are importable from `mudm_tools.tiling2d`:
+
+```python
+from mudm_tools.tiling2d import (
+    write_ome_zarr_image, open_zarr_image, open_ome_tiff,
+    describe_ome_zarr_image, link_ome_zarr_image, read_ome_zarr_region,
+)
+```
+
+**`write_ome_zarr_image(dataset_dir, channels, *, um_per_px, ...)`** writes the store and returns one asset dict per channel, in order. `channels` maps path-safe names (lower-case letters, digits and `-`) to planes `(rows, columns)` or stacks `(slices, rows, columns)` of one shape and data type: NumPy arrays, or lazy sources with `shape`, `dtype` and basic slicing. A stack needs `z_spacing_um`, and a plane refuses it. The writer asks a source only for regions of at most one shard, so memory is a small multiple of one shard per worker whatever the image size. The other parameters are `windows`, `colors` (`rrggbb`), `default` (the default channel, else the first), `chunk=512`, `shard_chunks=16` (`None`: unsharded), `subdir="raster"`, `store_name="image.ome.zarr"`, `name`, `codec="blosc"` and `workers=1` (more than 1 writes shards in threads, so a source must then be safe to slice from several threads). The arguments are checked before the folder is touched; a source region of another data type, or any failure mid-write, leaves a partial store in place of the old one. An existing store at that path is replaced; any other non-empty folder there is refused. The writer also refuses folder names that would leave the dataset folder.
+
+```python
+import numpy as np
+from mudm_tools.tiling2d import write_ome_zarr_image
+
+rng = np.random.default_rng(0)
+channels = {
+    "nuclei": rng.integers(0, 4000, (700, 900), dtype=np.uint16),
+    "marker-a": rng.integers(0, 900, (700, 900), dtype=np.uint16),
+}
+assets = write_ome_zarr_image("dataset", channels, um_per_px=0.5, default="nuclei")
+print(assets[0]["href"], assets[0]["image_size_px"], assets[0]["max_zoom"])
+# raster/image.ome.zarr [900, 700] 2
+```
+
+**`open_ome_tiff(paths)`** opens one multi-channel OME-TIFF, or several single-channel TIFFs of one size, as lazily read channels. **`open_zarr_image(group_dir)`** does the same for an existing OME-Zarr image, whatever its version or codec zarr-python reads. Both return `(channels, meta)`: `channels` is a dict with one lazy view per channel, with `shape`, `dtype` and slicing, ready for `write_ome_zarr_image`. The keys are path-safe forms of the channel names (for example `"Marker A"` becomes `"marker-a"`), and `meta["names"]` keeps the names as found. `meta["um_per_px"]` and `meta["z_spacing_um"]` are in micrometres, or `None` when the source has no unit. A region read costs memory in proportion to the region. Only the full-resolution series of a TIFF is read.
+
+```python
+from mudm_tools.tiling2d import open_ome_tiff, write_ome_zarr_image
+
+channels, meta = open_ome_tiff("scan.ome.tif")
+print(list(channels), meta["names"], meta["um_per_px"])
+# ['marker-a', 'marker-b'] ['Marker A', 'Marker B'] 0.25
+write_ome_zarr_image("dataset", channels, um_per_px=meta["um_per_px"])
+```
+
+**`describe_ome_zarr_image(group_dir, href)`** reads a store's plain JSON, writes nothing, and returns the descriptor parts: `assets`, `image_size_px`, `max_zoom`, `um_per_px`, `bounds`, `slice_count`, `z_spacing_um` and `origin_um`. It reads stores from other producers too: OME-NGFF 0.4 on Zarr v2 and 0.5 on Zarr v3, with `y, x` only or `[t] [c] [z] y x` (a `t` axis of size 1, a `z` axis of size 1 ignored), with or without an `omero` block, and with an axis unit other than micrometre. A channel is named by its `omero` label, else `c0`, `c1`, and so on; the `active` channels are the defaults, else the first. A store without an axis unit is described with `um_per_px` `None`. It raises `ValueError` for a group without multiscales, a rank outside 2 to 5, a time axis above size 1, unequal `x` and `y` scales, or a unit it cannot convert to micrometres.
+
+**`link_ome_zarr_image(dataset_dir, href, *, first=False)`** lists the store at `dataset_dir / href` in the dataset's `tilejson.json` and returns the store's assets. `href` is relative to the dataset folder. The store's assets go after the last raster asset, or before the first with `first=True`, or at the end when there is no raster asset. No other asset is changed, and the store's assets keep their own `is_default` marks. Linking twice changes nothing. A size mismatch with a tile raster asset raises `ValueError` before the file is touched, and a dataset without `tilejson.json` raises an error naming the file.
+
+This example makes its own folder, `linked`, holding a `tilejson.json` and a 400 x 300 store at 1 micrometre a pixel:
+
+```python
+import json
+from pathlib import Path
+
+import numpy as np
+from mudm_tools.tiling2d import (
+    describe_ome_zarr_image,
+    link_ome_zarr_image,
+    write_ome_zarr_image,
+)
+
+folder = Path("linked")
+folder.mkdir(exist_ok=True)
+(folder / "tilejson.json").write_text(json.dumps({"tilejson": "3.0.0", "assets": []}))
+plane = np.arange(300 * 400, dtype=np.uint16).reshape(300, 400)
+write_ome_zarr_image(folder, {"nuclei": plane}, um_per_px=1.0)
+
+found = describe_ome_zarr_image(folder / "raster/image.ome.zarr", "raster/image.ome.zarr")
+print(found["image_size_px"], found["max_zoom"], found["um_per_px"], found["bounds"])
+# [400, 300] 1 1.0 [0, 0, 400.0, 300.0]
+linked = link_ome_zarr_image(folder, "raster/image.ome.zarr")
+print([a["channel"] for a in linked])
+# ['nuclei']
+```
+
+**`read_ome_zarr_region(dataset_dir, asset, *, level=0, rows=slice(None), columns=slice(None), bounds_um=None, z=0)`** returns the stored values of the asset's channel for a region of one level, as an array `(rows, columns)` in the stored data type. It is the next part's subject.
+
+### Reading pixel values
+
+An agent or tool that knows only the descriptor reads values like this. Take a dataset whose `tilejson.json` lists a store (here with the pixel size in `multiscale`, as a dataset's builder writes it):
+
+```json
+{
+  "tilejson": "3.0.0",
+  "multiscale": {"coordinateTransformations": [{"type": "scale", "scale": [0.5, 0.5]}]},
+  "assets": [
+    {"role": "raster", "href": "raster/image.ome.zarr", "media_type": "application/vnd.ome.zarr",
+     "channel": "nuclei", "is_default": true, "image_size_px": [1000, 600], "max_zoom": 2,
+     "mudm:channel_index": 0, "mudm:color": "ffffff"},
+    {"role": "raster", "href": "raster/image.ome.zarr", "media_type": "application/vnd.ome.zarr",
+     "channel": "membrane", "is_default": false, "image_size_px": [1000, 600], "max_zoom": 2,
+     "mudm:channel_index": 1, "mudm:color": "00ffff"}
+  ]
+}
+```
+
+**With plain zarr-python.** Select the assets by `media_type`, open the asset's `href` as a Zarr group, read the finest dataset's path and the axis order from the store's `multiscales`, and index the finest dataset by the channel index, then rows and columns (`[c, rows, columns]` for a plane, `[c, z, rows, columns]` for a stack):
+
+```python
+import json
+from pathlib import Path
+
+import zarr
+
+dataset = Path("dataset")
+descriptor = json.loads((dataset / "tilejson.json").read_text())
+store_assets = [a for a in descriptor["assets"] if a.get("media_type") == "application/vnd.ome.zarr"]
+asset = next(a for a in store_assets if a["channel"] == "membrane")
+
+group = zarr.open_group(dataset / asset["href"], mode="r")
+multiscale = group.attrs["ome"]["multiscales"][0]  # OME-Zarr 0.4 on Zarr v2: group.attrs["multiscales"][0]
+axes = [a["name"] for a in multiscale["axes"]]     # ["c", "y", "x"], or ["c", "z", "y", "x"] for a stack
+finest = group[multiscale["datasets"][0]["path"]]
+c = asset["mudm:channel_index"]
+if axes == ["c", "y", "x"]:
+    box = finest[c, 100:228, 200:328]              # rows 100..227, columns 200..327
+else:
+    box = finest[c, 0, 100:228, 200:328]           # the same box in slice 0 of a stack
+print(finest.shape, box.shape, box.dtype)
+# (2, 600, 1000) (128, 128) uint16
+```
+
+`read_ome_zarr_region` does this for any listed store, whatever its axes, paths or version (next). For a store this writer makes, dataset `i` is zoom `max_zoom - i` and holds half the rows and columns of dataset `i - 1`; the levels of another producer's store may differ, so read each dataset's `scale`.
+
+**With `read_ome_zarr_region`.** The same region is given in micrometres, the frame the vector features are in, so "the pixels under this feature's box" is one call:
+
+```python
+import json
+from pathlib import Path
+
+from mudm_tools.tiling2d import read_ome_zarr_region
+
+dataset = Path("dataset")
+descriptor = json.loads((dataset / "tilejson.json").read_text())
+asset = next(a for a in descriptor["assets"] if a["channel"] == "membrane")
+
+# xmin, ymin, xmax, ymax in micrometres: columns 200..327, rows 100..227 at 0.5 um per pixel
+box = read_ome_zarr_region(dataset, asset, bounds_um=(100, 50, 164, 114))
+print(box.shape, box.dtype)
+# (128, 128) uint16
+
+coarse = read_ome_zarr_region(dataset, asset, level=1, rows=slice(0, 50), columns=slice(0, 100))
+print(coarse.shape)
+# (50, 100)
+```
+
+The rules of `read_ome_zarr_region`:
+
+- The channel is the asset's `mudm:channel_index`, which may be left out only when the store has one channel; with several, a missing index raises `ValueError`. `z` picks the slice of a stack (0 for a plane).
+- Give a region as `rows` and `columns` slices of the level's pixels (step 1), or as `bounds_um`, not both. `bounds_um` covers pixels `floor(min / p)` to `ceil(max / p)`, where `p` is the level's pixel size in micrometres. The pixel size comes from the dataset's descriptor, else from the store; with neither a `scale` nor `mudm:um_per_px` in the descriptor the store's own scale is used (the viewer assumes 1 micrometre a pixel). Rows use the level's `y` scale and columns its `x` scale.
+- A region partly outside the image is clamped. A region fully outside gives an array with a zero-length axis. Negative slice ends are clamped to the image and do not count from the end.
+- A `level` or `z` out of range raises `ValueError`.
+- Values come back in the stored data type, unchanged. An `http(s)` URL as the asset's `href` is opened as it is.
+
+### Hosting
+
+A tool that reads a store over HTTP (zarr-python through fsspec) asks of a host what PMTiles archives already need, and a little more:
+
+| Requirement | PMTiles | OME-Zarr store |
+|---|---|---|
+| single byte ranges (`bytes=a-b`), answered `206` with `Content-Range` | yes | yes, the same; no suffix ranges are sent to stores this writer makes (the index is at the start) |
+| stored bytes served as they are, no `Content-Encoding` | yes | yes, for the shard and chunk files (they have no extension); a CDN's automatic compression must not apply to them. `zarr.json` may be compressed in transit |
+| CORS when a browser reads from another origin: allow `GET` and the `Range` request header, expose `Content-Range` and `Content-Length`, answer the preflight | yes | yes, the same |
+| many objects | a few | about 3,000 for the sized example; uploads and listings scale with that |
+| a missing key answers 404 | not relied on | not relied on for stores this writer makes (no holes); a foreign store with holes needs it |
+| HTTP/2 or HTTP/3 | helpful | recommended: a view is tens of small range requests per channel |
+
+Objects never change once written, so they can be cached indefinitely (`Cache-Control: immutable` where a store is published under a versioned path). `mudm-serve` honours byte ranges.
+
+**For the 2D viewer.** The viewer reads a store with the browser's `fetch`: each `zarr.json` and each chunk file of an unsharded store whole, and the index and chunks of a shard by single byte ranges (`bytes=a-b`, answered `206`). A suffix range (`bytes=-n`) is sent only for a store whose shard index is at the end, which this writer never makes. A host that ignores `Range` and answers `200` with the whole file still works: the viewer cuts out the bytes it asked for and says so once in the console, but every chunk then costs its whole file. A missing chunk file (`404`) is drawn as the fill value; a refused one (`403`, as some object stores answer for a missing key) is drawn empty, with one line in the console. When the viewer's page and the datasets are on different origins, the store needs the CORS rules of the table above: `GET` and the `Range` request header allowed, the preflight answered, `Content-Range` and `Content-Length` exposed.
+
+### Size
+
+!!! warning "Size of a lossless store"
+    A store keeps every stored value. For an image whose source is JPEG-compressed, the store is many times the source's size and adds no information beyond the tile pyramid. The store is supported for such images but not recommended.
+
+### In the viewer
+
+The 2D viewer draws a store as it draws a tile pyramid: as the dataset's image, with the vector layers on top.
+
+- **The carrier drawn.** A dataset that lists its image both as tiles and as a store opens on the kind whose asset comes first among its raster assets: `link_ome_zarr_image` puts the store after the tiles, or before them with `first=True`. The layer panel then shows `Pixels:` with two buttons, `rendered` (the tile pyramid) and `stored values` (the store), the one drawn marked. A click swaps the image of the dataset on show in place: the view, the slice, the vector layers, the facet overlay and the layer toggles stay. `?raster=tiles` or `?raster=store` in the page's URL picks the kind every dataset of the page opens on, when the dataset lists it; any other value is ignored. A dataset with one kind shows no switch.
+- **Channels.** Each channel of the store is a row of the channel control (top left), with its checkbox, colour and opacity, as for tile channels. Its colour is the asset's `mudm:color`, else the store's `omero` colour, else one of the palette's. The `is_default` channels open, else the first. At most six store channels are on at once: a seventh checkbox springs back, and the control says why.
+- **Windows.** Under a store channel that is on, two sliders set its window. They move over the store's `omero` `min` to `max`, else over the data type's range (for `float32` the `omero` window, else 0 to 1), widened to hold the starting window when a store's window lies outside its `omero` range. They step by 1 for integer types and by a thousandth of the range for `float32`, and they never cross. Beside them are the window's two ends, and `auto` returns to the starting window: the asset's `mudm:window` (not for `uint8`, where it is informative), else the store's `omero` window, else the type's range. A drag repaints the image from the chunks in memory; nothing is fetched. A channel keeps its window through slice steps and when it is unchecked and checked again.
+- **Values under the cursor.** With the store drawn, the cursor readout (bottom right) adds, after the millimetres, ` · <channel> <value>` for each channel that is on: the stored value at the level on show, an integer as stored and a float to four significant digits. Below full resolution the value is the stored value of that level (for a store this writer makes, the 2x2 mean of the finer one) and is marked `~`. Only chunks already in memory are read: a channel whose chunk under the cursor is not loaded is left out.
+- **Tiles and memory.** The store is drawn in tiles of 512 map pixels, painted from its chunks. Decoded chunks are kept in one cache for the page, 256 MiB by default; `?rasterCache=<MiB>` sets another size. A tile that leaves the view stops its requests.
+- **Which stores.** The viewer reads OME-Zarr 0.5 on Zarr v3: axes `[t] [c] [z] y x` (a `t` axis of size 1), the data types `uint8`, `int8`, `uint16`, `int16` and `float32`, the codecs `bytes`, `gzip`, `zstd` and `blosc` (zstd, lz4 or lz4hc inside; byte shuffle or none), sharded or not, with chunks one channel and one slice wide. A coarser level it cannot use is skipped, with a line in the console. Any other store, for example OME-NGFF 0.4 on Zarr v2, another codec or data type, or a size or slice count other than the descriptor's, is not drawn: the viewer writes one line in the console naming the store and the reason, shows the same line under the image toggle, and draws the tile pyramid instead when the dataset lists one, else no image. The vector layers load either way. A chunk that cannot be read once the store is drawn (a failed request other than a 404 or 403, or a damaged frame) is drawn as the fill value; the viewer says so once per store (again after a carrier switch), in one console line and the same line under the image toggle, naming the first error. `open_zarr_image` and `write_ome_zarr_image` rewrite such a store in a form the viewer reads.
+
 ## Partition maintenance utilities
 
 These operate on a Hive-partitioned Parquet pyramid (`zoom={z}/...`). All raise `FileNotFoundError` / `NotADirectoryError` on a bad path.
@@ -831,7 +1094,7 @@ The script accepts `--min-zoom`, `--max-zoom` (default `7`), `--output`, `--part
 
 - [Python API reference](../reference/python-api.md) — autodoc listings for the `mudm_tools.tiling2d` package and helpers.
 - [CLI reference](../reference/cli.md) — `mudm-serve` and the converter CLI (`python -m mudm_tools.converters.cli`).
-- [TileJSON reference](../reference/tilejson.md) — the `metadata.json` schema written alongside PBF tiles.
+- [TileJSON reference](../reference/tilejson.md) — the `metadata.json` schema written alongside PBF tiles, and the members of the 2D raster assets (tiles, PMTiles archives, OME-Zarr stores).
 - [3D tiling](3d-tiling.md) — the octree-based pipeline for OBJ meshes.
 - [Converters](converters.md) — Xenium / OBJ / GeoJSON converters that drive this pipeline end to end.
 - [Legacy pipeline](legacy-pipeline.md) — the original pure-Python `mudm2vt` / `tilewriter` / `tilereader` modules.
@@ -867,5 +1130,29 @@ The script accepts `--min-zoom`, `--max-zoom` (default `7`), `--output`, `--part
       show_root_heading: true
 
 ::: mudm_tools.tiling2d.repartition_parquet
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.write_ome_zarr_image
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.open_zarr_image
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.open_ome_tiff
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.describe_ome_zarr_image
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.link_ome_zarr_image
+    options:
+      show_root_heading: true
+
+::: mudm_tools.tiling2d.read_ome_zarr_region
     options:
       show_root_heading: true

@@ -14,7 +14,7 @@ function _rasterLabel(m){
 }
 
 export const LayerPanel = {
-    init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId) {
+    init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId, pointSize = null) {
         const _fl = (metadata.vectors && metadata.vectors.feature_label) || "Gene";
         window._featureLabel = _fl;
         window._featureLabelPlural = (metadata.vectors && metadata.vectors.feature_label_plural) || (_fl.toLowerCase()+"s");
@@ -32,11 +32,12 @@ export const LayerPanel = {
         zr.textContent = "Zoom –";
         container.appendChild(zr);
 
-        // DAPI raster toggle
-        this._addToggle(container, _rasterLabel(metadata), "#888888", true, (checked) => {
+        // Raster toggle. A dataset without an image (no tile pyramid and no store) passes no raster layer (null)
+        // and gets no toggle.
+        if (rasterLayer) this._addToggle(container, _rasterLabel(metadata), "#888888", true, (checked) => {
             if (checked) rasterLayer.setOpacity(1);
             else rasterLayer.setOpacity(0);
-        });
+        }).classList.add("raster-toggle");
 
         // Vector layer toggles. A raster-only dataset passes no grid (null); a placeholder layer
         // (min_zoom > max_zoom) can never show, so it gets no toggle.
@@ -46,7 +47,7 @@ export const LayerPanel = {
                 container,
                 LAYER_LABELS[layerDef.id] || layerDef.id,
                 layerDef.color,
-                true,
+                !hiddenLayers.has(layerDef.id),   // a very dense point layer starts unticked (main.js)
                 (checked) => {
                     if (checked) {
                         hiddenLayers.delete(layerDef.id);
@@ -59,6 +60,27 @@ export const LayerPanel = {
                 layerDef.min_zoom || 0
             );
         });
+
+        // Point size: one slider for every point layer, only when the dataset has a point layer that can show.
+        const hasPoints = metadata.vectors.layers.some((layerDef) =>
+            layerDef.type === "point" && !(layerDef.min_zoom > layerDef.max_zoom));
+        if (pointSize && vectorGridLayer && hasPoints) {
+            const row = document.createElement("label");
+            row.className = "point-size";
+            row.appendChild(document.createTextNode("Point size"));
+            const slider = document.createElement("input");
+            slider.id = "point-radius";
+            slider.type = "range";
+            slider.min = String(pointSize.min); slider.max = String(pointSize.max);
+            slider.step = String(pointSize.step); slider.value = String(pointSize.value);
+            const shown = document.createElement("span");
+            shown.className = "point-size-value";
+            shown.textContent = pointSize.value + " px";
+            slider.addEventListener("input", () => { shown.textContent = pointSize.onChange(slider.value) + " px"; });
+            row.appendChild(slider);
+            row.appendChild(shown);
+            container.appendChild(row);
+        }
 
         // Gene filter — load from sidecar or collect from hover events
         this._setupGeneFilter(vectorGridLayer, datasetId);
@@ -102,6 +124,50 @@ export const LayerPanel = {
         }
 
         container.appendChild(wrapper);
+        return wrapper;
+    },
+
+    // A line about the image under its toggle, e.g. why a store cannot be drawn. The toggles are rebuilt for
+    // every dataset, so the line goes with the next one; the same line is not shown twice.
+    rasterNote(text) {
+        const container = document.getElementById("layer-toggles");
+        if (!container || !text) return;
+        if ([...container.querySelectorAll(".raster-note")].some((el) => el.textContent === text)) return;
+        const note = document.createElement("div");
+        note.className = "raster-note";
+        note.textContent = text;  // a message from the network and the descriptor: never as HTML
+        const notes = container.querySelectorAll(".raster-toggle, .raster-carrier, .raster-note");
+        const after = notes.length ? notes[notes.length - 1] : container.firstChild;  // else under the zoom readout
+        container.insertBefore(note, after ? after.nextSibling : null);
+    },
+
+    // Under the image toggle, for a dataset that lists its image as tile pyramids and as an OME-Zarr store:
+    // `Pixels:` with `rendered` (the tiles) and `stored values` (the store), the carrier drawn marked. A click
+    // calls onPick("tiles" or "store"). One carrier, or none: no switch. Rebuilt with the panel for every dataset.
+    carrierSwitch(carriers, active, onPick) {
+        const container = document.getElementById("layer-toggles");
+        if (!container || !Array.isArray(carriers) || carriers.length !== 2) return;
+        const row = document.createElement("div");
+        row.className = "raster-carrier";
+        row.appendChild(document.createTextNode("Pixels:"));
+        [["tiles", "rendered"], ["store", "stored values"]].forEach(([kind, label]) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.dataset.carrier = kind;
+            button.textContent = label;
+            button.setAttribute("aria-pressed", String(kind === active));
+            button.addEventListener("click", () => onPick(kind));
+            row.appendChild(button);
+        });
+        const toggle = container.querySelector(".raster-toggle");
+        container.insertBefore(row, toggle ? toggle.nextSibling : null);
+    },
+
+    // Marks the carrier drawn on the switch (aria-pressed); without a switch it does nothing.
+    markCarrier(kind) {
+        document.querySelectorAll("#layer-toggles .raster-carrier button").forEach((button) => {
+            button.setAttribute("aria-pressed", String(button.dataset.carrier === kind));
+        });
     },
 
     async _setupGeneFilter(vectorGridLayer, datasetId) {

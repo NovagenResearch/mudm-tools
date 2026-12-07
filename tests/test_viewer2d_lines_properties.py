@@ -36,7 +36,8 @@ def test_line_style_has_no_fill():
     assert body.index('"line"') < body.index('"polygon"')
     assert re.search(r'layerDef\.type === "polygon"\) \{\s*return \{\s*weight: 1,\s*color: layerDef\.color,\s*'
                      r"fillOpacity: 0,\s*fill: true,\s*opacity: 0\.8,", body)
-    assert "radius: 5," in body
+    # a point keeps its fill; its radius and outline come from the point-size setting (outline 2 px at full size)
+    assert "fillOpacity: 0.7," in body and "}, _pointSize(2));" in body
 
 
 def test_feature_id_rule_keeps_cell_id_and_counter():

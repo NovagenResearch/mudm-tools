@@ -14,6 +14,18 @@
 !!! info "In practice"
     mudm-tools writes OME-Zarr 0.5 (Zarr v3) volumes and the 3D viewer reads them, as muDM `role: "raster"` assets with the media type `application/vnd.ome.zarr`: the descriptor holds the matrix, the frame and the links to meshes, and the store holds the voxels, windows and colours. A store from elsewhere opens through a descriptor built by `describe_ome_zarr`. See [Volume datasets](3d-tiling.md#volume-datasets).
 
+    The same holds for 2D images: `write_ome_zarr_image` writes an OME-Zarr 0.5 image store beside a dataset's picture tiles, with the source's data type and every channel, and the descriptor lists it as `role: "raster"` assets with the same media type. A store from elsewhere (OME-NGFF 0.4 on Zarr v2 or 0.5 on Zarr v3) is described by `describe_ome_zarr_image` and listed with `link_ome_zarr_image`, and `read_ome_zarr_region` reads stored values back. The 2D viewer draws such a store with a display window per channel and shows its stored values under the cursor. See [OME-Zarr images](2d-tiling.md#ome-zarr-images).
+
+!!! info "Which stores the viewers read"
+    Both viewers read OME-Zarr 0.5 on Zarr v3 only, through the same decoder file (`ZarrDecode.js`), for these chunk compressions:
+
+    - **gzip**, undone by the browser's own decompression;
+    - **blosc**, with zstd, lz4 or lz4hc inside and byte shuffle or none (a store whose metadata names bit shuffle, or another compressor inside, is refused when it is opened);
+    - **plain zstd**;
+    - **uncompressed** chunks.
+
+    This covers a store written with zarr-python's defaults. Anything else (OME-NGFF 0.4 on Zarr v2, bit shuffle, another compressor inside blosc, another codec or data type) is not drawn: when the store is opened, the viewer names the store and the reason in one console line (`unsupported Zarr codec: <name>`, `unsupported Zarr codec: blosc (<compressor>)`, `OME-Zarr on Zarr v2 is not supported (only 0.5 on Zarr v3)`), the 2D viewer also shows that line under the image toggle and draws the tile pyramid instead when the dataset lists one, and the 3D viewer reports the failed load. A chunk that cannot be read later (a failed request other than a 404 or 403, a damaged frame) is drawn as the fill value by the 2D viewer, which says so once per store in one console line and under the image toggle; in the 3D viewer it fails the level being loaded, with a console line. A host that ignores `Range` requests and answers with the whole file is read too (the asked bytes are cut from it, with one console warning per store), and a host that answers 403 for a chunk or shard file that is not there is read as the fill value, also with one warning per store. The 3D viewer's own tiler formats (gzipped bricks and shard files) are unchanged.
+
 ## Introduction
 
 [OME Next-Generation File Format](https://ngff.openmicroscopy.org/latest/) is a

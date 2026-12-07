@@ -63,6 +63,8 @@ import {
     OME_ZARR_MEDIA_TYPE, parseGroup, parseArray, levelTable, chooseLevel, chunkKey, shardIndexLength, parseShardIndex,
     decodeChunk, displayValue, windowOf,
 } from './ZarrVolume.js';
+import { decodeBytes } from './ZarrDecode.js';
+import { decompress } from './vendor/fzstd.mjs';
 
 /**
  * Channel tints, 0..1 RGB: white, then the 2D viewer's channel palette in its order
@@ -861,9 +863,10 @@ export class VolumeLayer {
      * rest); each shard's index read once per store (_shardIndex; a shard that answers 404 holds only the
      * fill value and is left out); its stored chunks (length > 0) sorted by offset and grouped into runs
      * (_runs, the RUN_BYTES and SKIP_FETCH_BYTES rule), one item per run: one ranged fetch, its bytes cut
-     * per chunk. Each chunk is gunzipped when the array says so, decoded onto the display scale
+     * per chunk. Each chunk is decompressed by its array's compressor (decodeBytes), decoded onto the display scale
      * (decodeChunk) and placed with the full chunk's row stride; a decoded length equal to the cropped
-     * extent is accepted too; any other fails ('chunk <key> has the wrong size').
+     * extent is accepted too; any other fails ('chunk <key> has the wrong size'). A chunk file, shard file or
+     * run that answers 403 is the fill value, as a 404 is.
      * @returns {Promise<{work: Array, doOne: Function}>}
      */
     async _chunkWork(ch, zoom, chunks, token, extentOf, place) {
@@ -882,7 +885,7 @@ export class VolumeLayer {
         const indicesOf = (x, y, d) => [...front, d, y, x];
         const keyOf = (x, y, d) => `${level.path}/${chunkKey(meta.separator, indicesOf(x, y, d))}`;
         const put = async (x, y, d, stored) => {
-            const raw = meta.gzip ? new Uint8Array(await this._gunzip(stored)) : stored;
+            const raw = await decodeBytes(stored, meta.compressor, decompress);
             const bytes = decodeChunk(raw, meta, ch.window);
             const extent = extentOf(x, y, d);
             if (bytes.length === blocks * voxels) {   // padded to the chunk shape: the full chunk's row stride
@@ -895,10 +898,10 @@ export class VolumeLayer {
         };
         if (!meta.shard) {
             const doOne = async ([x, y, d]) => {
-                const resp = await fetch(new URL(keyOf(x, y, d), store.base));
-                if (resp.status === 404) return;   // not stored: the fill value, as the level started
-                if (!resp.ok) throw new Error(`chunk ${keyOf(x, y, d)} answered ${resp.status}`);
-                await put(x, y, d, new Uint8Array(await resp.arrayBuffer()));
+                const key = keyOf(x, y, d);
+                const stored = await this._storeBytes(store, key, null, `chunk ${key}`);
+                if (stored === null) return;   // not stored (404) or refused (403): the fill value, as the level started
+                await put(x, y, d, stored);
             };
             return { work: chunks, doOne };
         }
@@ -922,11 +925,12 @@ export class VolumeLayer {
             shard.wanted.push([x - shard.origin[0], y - shard.origin[1], d - shard.origin[2]]);
         }
         const list = [...shards.values()];
+        const whole = new Map();   // shard key -> job of its whole file, for a host that ignores Range (see _storeBytes)
         let next = 0;
         const indexWorker = async () => {
             while (next < list.length && token === this._token) {
                 const shard = list[next++];
-                shard.entries = await this._shardIndex(store, level, shard.key, n);
+                shard.entries = await this._shardIndex(store, level, shard.key, n, whole);
             }
         };
         await Promise.all(Array.from({ length: Math.min(IN_FLIGHT, list.length) }, () => indexWorker()));
@@ -936,7 +940,10 @@ export class VolumeLayer {
             const slab = shard.entries.slice(shard.slab, shard.slab + px * py * pz);
             const entryOf = ([x, y, d]) => slab[(d * py + y) * px + x];
             const sorted = [...shard.wanted].sort((a, b) => entryOf(a).offset - entryOf(b).offset);
-            for (const run of this._runs(sorted, slab, px, py)) work.push({ shard, slab, run });
+            const runs = this._runs(sorted, slab, px, py);
+            shard.left = runs.length;
+            if (runs.length === 0) whole.delete(shard.key);
+            for (const run of runs) work.push({ shard, slab, run });
         }
         const doOne = async ({ shard, slab, run }) => {
             let start = Infinity, end = 0;   // the run's bytes, [start, end)
@@ -944,35 +951,82 @@ export class VolumeLayer {
                 start = Math.min(start, slab[index].offset);
                 end = Math.max(end, slab[index].offset + slab[index].length);
             }
-            const resp = await fetch(new URL(shard.key, store.base), { headers: { Range: `bytes=${start}-${end - 1}` } });
-            if (resp.status !== 206) throw new Error(resp.ok ? 'range requests not supported' : `shard ${shard.key} answered ${resp.status}`);
-            const buffer = new Uint8Array(await resp.arrayBuffer());
-            if (buffer.length < end - start) throw new Error(`shard ${shard.key} truncated`);
-            for (const { x, y, d, index } of run) {
-                const { offset, length } = slab[index];
-                const [ox, oy, od] = shard.origin;
-                await put(x + ox, y + oy, d + od, buffer.subarray(offset - start, offset - start + length));
+            try {
+                const buffer = await this._storeBytes(store, shard.key, `bytes=${start}-${end - 1}`, `shard ${shard.key}`, whole);
+                if (buffer === null) return;   // refused (403): the fill value
+                if (buffer.length < end - start) throw new Error(`shard ${shard.key} truncated`);
+                for (const { x, y, d, index } of run) {
+                    const { offset, length } = slab[index];
+                    const [ox, oy, od] = shard.origin;
+                    await put(x + ox, y + oy, d + od, buffer.subarray(offset - start, offset - start + length));
+                }
+            } finally {
+                if (--shard.left === 0) whole.delete(shard.key);   // the shard's other runs are done: its body is dropped
             }
         };
         return { work, doOne };
     }
 
     /**
+     * The bytes of a store file, or of a range of it ('bytes=a-b' or 'bytes=-n'); null for the fill value (404, or
+     * 403, which says so once per store); any other status fails as `<what> answered <status>`. A host that
+     * answers a ranged request with 200 and the whole file (said once per store) has the asked bytes cut from
+     * the body. With `whole` (a Map of the current level load) and a host known to ignore Range, a file's body
+     * is fetched once and every range of it cut from that; the caller drops the entry when it is done with it.
+     */
+    async _storeBytes(store, key, range, what, whole = null) {
+        let got;
+        if (whole && range && (whole.has(key) || store.ignoresRange)) {
+            if (!whole.has(key)) whole.set(key, this._fetchStore(store, key, range, what));
+            got = await whole.get(key);
+            if (got && !got.whole) got = await this._fetchStore(store, key, range, what);   // that answer was another range's
+        } else {
+            got = await this._fetchStore(store, key, range, what);
+            if (got?.whole && whole) whole.set(key, Promise.resolve(got));
+        }
+        if (got === null) return null;
+        if (!got.whole) return got.bytes;
+        const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range);
+        return from === '' ? got.bytes.subarray(Math.max(0, got.bytes.length - Number(to))) : got.bytes.subarray(Number(from), Number(to) + 1);
+    }
+
+    /** One request for _storeBytes: null for 404 and 403, else {bytes, whole}, `whole` true when a ranged request got the whole file. */
+    async _fetchStore(store, key, range, what) {
+        const url = new URL(key, store.base);
+        const resp = await (range ? fetch(url, { headers: { Range: range } }) : fetch(url));
+        if (resp.status === 404) return null;
+        if (resp.status === 403) {
+            if (!store.forbidden) {
+                store.forbidden = true;
+                console.warn(`[VolumeLayer] the store refuses some of its files (HTTP 403, first ${key}); they are drawn as empty`);
+            }
+            return null;
+        }
+        if (!resp.ok) throw new Error(`${what} answered ${resp.status}`);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const whole = range !== null && resp.status !== 206;
+        if (whole && !store.ignoresRange) {
+            store.ignoresRange = true;
+            console.warn('[VolumeLayer] the host ignores Range requests: files are fetched whole and cut here');
+        }
+        return { bytes, whole };
+    }
+
+    /**
      * A shard's index entries (parseShardIndex), fetched once per store and shard (callers meanwhile share
      * the fetch): the last shardIndexLength bytes by a suffix range (`index_location` "end"), or the first
      * ones ("start"). Null when the shard answers 404 (zarr-python writes no shard whose every chunk is the
-     * fill value). A 200 to the ranged request fails ('range requests not supported'); a failure is not kept.
+     * fill value) or 403. A host that answers 200 to the ranged request is read as _storeBytes says (`whole`
+     * keeps the body for the shard's runs); a failure is not kept.
      */
-    _shardIndex(store, level, key, n) {
+    _shardIndex(store, level, key, n, whole) {
         let pending = store.indexes.get(key);
         if (!pending) {
             const meta = level.meta;
             const length = shardIndexLength(meta, n);
             const range = meta.indexLocation === 'start' ? `bytes=0-${length - 1}` : `bytes=-${length}`;
-            pending = fetch(new URL(key, store.base), { headers: { Range: range } }).then(async resp => {
-                if (resp.status === 404) return null;   // never written: every chunk in it is the fill value
-                if (resp.status !== 206) throw new Error(resp.ok ? 'range requests not supported' : `shard ${key} answered ${resp.status}`);
-                const buffer = new Uint8Array(await resp.arrayBuffer());
+            pending = this._storeBytes(store, key, range, `shard ${key}`, whole).then(buffer => {
+                if (buffer === null) return null;   // never written, or refused: every chunk in it is the fill value
                 if (buffer.length !== length) throw new Error(`shard ${key} truncated`);
                 return parseShardIndex(buffer, n, meta.indexEndian !== 'big');
             });
@@ -989,7 +1043,7 @@ export class VolumeLayer {
      * then y, then d), on the display scale: a uint8 store's bytes as they are; a uint16 store's byte q,
      * which stands for stored values 256q .. 256q + 255, windowed as 256q + 255 for the max and 256q for the
      * min (so a chunk that can show is never skipped). Without one (no companion, another data type, or a
-     * ranges chunk that answers 404): ranges null, so every chunk is fetched.
+     * ranges chunk that answers 404 or 403): ranges null, so every chunk is fetched.
      */
     async _storeDirectory(ch, zoom) {
         const store = ch.store;
@@ -999,12 +1053,9 @@ export class VolumeLayer {
         let pending = store.rangeBytes.get(zoom);
         if (!pending) {
             const key = `${store.rangesPath}/${level.path}/${chunkKey(meta.separator, meta.shape.map(() => 0))}`;
-            pending = fetch(new URL(key, store.base)).then(async resp => {
-                if (resp.status === 404) return null;   // no ranges after all: every chunk is fetched
-                if (!resp.ok) throw new Error(`the ranges of level ${zoom} answered ${resp.status}`);
-                const bytes = new Uint8Array(await resp.arrayBuffer());
-                return meta.gzip ? new Uint8Array(await this._gunzip(bytes)) : bytes;
-            });
+            // 404 or 403: no ranges after all, every chunk is fetched
+            pending = this._storeBytes(store, key, null, `the ranges of level ${zoom}`).then(
+                bytes => bytes && decodeBytes(bytes, meta.compressor, decompress));
             store.rangeBytes.set(zoom, pending);
             pending.catch(() => { if (store.rangeBytes.get(zoom) === pending) store.rangeBytes.delete(zoom); });
         }
@@ -1038,7 +1089,7 @@ export class VolumeLayer {
      * 'not an OME-Zarr image group'.
      * @param {URL} base - the group folder, ending in '/'
      * @returns {Promise<{base: URL, group: object, levels: Array, channelAxis: number|null, channelCount: number,
-     *   dtype: string, rangesPath: string|null, ranges: Map, indexes: Map, rangeBytes: Map}>}
+     *   dtype: string, rangesPath: string|null, ranges: Map, indexes: Map, rangeBytes: Map, forbidden: boolean, ignoresRange: boolean}>}
      */
     async _openStore(base) {
         const resp = await fetch(new URL('zarr.json', base));
@@ -1067,13 +1118,8 @@ export class VolumeLayer {
         }
         return {
             base, group, levels, channelAxis, channelCount, dtype: arrays[0].dtype, rangesPath: group.rangesPath,
-            ranges, indexes: new Map(), rangeBytes: new Map(),
+            ranges, indexes: new Map(), rangeBytes: new Map(), forbidden: false, ignoresRange: false,
         };
-    }
-
-    /** Gunzip bytes through the browser's DecompressionStream. */
-    async _gunzip(bytes) {
-        return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
     }
 
     /**

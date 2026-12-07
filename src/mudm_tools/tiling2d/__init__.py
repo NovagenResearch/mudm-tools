@@ -4,6 +4,14 @@ Provides quadtree-based spatial indexing and a full pipeline from
 GeoJSON features to tiled Parquet output for ML training.
 """
 
+from .ome_zarr_image import (
+    describe_ome_zarr_image,
+    link_ome_zarr_image,
+    open_ome_tiff,
+    open_zarr_image,
+    read_ome_zarr_region,
+    write_ome_zarr_image,
+)
 from .parquet_prime import deprime_parquet, prime_parquet, repartition_parquet
 from .parquet_reader import read_parquet
 from .parquet_writer import generate_parquet
@@ -42,4 +50,10 @@ __all__ = [
     "prime_parquet",
     "deprime_parquet",
     "repartition_parquet",
+    "write_ome_zarr_image",
+    "describe_ome_zarr_image",
+    "link_ome_zarr_image",
+    "read_ome_zarr_region",
+    "open_zarr_image",
+    "open_ome_tiff",
 ]

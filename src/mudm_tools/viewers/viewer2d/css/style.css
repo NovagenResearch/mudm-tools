@@ -77,6 +77,18 @@ body {
 
 .layer-toggle input { accent-color: var(--layer-color, #888); }
 
+/* The point-size slider under the layer toggles (only with a point layer). */
+.point-size {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.8rem;
+    color: #a0aec0;
+    margin: 2px 0 6px;
+}
+.point-size input { flex: 1; min-width: 0; accent-color: #63b3ed; }
+.point-size-value { min-width: 3.2em; text-align: right; white-space: nowrap; }
+
 .layer-swatch {
     width: 10px;
     height: 10px;
@@ -84,7 +96,68 @@ body {
     display: inline-block;
 }
 
-#gene-filter {
+/* Under the image toggle: why an OME-Zarr store cannot be drawn. */
+.raster-note {
+    font-size: 0.72rem;
+    color: #f6ad55;
+    margin: -2px 0 6px;
+    max-width: 260px;
+    overflow-wrap: anywhere;
+}
+
+/* Under the image toggle, with two carriers: `Pixels:` rendered (tiles) or stored values (an OME-Zarr store). */
+.raster-carrier {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.75rem;
+    color: #a0aec0;
+    margin: -2px 0 6px;
+}
+.raster-carrier button {
+    background: #2d3748;
+    color: #e2e8f0;
+    border: 1px solid #4a5568;
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-size: 0.72rem;
+    cursor: pointer;
+}
+.raster-carrier button[aria-pressed="true"] { background: #63b3ed; border-color: #63b3ed; color: #1a202c; }
+
+/* Store channels are canvases: single pixels stay sharp when the map enlarges them past the finest level. */
+.ch-layer canvas { image-rendering: pixelated; }
+
+/* The channel rows (top left) scroll beyond about twelve rows; the slice slider stays above them. */
+.zslice-ctrl .ch-rows {
+    max-height: 288px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+.zslice-ctrl .ch-limit { margin-top: 4px; color: #f6ad55; }
+.zslice-ctrl .ch-limit[hidden] { display: none; }
+/* A store channel's window, under its row: low and high sliders, the two ends, `auto`. */
+.zslice-ctrl .ch-window {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 2px 0 2px 17px;
+}
+.zslice-ctrl .ch-win { width: 60px; }
+.zslice-ctrl .ch-win-val { min-width: 6em; color: #cbd5e0; white-space: nowrap; }
+.zslice-ctrl .ch-auto {
+    background: #2d3748;
+    color: #e2e8f0;
+    border: 1px solid #4a5568;
+    border-radius: 3px;
+    padding: 0 5px;
+    font: inherit;
+    cursor: pointer;
+}
+
+#gene-filter,
+#marker-filter,
+.facet-store-filter {
     width: 100%;
     background: #2d3748;
     border: 1px solid #4a5568;
@@ -94,7 +167,9 @@ body {
     font-size: 0.8rem;
     outline: none;
 }
-#gene-filter option { background: #2d3748; }
+#gene-filter option,
+#marker-filter option,
+.facet-store-filter option { background: #2d3748; }
 
 #info-panel {
     position: absolute;

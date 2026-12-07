@@ -5,8 +5,9 @@
 // Loads ZarrVolume.js and VolumeLayer.js as they are, with stand-ins for what a browser provides: a minimal
 // `three` (Data3DTexture, Matrix4, Box3, Vector3), `fetch` over the fixture folder (HTTP byte ranges, suffix
 // ranges included; a missing file answers 404; a switch makes it ignore Range like a server without range
-// support), `URL` and `location`. The fixtures (written by tests/test_viewer3d_zarr_jsc.py) are uncompressed,
-// so no DecompressionStream is needed. Prints one `PASS <name>` or `FAIL <name> :: <detail>` line per check.
+// support; another answers 403 for the files under a prefix), `URL` and `location`. The fixtures (written by
+// tests/test_viewer3d_zarr_jsc.py) are uncompressed, blosc or zstd, so no DecompressionStream is needed: the
+// decoder (ZarrDecode.js) and the zstd reader (vendor/fzstd.mjs) are loaded as they are. Prints one `PASS <name>` or `FAIL <name> :: <detail>` line per check.
 
 const [jsDir, fx] = arguments;
 const ORIGIN = 'http://h/';
@@ -37,12 +38,17 @@ globalThis.URL = class URL {
 
 const requests = [];     // {path, range, status} per fetch
 let ignoreRange = null;  // a path prefix whose ranged requests are answered 200 with the whole file
+let forbidden = [];      // path prefixes answered 403
 const missing = () => ({ status: 404, ok: false, arrayBuffer: async () => new ArrayBuffer(0), json: async () => { throw new SyntaxError('404'); } });
 globalThis.fetch = async (url, opts = {}) => {
     const href = String(url);
     if (!href.startsWith(ORIGIN)) throw new TypeError(`unexpected URL ${href}`);
     const path = href.slice(ORIGIN.length);
     const range = opts.headers?.Range ?? null;
+    if (forbidden.some(prefix => path.startsWith(prefix))) {
+        requests.push({ path, range, status: 403 });
+        return { status: 403, ok: false, arrayBuffer: async () => new ArrayBuffer(0), json: async () => { throw new SyntaxError('403'); } };
+    }
     let data;
     try { data = readFile(`${fx}/${path}`, 'binary'); } catch (e) { data = null; }
     if (!data) { requests.push({ path, range, status: 404 }); return missing(); }
@@ -130,13 +136,22 @@ globalThis.THREE = { Vector3, Matrix4, Box3, Data3DTexture, RedFormat: 1028, Uns
 
 const zarrSource = read(`${jsDir}/ZarrVolume.js`);
 let layerSource = read(`${jsDir}/VolumeLayer.js`);
-const imports = [/^import \* as THREE from 'three';\n/m, /^import \{[^}]*\} from '\.\/ZarrVolume\.js';\n/m];
+const imports = [
+    /^import \* as THREE from 'three';\n/m,
+    /^import \{[^}]*\} from '\.\/ZarrVolume\.js';\n/m,
+    /^import \{ decodeBytes \} from '\.\/ZarrDecode\.js';\n/m,
+    /^import \{ decompress \} from '\.\/vendor\/fzstd\.mjs';\n/m,
+];
 for (const pattern of imports) {
     if (!pattern.test(layerSource)) throw new Error(`VolumeLayer.js: import not found: ${pattern}`);
     layerSource = layerSource.replace(pattern, '');
 }
 if (/^import /m.test(zarrSource) || /^import /m.test(layerSource)) throw new Error('an import is left');
-(0, eval)(`"use strict";\n${zarrSource.replace(/^export /gm, '')}\n${layerSource.replace(/^export /gm, '')}
+// fzstd's helpers get a scope of their own; ZarrDecode.js shares the one of the others.
+const fzstdSource = read(`${jsDir}/vendor/fzstd.mjs`).replace(/^export \{[^}]*\};?\s*$/m, '').replace(/^export /gm, '');
+const decodeSource = read(`${jsDir}/ZarrDecode.js`);
+if (/^import /m.test(decodeSource)) throw new Error('ZarrDecode.js imports');
+(0, eval)(`"use strict";\nconst decompress = (() => {\n${fzstdSource}\nreturn decompress;\n})();\n${decodeSource.replace(/^export /gm, '')}\n${zarrSource.replace(/^export /gm, '')}\n${layerSource.replace(/^export /gm, '')}
 globalThis.VolumeLayer = VolumeLayer;
 globalThis.levelMatrix = levelMatrix;
 globalThis.Z = { parseArray, parseShardIndex, chooseLevel };`);
@@ -416,19 +431,127 @@ async function rejection(promise) {
         check('time axis of 2 is refused', message === 'a time axis of size above 1 is not supported', message);
     }
 
-    // A server that answers a ranged request with 200 and the whole file: the layer says so instead of reading
-    // the shard as its index.
+    // Compressed stores load to the source voxels: blosc and zstd with a chunk file each; sharded uint16 stores with
+    // blosc (zstd inside, byte shuffle), blosc (lz4, no shuffle) and plain zstd inside, against the bytes the
+    // viewer should show and against their uncompressed twin.
     {
-        ignoreRange = 'sharded/';
-        const L = await layer('sharded');
-        const logsBefore = logs.length;
-        await assemble(L, 'alpha', 2);
-        const logged = logs.slice(logsBefore).some(l => l.startsWith('ERR') && l.includes('range requests not supported'));
-        const message = await rejection(new VolumeLayer().load(ORIGIN, F.stores.sharded.assets, F.matrix));
+        const bad = [];
+        for (const name of ['blosc', 'zstd']) {
+            const L = await layer(name);
+            const channel = F.stores[name].assets[0].channel;
+            const level = await assemble(L, channel, 0);
+            const m = mismatches(level?.bytes, raw(name, channel, 0));
+            if (m) bad.push(`${name}: ${m}`);
+        }
+        check('blosc and zstd stores (a chunk file each) load to the source voxels', bad.length === 0 && errors().length === 0, bad.concat(errors()).join('; '));
+    }
+    const sharded = ['sblosc', 'slz4', 'szstd'];
+    {
+        const bad = [];
+        const twin = F.stores.sraw.assets[0].channel;
+        const L0 = await layer('sraw');
+        const base = (await assemble(L0, twin, 0))?.bytes;
+        for (const name of sharded) {
+            const L = await layer(name);
+            const channel = F.stores[name].assets[0].channel;
+            const level = await assemble(L, channel, 0);
+            const m = mismatches(level?.bytes, raw(name, channel, 0)) ?? mismatches(level?.bytes, base);
+            if (m) bad.push(`${name}: ${m}`);
+        }
+        check('sharded blosc, lz4, zstd stores load to the source voxels and to their uncompressed twin',
+            bad.length === 0 && !mismatches(base, raw('sraw', twin, 0)) && errors().length === 0, bad.concat(errors()).join('; '));
+    }
+
+    // A host that ignores Range (answers 200 with the whole file): the asked bytes are cut from the body, the
+    // shard's whole file is fetched once per level load (its index and its runs share it), and the host is
+    // named once; the level is the same as with ranges.
+    {
+        const bad = [];
+        for (const name of ['sraw', ...sharded]) {
+            ignoreRange = `${name}/`;
+            const L = await layer(name);
+            const channel = F.stores[name].assets[0].channel;
+            const logsBefore = logs.length;
+            requests.length = 0;
+            const level = await assemble(L, channel, 0);
+            const shards = requests.filter(r => /\/0\/c\//.test(r.path));
+            const counts = new Map();
+            for (const r of shards) counts.set(r.path, (counts.get(r.path) ?? 0) + 1);
+            const warns = logs.slice(logsBefore).filter(l => l.startsWith('WARN') && l.includes('ignores Range'));
+            ignoreRange = null;
+            const m = mismatches(level?.bytes, raw(name, channel, 0));
+            const once = [...counts.values()].every(n => n === 1) && counts.size === 8;   // seven files, whole; the eighth has none: one 404
+            if (m || !once || warns.length !== 1) {
+                bad.push(`${name}: ${m} ${JSON.stringify([...counts])} ${warns.length}`);
+            }
+            logs.splice(logsBefore);
+        }
+        check('compressed sharded stores through a host that ignores Range: one whole-file request per shard, same voxels', bad.length === 0, bad.join('; '));
+        // A second load of the level (its indexes cached): each shard's body once, for all its runs.
+        const L = await layer('sblosc');
+        ignoreRange = 'sblosc/';
+        const channel = F.stores.sblosc.assets[0].channel;
+        await assemble(L, channel, 0);
+        requests.length = 0;
+        await assemble(L, channel, 0);
+        const again = requests.filter(r => /\/0\/c\//.test(r.path) && r.status === 200);
         ignoreRange = null;
-        check('a server ignoring Range fails with range requests not supported', logged && !L._loaded.get('alpha')
-            && message === 'range requests not supported', `${logged} ${message}`);
-        logs.splice(logsBefore);   // the expected error lines
+        check('a host that ignores Range: a later load fetches each shard once, for all its runs',
+            again.length > 0 && new Set(again.map(r => r.path)).size === again.length, JSON.stringify(again));
+        logs.splice(0, logs.length, ...logs.filter(l => !l.startsWith('WARN') ));
+    }
+
+    // 403 on a chunk file, a shard file or a ranges chunk is the fill value (the file read as not there), with
+    // one warning per store; on a level's zarr.json it stays an error.
+    {
+        const bad = [];
+        const cases = [['blosc', 'blosc/0/c/0/0/0'], ['zstd', 'zstd/0/c/0/0/0'], ['sblosc', 'sblosc/0/c/0/0/0'], ['szstd', 'szstd/0/c/0/0/0']];
+        for (const [name, prefix] of cases) {
+            forbidden = [prefix];
+            const logsBefore = logs.length;
+            const L = await layer(name);
+            const channel = F.stores[name].assets[0].channel;
+            const level = await assemble(L, channel, 0);
+            forbidden = [];
+            const m = mismatches(level?.bytes, raw(`${name}-forbidden`, channel, 0));
+            const warns = logs.slice(logsBefore).filter(l => l.startsWith('WARN') && l.includes('HTTP 403'));
+            if (m || warns.length !== 1 || errors().length) bad.push(`${name}: ${m} ${warns.length} ${errors()}`);
+            logs.splice(logsBefore);
+        }
+        // Through a host that also ignores Range, the shard's file answers 403 on its index request.
+        forbidden = ['sblosc/0/c/0/0/0'];
+        ignoreRange = 'sblosc/';
+        const L = await layer('sblosc');
+        const channel = F.stores.sblosc.assets[0].channel;
+        const level = await assemble(L, channel, 0);
+        forbidden = [];
+        ignoreRange = null;
+        const m = mismatches(level?.bytes, raw('sblosc-forbidden', channel, 0));
+        if (m) bad.push(`ignoring Range and 403: ${m}`);
+        logs.splice(0, logs.length, ...logs.filter(l => !l.startsWith('WARN')));
+        check('a 403 on a shard or chunk file is the fill value, with one warning per store', bad.length === 0, bad.join('; '));
+        forbidden = ['blosc/0/zarr.json'];
+        const message = await rejection(new VolumeLayer().load(ORIGIN, F.stores.blosc.assets, F.matrix, { eager: false }));
+        forbidden = [];
+        forbidden = ['blosc/zarr.json'];
+        const group = await rejection(new VolumeLayer().load(ORIGIN, F.stores.blosc.assets, F.matrix, { eager: false }));
+        forbidden = [];
+        check("a 403 on a level's zarr.json stays an error", message === "the store's level 0 answered 403" && group !== null, `${message} | ${group}`);
+    }
+
+    // A blosc frame the decoder refuses: the layer's usual failure (a level that fails is logged, a preview rejects),
+    // with the decoder's message.
+    {
+        const L = await layer('badblosc');
+        const channel = F.stores.badblosc.assets[0].channel;
+        const logsBefore = logs.length;
+        await L._assembleLevel(channel, 0);
+        const logged = logs.slice(logsBefore).filter(l => l.startsWith('ERR'));
+        const message = await rejection(L._assembleLevel(channel, 0, { preview: true }));
+        check("a blosc frame the decoder refuses fails with the decoder's message",
+            logged.length === 1 && logged[0].endsWith('failed: unsupported blosc frame: truncated') && !L._loaded.get(channel)
+            && message === 'unsupported blosc frame: truncated', `${logged} | ${message}`);
+        logs.splice(logsBefore);
     }
 
     // loadTexture: the coarsest level lands first (the preview), then the chosen level; affineOf follows the level.
@@ -517,6 +640,11 @@ async function rejection(promise) {
         check('a coarsest level above the texture size is refused', message === "the store's coarsest level exceeds the GPU's 3D texture size", message);
         message = await rejection(new VolumeLayer().load(ORIGIN, F.stores.v2.assets, F.matrix, { eager: false }));
         check('a Zarr v2 store is refused', message === 'OME-Zarr on Zarr v2 is not supported (only 0.5 on Zarr v3)', message);
+        requests.length = 0;
+        message = await rejection(new VolumeLayer().load(ORIGIN, F.stores.zlibblosc.assets, F.matrix, { eager: false }));
+        check('a blosc store with zlib inside is refused when it is opened',
+            message === 'unsupported Zarr codec: blosc (zlib)' && !requests.some(r => /\/c\//.test(r.path)),
+            `${message} ${JSON.stringify(requests.filter(r => /\/c\//.test(r.path)))}`);
     }
 
     // Pure functions.
@@ -524,6 +652,9 @@ async function rejection(promise) {
         const meta = Z.parseArray(JSON.parse(read(`${fx}/gzip/volume/volume.ome.zarr/0/zarr.json`)));
         check("a gzip store's array parses with gzip", meta.gzip === true && meta.shard !== null && meta.indexCrc === true
             && meta.indexLocation === 'end' && meta.dtype === 'uint8', JSON.stringify(meta));
+        const compressorOf = path => Z.parseArray(JSON.parse(read(`${fx}/${path}/0/zarr.json`))).compressor;
+        const named = [compressorOf('r3'), compressorOf('gzip/volume/volume.ome.zarr'), compressorOf('blosc'), compressorOf('zstd')];
+        check('arrays name their compressor: none, gzip, blosc, zstd', JSON.stringify(named) === '[null,"gzip","blosc","zstd"]', JSON.stringify(named));
         const buffer = new Uint8Array(2 * 16 + 4);
         const view = new DataView(buffer.buffer);
         view.setBigUint64(0, 0xffffffffffffffffn, true);

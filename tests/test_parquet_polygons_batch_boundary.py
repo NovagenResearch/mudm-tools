@@ -139,7 +139,7 @@ def test_unreadable_batch_is_an_error(tmp_path):
     data[middle : middle + 64] = b"\xff" * 64
     path.write_bytes(bytes(data))
 
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="cannot read a record batch"):
         _ingest(path, tmp_path)
 
 

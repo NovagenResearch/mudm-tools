@@ -159,6 +159,20 @@ utilities. Documented in the **[2D Tiling guide](../guides/2d-tiling.md)**.
     8-column table where zoom is the Hive partition directory instead. `read_pbf`
     results have **no** `indices` key; `read_parquet` results do.
 
+### OME-Zarr images (2D)
+
+`from mudm_tools.tiling2d import write_ome_zarr_image, open_zarr_image, open_ome_tiff, describe_ome_zarr_image, link_ome_zarr_image, read_ome_zarr_region`
+
+| Function | Purpose |
+| --- | --- |
+| `write_ome_zarr_image` | Write named channels as an OME-Zarr 0.5 image store with a mean pyramid; returns one asset per channel. |
+| `open_zarr_image`, `open_ome_tiff` | Open an OME-Zarr image or OME-TIFF files as lazily read channels, for the writer. |
+| `describe_ome_zarr_image` | Read a store's plain JSON and return the descriptor parts (assets, size, pixel size, bounds). |
+| `link_ome_zarr_image` | List a store's assets in a dataset's `tilejson.json`. |
+| `read_ome_zarr_region` | Read the stored values of one channel for a region of one level. |
+
+Writing and region reading need the `zarr` extra (`pip install "mudm-tools[zarr]"`); `open_ome_tiff` also needs `tifffile`. Documented in the **[OME-Zarr images](../guides/2d-tiling.md#ome-zarr-images)** section of the 2D Tiling guide.
+
 ## Converters
 
 `from mudm_tools.converters import convert, list_formats`

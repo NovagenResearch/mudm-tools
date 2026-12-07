@@ -102,7 +102,7 @@ The pyramid members (`volume_size_vx`, `max_zoom`, `tile_size`, and `mudm:range`
 
 ### 2D raster and vector assets
 
-A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset. A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description`; a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
+A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset. A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description` (the 2D viewer names a dataset's single image by its `title`; without one it uses a label chosen by platform); a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
 
 A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PMTiles) v3 archive, read by HTTP byte ranges:
 
@@ -113,6 +113,21 @@ A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PM
 | `mudm:tree` | string | The tile template the archive replaced, e.g. `raster/{z}/{x}/{y}.jpg`; the hint that lets a tool restore the tree. |
 
 Every other member of the asset is unchanged. The archive's tiles are the tree's files byte for byte; its header holds the tile type (PNG, JPEG or MVT) and no tile compression, and a vector archive's metadata carries `vector_layers`. See the [2D tiling guide](../guides/2d-tiling.md#single-file-packaging-pmtiles).
+
+A 2D raster asset may instead point at an [OME-Zarr](https://ngff.openmicroscopy.org/latest/) image store (OME-NGFF 0.5 on Zarr v3, or any store zarr-python opens), which keeps the source's stored values and data type. One asset per channel, all with the same `href`:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `href` | string | The store's group folder, relative to the descriptor's folder, e.g. `raster/image.ome.zarr`. It has no template keys. |
+| `media_type` | string | `application/vnd.ome.zarr`. The members `tile_size` and `mudm:tree` do not apply: the store's metadata gives levels, sizes and chunks. Readers select raster assets by `media_type`; a reader that treats every raster asset as tiles misreads a store. |
+| `channel`, `title`, `description`, `is_default` | | As on a tile-pyramid asset. |
+| `image_size_px` | `[int, int]` | `[columns, rows]` of the store's finest level, e.g. `[50000, 40000]`. It must equal the store's. |
+| `max_zoom` | int | `max(0, ceil(log2(max(columns, rows) / 256)))`, the rule the tile pyramids use; when the image is also listed as tiles, both carry the same value. For a store whose levels halve, as this writer's do, dataset `i` of the store is zoom `max_zoom - i`. |
+| `mudm:channel_index` | int | The index on the store's channel axis. Give it when the store has more than one channel: the region reader (`read_ome_zarr_region`) then requires it, while the 2D viewer, without it, takes the asset's position among the assets with the same `href`, in descriptor order. |
+| `mudm:window` | `[number, number]` | Optional. For a `uint8` store, informative: the input range that was mapped onto 0..255. For other data types, the display window `[low, high]` in stored units; absent, the store's `omero` window of that channel. |
+| `mudm:color` | string | Optional `rrggbb`; absent, the store's `omero` colour. |
+
+A descriptor may list the tile assets and the store assets of one image. They are two carriers of one image, not extra channels. Store assets are raster assets too, so a reader that wants picture tiles selects by `media_type`. Pixel (column, row) of the store's finest level is pixel (column, row) of the descriptor's frame; the store's own transforms do not move the image. The order of the raster assets picks the carrier drawn first: the 2D viewer opens on the kind (tiles or store) whose asset comes first, and offers a switch to the other. The store the writer makes, how to list it and how to read values from it are in the [2D tiling guide](../guides/2d-tiling.md#ome-zarr-images).
 
 ## General tiling requirements
 

@@ -151,41 +151,117 @@ def test_bounds_of_without_coordinate_columns_is_none(tmp_path):
     assert xenium_mod._bounds_of(path) is None
 
 
-def _require_streaming_collect(monkeypatch) -> list:
-    """Wrap ``LazyFrame.collect``: a call on any engine but the streaming one
-    (which reads batch by batch) fails. Returns the engines of the calls."""
-    engines = []
-    real_collect = pl.LazyFrame.collect
-
-    def collect(self, *args, **kwargs):
-        engines.append(kwargs.get("engine"))
-        if kwargs.get("engine") != "streaming":
-            raise AssertionError(f"collect on engine {kwargs.get('engine')!r}, not 'streaming'")
-        return real_collect(self, *args, **kwargs)
-
-    monkeypatch.setattr(pl.LazyFrame, "collect", collect)
-    return engines
-
-
-def test_bounds_of_reads_no_more_than_statistics_or_one_batch(tmp_path, monkeypatch):
-    path = tmp_path / "t.parquet"
-    _write_xy(path, "vertex_x", "vertex_y", pa.float32())
-    expected = _eager_bounds(path)
+def _no_whole_table_read(monkeypatch) -> None:
+    """Any read of a whole table, or of a whole row group, fails."""
 
     def boom(*a, **k):
-        raise AssertionError("whole-table read")
+        raise AssertionError("whole-table or whole-row-group read")
 
     monkeypatch.setattr(pl, "read_parquet", boom)
     monkeypatch.setattr(pq, "read_table", boom)
     monkeypatch.setattr(pq.ParquetFile, "read", boom)
-    engines = _require_streaming_collect(monkeypatch)
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", boom)
+    monkeypatch.setattr(pq.ParquetFile, "read_row_groups", boom)
+
+
+def _scan_in_a_fresh_process(call: str, path: Path) -> tuple[object, int]:
+    """Run one scan of the converter in a new interpreter: its result and Arrow's high-water mark.
+
+    A new process, because the mark of Arrow's default pool (which also holds the file buffers)
+    cannot be reset, and other tests have raised it.
+    """
+    import subprocess
+    import sys
+
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import pyarrow as pa\n"
+        "from mudm_tools.converters import xenium\n"
+        f"out = xenium.{call}(Path(sys.argv[1]))\n"
+        "print(json.dumps([out, pa.default_memory_pool().max_memory()]))\n"
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", code, str(path)], capture_output=True, text=True, timeout=300
+    )
+    assert r.returncode == 0, r.stderr
+    out, peak = json.loads(r.stdout.strip().splitlines()[-1])
+    return out, peak
+
+
+# One row group far larger than a batch: a reader that takes a row group at a time, buffers the column
+# chunks ahead, or decodes them with every core at once holds tens of megabytes here; a reader that goes
+# batch by batch through a small file buffer holds a few.
+BIG_GROUP_ROWS = 4_000_000
+SCAN_BOUND = 16 * 1024 * 1024
+
+
+def test_bounds_of_reads_no_whole_table_or_row_group(tmp_path, monkeypatch):
+    path = tmp_path / "t.parquet"
+    _write_xy(path, "vertex_x", "vertex_y", pa.float32())
+    expected = _eager_bounds(path)
+    _no_whole_table_read(monkeypatch)
 
     assert xenium_mod._bounds_of(path) == expected
-    assert engines and set(engines) == {"streaming"}
+
+
+def test_bounds_of_holds_about_one_batch_of_a_large_row_group(tmp_path):
+    import numpy as np
+
+    rng = np.random.default_rng(5)
+    x = rng.random(BIG_GROUP_ROWS) * 900.0 - 50.0
+    y = rng.random(BIG_GROUP_ROWS) * 1200.0 - 20.0
+    path = tmp_path / "big.parquet"
+    pq.write_table(
+        pa.table({"x_location": x, "y_location": y, "other": np.arange(BIG_GROUP_ROWS)}),
+        path,
+        row_group_size=BIG_GROUP_ROWS,
+        compression="none",
+    )
+    assert pq.read_metadata(path).num_row_groups == 1
+
+    got, peak = _scan_in_a_fresh_process("_bounds_of", path)
+
+    assert got == [float(x.min()), float(y.min()), float(x.max()), float(y.max())]
+    # the two columns are 64 MiB in the file; read through Arrow, batch by batch
+    assert 0 < peak < SCAN_BOUND, peak
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_bounds_of_treats_nan_and_null_as_the_eager_code_does(tmp_path, monkeypatch, dtype):
+    # small batches, so that a column's answer is put together from many of them
+    monkeypatch.setattr(xenium_mod, "_SCAN_BATCH_ROWS", 100)
+    nan = float("nan")
+    cases = {
+        "mixed": ([3.0, nan, None, -7.5, 2.0] * 400, [nan, 10.0, 4.0, None, 6.0] * 400),
+        "all-nan": ([nan] * 900, [1.0, 2.0, 3.0] * 300),
+        "all-null": ([None] * 900, [1.0, 2.0, 3.0] * 300),
+        "nan-then-values": ([nan] * 700 + [5.0, 1.0] * 100, [2.0] * 900),
+        "values-then-nan": ([5.0, 1.0] * 100 + [nan] * 700, [2.0] * 900),
+        "nan-then-null": ([nan] * 300 + [None] * 600, [None] * 600 + [nan] * 300),
+    }
+    for name, (xs, ys) in cases.items():
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(
+            pa.table({"x_location": pa.array(xs, dtype), "y_location": pa.array(ys, dtype)}),
+            path,
+            row_group_size=250,
+        )
+        got, want = xenium_mod._bounds_of(path), _eager_bounds(path)
+        assert len(got) == 4
+        for g, w in zip(got, want):
+            assert (g is None and w is None) or g == w or (g != g and w != w), (name, got, want)
+
+
+def test_bounds_of_an_empty_table(tmp_path):
+    path = tmp_path / "empty.parquet"
+    empty = pa.array([], pa.float32())
+    pq.write_table(pa.table({"x_location": empty, "y_location": empty}), path)
+    assert xenium_mod._bounds_of(path) == _eager_bounds(path) == (None, None, None, None)
 
 
 @pytest.mark.parametrize("binary", [False, True])
-def test_distinct_names_equals_sorted_unique(tmp_path, binary):
+def test_distinct_names_equals_sorted_unique(tmp_path, monkeypatch, binary):
     names = ["GeneB", "GeneA", "GeneB", "Gene10", "Gene2", "GeneA", "UNASSIGNED"] * 300
     arr = pa.array([n.encode() for n in names], pa.binary()) if binary else pa.array(names)
     path = tmp_path / "tx.parquet"
@@ -200,19 +276,44 @@ def test_distinct_names_equals_sorted_unique(tmp_path, binary):
     got = xenium_mod._distinct_names(path)
     assert got == eager
     assert got == sorted(set(names))
+    monkeypatch.setattr(xenium_mod, "_SCAN_BATCH_ROWS", 64)  # the same from many batches
+    assert xenium_mod._distinct_names(path) == eager
 
 
-def test_distinct_names_does_not_read_the_table_whole(tmp_path, monkeypatch):
+def test_distinct_names_reads_no_whole_table_or_row_group(tmp_path, monkeypatch):
     path = tmp_path / "tx.parquet"
     pq.write_table(pa.table({"feature_name": ["b", "a", "b"]}), path)
-
-    def boom(*a, **k):
-        raise AssertionError("whole-table read")
-
-    monkeypatch.setattr(pl, "read_parquet", boom)
-    engines = _require_streaming_collect(monkeypatch)
+    _no_whole_table_read(monkeypatch)
     assert xenium_mod._distinct_names(path) == ["a", "b"]
-    assert engines and set(engines) == {"streaming"}
+
+
+@pytest.mark.parametrize("dictionary", [True, False])
+def test_distinct_names_holds_about_one_batch_of_a_large_row_group(tmp_path, dictionary):
+    import numpy as np
+
+    rng = np.random.default_rng(6)
+    pool_names = np.array([f"Name{i:04d}" for i in range(700)])
+    names = pool_names[rng.integers(0, 700, BIG_GROUP_ROWS)]
+    path = tmp_path / "names.parquet"
+    pq.write_table(
+        pa.table({"feature_name": names, "other": np.arange(BIG_GROUP_ROWS)}),
+        path,
+        row_group_size=BIG_GROUP_ROWS,
+        compression="none",
+        use_dictionary=dictionary,
+    )
+    assert pq.read_metadata(path).num_row_groups == 1
+
+    got, peak = _scan_in_a_fresh_process("_distinct_names", path)
+
+    assert got == sorted(pool_names.tolist())
+    assert 0 < peak < SCAN_BOUND, peak
+
+
+def test_distinct_names_skips_nulls(tmp_path):
+    path = tmp_path / "tx.parquet"
+    pq.write_table(pa.table({"feature_name": ["b", None, "a", None]}), path)
+    assert xenium_mod._distinct_names(path) == ["a", "b"]
 
 
 def _layer_trees(tmp_path: Path) -> list[Path]:

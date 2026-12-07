@@ -4816,12 +4816,18 @@ impl StreamingTileGenerator {
 
         // Per-thread fragment writers for lock-free parallelism
         let n_writers = rayon::current_num_threads() + 1;
-        let writers: Vec<Mutex<Fragment3DWriter>> = (0..n_writers)
+        // The call's own shard files: removed again if the call fails.
+        let call_shards: Vec<PathBuf> = (0..n_writers)
             .map(|_| {
                 let shard_id = self.shard_counter.fetch_add(1, Ordering::Relaxed);
-                let shard_path = self.frag_dir.join(format!("shard_{:03}.mjf", shard_id));
+                self.frag_dir.join(format!("shard_{:03}.mjf", shard_id))
+            })
+            .collect();
+        let writers: Vec<Mutex<Fragment3DWriter>> = call_shards
+            .iter()
+            .map(|shard_path| {
                 Mutex::new(
-                    Fragment3DWriter::new(&shard_path)
+                    Fragment3DWriter::new(shard_path)
                         .expect("Failed to create fragment shard file")
                 )
             })
@@ -4829,19 +4835,34 @@ impl StreamingTileGenerator {
         let writers_ref = &writers;
 
         // Read Parquet and process batches — GIL released
-        let all_tags: Vec<Vec<(u32, Vec<(String, TagValue)>)>> = py.allow_threads(|| {
+        let all_tags: PyResult<Vec<Vec<(u32, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
+            use arrow::datatypes::DataType;
+            use crate::streaming2d::{
+                batch_read_error, check_column_type, is_dictionary_text, plain_text_column,
+            };
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
+
+            // Column types are checked once against the file's schema: an
+            // unsupported type is an error, not rows skipped or left unnamed.
+            {
+                let schema = builder.schema();
+                let binary = |dt: &DataType| matches!(dt, DataType::Binary | DataType::LargeBinary);
+                check_column_type(schema, &path, "positions", &positions_col, binary)?;
+                check_column_type(schema, &path, "indices", &indices_col, binary)?;
+                if let Some(name) = prop_col.as_deref() {
+                    check_column_type(schema, &path, "property", name, |dt| {
+                        matches!(dt, DataType::Utf8 | DataType::LargeUtf8) || is_dictionary_text(dt)
+                    })?;
+                }
+            }
             let reader = builder.build().expect("Parquet build error");
 
             let mut batch_tags = Vec::new();
 
             for batch_result in reader {
-                let batch = match batch_result {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
+                let batch = batch_result.map_err(|e| batch_read_error(&path, e))?;
 
                 let pos_col_idx = batch.schema().index_of(&positions_col)
                     .expect("positions column not found");
@@ -4851,11 +4872,14 @@ impl StreamingTileGenerator {
                 let idx_arr = batch.column(idx_col_idx);
 
                 // Optional property column
-                let prop_arr = prop_col.as_ref().map(|col_name| {
-                    let col_idx = batch.schema().index_of(col_name)
-                        .expect("property column not found");
-                    batch.column(col_idx).clone()
-                });
+                let prop_arr = match prop_col.as_ref() {
+                    None => None,
+                    Some(col_name) => {
+                        let col_idx = batch.schema().index_of(col_name)
+                            .expect("property column not found");
+                        Some(plain_text_column(batch.column(col_idx), &path)?)
+                    }
+                };
 
                 let n = batch.num_rows();
 
@@ -4985,8 +5009,22 @@ impl StreamingTileGenerator {
                 batch_tags.push(this_tags);
             }
 
-            batch_tags
+            Ok(batch_tags)
         });
+        // A failed call leaves the generator as it was: the batches before the
+        // failure wrote fragments under feature ids that the next ingest would
+        // assign again, so the call's shard files go, and neither the feature
+        // count nor the tags registry has been touched.
+        let all_tags = match all_tags {
+            Ok(tags) => tags,
+            Err(e) => {
+                drop(writers);
+                for shard in &call_shards {
+                    let _ = std::fs::remove_file(shard);
+                }
+                return Err(e);
+            }
+        };
 
         // Flush shard writers
         for w in &writers {

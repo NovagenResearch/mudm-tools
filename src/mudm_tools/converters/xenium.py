@@ -54,6 +54,107 @@ def _find_morphology_image(data_dir: Path) -> Path | None:
     return next((p for p in candidates if p.exists()), None)
 
 
+# Mean points per tile a point layer may have at its lowest zoom (config key ``point_tile_budget``).
+DEFAULT_POINT_TILE_BUDGET = 30_000
+
+
+def _point_floor_zoom(
+    n_points: int,
+    bounds_px: tuple[float, float, float, float],
+    grid_size: float,
+    vector_max_zoom: int,
+    budget: int | None,
+) -> int:
+    """The lowest zoom at which a point layer's mean points per tile is within ``budget``.
+
+    The tiler keeps one point in ``2^(vector_max_zoom - z)`` at zoom ``z`` while a tile covers four
+    times the area per level down, so points per tile double per level down. The mean at a zoom is the
+    points kept there over the tiles its bounding box (``bounds_px``, in grid pixels) touches. The top
+    zoom is returned when even it is over the budget: nothing is thinned there. ``0`` when there is no
+    budget or no points.
+    """
+    if not budget or n_points <= 0:
+        return 0
+    x0, y0, x1, y1 = bounds_px
+
+    def mean(z: int) -> float:
+        side = grid_size / (2**z)
+        tiles = (math.floor(x1 / side) - math.floor(x0 / side) + 1) * (
+            math.floor(y1 / side) - math.floor(y0 / side) + 1
+        )
+        return n_points / (2 ** (vector_max_zoom - z)) / max(tiles, 1)
+
+    z = vector_max_zoom
+    while z > 0 and mean(z - 1) <= budget:
+        z -= 1
+    return z
+
+
+def _grid_zoom(width_px: float, height_px: float) -> int:
+    """The lowest zoom whose grid of 256-pixel tiles holds ``width_px`` x ``height_px`` (0 for no extent)."""
+    side = max(width_px, height_px)
+    if not math.isfinite(side) or side <= 256:
+        return 0
+    return math.ceil(math.log2(side / 256))
+
+
+# Pixels rescaled at a time by the raster step: its float temporaries are this many pixels, not a plane.
+_RASTER_BAND_PIXELS = 1_000_000
+
+
+def _histogram_percentiles(raw: np.ndarray, q: tuple[int, ...]) -> list:
+    """The percentiles ``np.percentile(raw.astype(np.float32), q)`` gives, for an 8- or 16-bit image.
+
+    They are taken from a histogram, so the plane is neither copied nor sorted. A percentile lies
+    between two order statistics of the image; those come from the cumulative counts, and they are
+    interpolated as numpy does it (float32 values, a float64 weight), so the result is the same number.
+    """
+    n = raw.size
+    counts = np.zeros(np.iinfo(raw.dtype).max + 1, dtype=np.int64)
+    rows = max(1, _RASTER_BAND_PIXELS // max(1, raw.shape[1]))
+    for y in range(0, raw.shape[0], rows):
+        counts += np.bincount(raw[y : y + rows].ravel(), minlength=counts.size)
+    cumulative = np.cumsum(counts)
+
+    def order_statistic(k: int):
+        return np.float32(np.searchsorted(cumulative, k, side="right"))
+
+    out = []
+    for quantile in np.true_divide(np.asanyarray(q), 100):
+        virtual = (n - 1) * quantile
+        previous = int(np.floor(virtual))
+        a = order_statistic(previous)
+        b = order_statistic(min(previous + 1, n - 1))
+        t = virtual - previous
+        d = b - a
+        out.append(a + d * t if t < 0.5 else b - d * (1 - t))
+    return out
+
+
+def _rescale_to_uint8(raw: np.ndarray) -> np.ndarray:
+    """Map a 2D image to 8 bits between its 1st and 99th percentile.
+
+    For 8- and 16-bit images the percentiles come from a histogram and the rescale runs in bands of
+    rows, so the memory used is the 8-bit result plus one band's temporaries, with the same pixels as
+    the whole-array computation. Other data types are rescaled on the whole plane.
+    """
+
+    def scale(block, lo, hi):
+        return (np.clip((block - lo) / (hi - lo + 1e-6), 0, 1) * 255).astype(np.uint8)
+
+    if raw.dtype not in (np.uint8, np.uint16) or raw.size == 0:
+        whole = raw.astype(np.float32)
+        p_lo, p_hi = np.percentile(whole, [1, 99])
+        return scale(whole, p_lo, p_hi)
+
+    p_lo, p_hi = _histogram_percentiles(raw, (1, 99))
+    out = np.empty(raw.shape, dtype=np.uint8)
+    rows = max(1, _RASTER_BAND_PIXELS // max(1, raw.shape[1]))
+    for y in range(0, raw.shape[0], rows):
+        out[y : y + rows] = scale(raw[y : y + rows].astype(np.float32), p_lo, p_hi)
+    return out
+
+
 @register("xenium")
 class XeniumConverter:
     """Convert 10x Genomics Xenium data to muDM tiled format."""
@@ -75,8 +176,12 @@ class XeniumConverter:
 
         Config keys:
             temp_dir (str): Temp directory for fragments. Default: system temp.
-            max_zoom (int): Override max zoom level. Default: derived from image.
+            max_zoom (int): Override the tile grid's zoom. Default: derived from the image, or
+                from the extent of the data when the bundle has no image.
             point_zoom_offset (int): Transcripts start at max_zoom - offset. Default: 3.
+            point_tile_budget (int): A point layer starts at the lowest zoom whose mean
+                points per tile is within this, never below what point_zoom_offset
+                allows. Default: 30000; 0 or None turns the rule off.
             id_column (str): Boundary ID column name. Default: "cell_id".
             skip_raster (bool): Skip raster tile generation. Default: False.
             max_batch_bytes (int): Byte budget of the vector-tile and Parquet
@@ -94,6 +199,7 @@ class XeniumConverter:
         temp_dir = config.get("temp_dir", tempfile.gettempdir())
         max_zoom_override = config.get("max_zoom")
         point_zoom_offset = config.get("point_zoom_offset", 3)
+        point_tile_budget = config.get("point_tile_budget", DEFAULT_POINT_TILE_BUDGET)
         id_column = config.get("id_column", "cell_id")
         skip_raster = config.get("skip_raster", False)
         # One budget for both encoding steps of a layer. Vector tiles: a layer
@@ -129,31 +235,40 @@ class XeniumConverter:
         um_per_px = self._read_um_per_px(experiment_path)
         print(f"Pixel size: {um_per_px} µm/px", flush=True)
 
-        # Raster tiles
-        raster_info, max_zoom = self._generate_raster(
-            data_dir, out_dir, skip_raster, max_zoom_override
-        )
-        timings["raster"] = time.time() - t_start
-
-        # Tile grid alignment
-        vector_max_zoom = max_zoom + 1
-        grid_size = 256.0 * (2**max_zoom)
-        coord_scale = 1.0 / um_per_px
-        tile_bounds = (0.0, 0.0, grid_size, grid_size)
-        point_min_zoom = max(0, vector_max_zoom - point_zoom_offset)
-
-        print(
-            f"Tile grid: {int(grid_size)}×{int(grid_size)} px, "
-            f"vector zoom 0-{vector_max_zoom} (raster 0-{max_zoom})",
-            flush=True,
-        )
-
         # Define layers
         layers = [
             ("cells", data_dir / "cell_boundaries.parquet", "polygon", id_column),
             ("nuclei", data_dir / "nucleus_boundaries.parquet", "polygon", id_column),
             ("transcripts", data_dir / "transcripts.parquet", "point", None),
         ]
+        bounds_um = self._compute_bounds_um(data_dir, layers)
+        coord_scale = 1.0 / um_per_px
+
+        # Raster tiles
+        raster_info, max_zoom = self._generate_raster(
+            data_dir, out_dir, skip_raster, max_zoom_override
+        )
+        timings["raster"] = time.time() - t_start
+
+        # Tile grid alignment. With an image the grid is the image's and the vector tiles go one
+        # zoom deeper. Without one the grid comes from the extent of the data, and the deepest
+        # vector zoom is the grid's own: a reader places a dataset that has no raster there.
+        if raster_info is not None:
+            vector_max_zoom = max_zoom + 1
+        else:
+            max_zoom = max_zoom_override
+            if max_zoom is None:
+                max_zoom = _grid_zoom(bounds_um[2] * coord_scale, bounds_um[3] * coord_scale)
+            vector_max_zoom = max_zoom
+        grid_size = 256.0 * (2**max_zoom)
+        tile_bounds = (0.0, 0.0, grid_size, grid_size)
+        point_min_zoom = max(0, vector_max_zoom - point_zoom_offset)
+
+        print(
+            f"Tile grid: {int(grid_size)}×{int(grid_size)} px, vector zoom 0-{vector_max_zoom} "
+            + (f"(raster 0-{max_zoom})" if raster_info is not None else "(no image)"),
+            flush=True,
+        )
 
         layer_counts = {}
         layer_fields = {}
@@ -166,6 +281,26 @@ class XeniumConverter:
                 continue
 
             layer_min = point_min_zoom if geom_type == "point" else 0
+            if geom_type == "point":
+                # A dense layer gets no coarse levels: start where a tile's mean fits the budget.
+                import pyarrow.parquet as pq
+
+                raw_bounds = _bounds_of(parquet_path)
+                if raw_bounds is not None:
+                    density_floor = _point_floor_zoom(
+                        pq.read_metadata(parquet_path).num_rows,
+                        tuple(v * coord_scale for v in raw_bounds),
+                        grid_size,
+                        vector_max_zoom,
+                        point_tile_budget,
+                    )
+                    if density_floor > layer_min:
+                        print(
+                            f"{layer_name}: dense, lowest zoom raised from {layer_min} to "
+                            f"{density_floor} (point_tile_budget={point_tile_budget})",
+                            flush=True,
+                        )
+                        layer_min = density_floor
             layer_min_zooms[layer_name] = layer_min
 
             gen = StreamingTileGenerator2D(
@@ -357,9 +492,6 @@ class XeniumConverter:
         (mvt_dir / "metadata.json").write_text(json.dumps(tj, indent=2))
 
         # Write metadata.json
-        # Compute bounds_um from parquet files
-        bounds_um = self._compute_bounds_um(data_dir, layers)
-
         vector_layers = []
         for name, fields in layer_fields.items():
             vector_layers.append(
@@ -379,16 +511,17 @@ class XeniumConverter:
             "platform": "xenium",
             "um_per_px": um_per_px,
             "bounds_um": list(bounds_um),
-            "raster": {
+            "vectors": {"path": "vectors/{z}/{x}/{y}.pbf", "layers": vector_layers},
+            "parquet": {"path": "features.parquet", "partitioned": True},
+        }
+        if raster_info is not None:  # no image, no picture tiles: the entry is left out
+            metadata["raster"] = {
                 "path": "raster/{z}/{x}/{y}.png",
                 "min_zoom": 0,
                 "max_zoom": raster_info["max_zoom"],
                 "tile_size": 256,
                 "image_size_px": raster_info["image_size_px"],
-            },
-            "vectors": {"path": "vectors/{z}/{x}/{y}.pbf", "layers": vector_layers},
-            "parquet": {"path": "features.parquet", "partitioned": True},
-        }
+            }
         if expr_enabled:
             # Hint the viewer: cells carry total_counts at all zooms (overview
             # signal) + a sparse {gene:count} `expression` JSON from expr_min_zoom up.
@@ -427,7 +560,7 @@ class XeniumConverter:
             return float(json.load(f)["pixel_size"])
 
     def _generate_raster(self, data_dir, out_dir, skip_raster, max_zoom_override):
-        """Generate raster tile pyramid from DAPI image."""
+        """Generate raster tile pyramid from DAPI image; ``(None, None)`` when the bundle has none."""
         import tifffile
         from PIL import Image
 
@@ -435,16 +568,15 @@ class XeniumConverter:
 
         raster_dir = out_dir / "raster"
         if morph_path is None:
-            max_zoom = max_zoom_override or 7
-            return {"max_zoom": max_zoom, "image_size_px": [0, 0]}, max_zoom
+            return None, None
 
         if skip_raster and raster_dir.exists():
             # Infer max_zoom from existing tiles
             zooms = [int(d.name) for d in raster_dir.iterdir() if d.is_dir() and d.name.isdigit()]
             max_zoom = max(zooms) if zooms else 7
             with tifffile.TiffFile(str(morph_path)) as tf:
-                raw = np.squeeze(tf.pages[0].asarray())
-            h, w = raw.shape[:2]
+                # the size from the page's header: no pixels are read
+                h, w = [d for d in tf.pages[0].shape if d != 1][:2]
             print(f"Raster tiles exist, skipping (max_zoom={max_zoom})", flush=True)
             return {"max_zoom": max_zoom, "image_size_px": [w, h]}, max_zoom
 
@@ -456,10 +588,8 @@ class XeniumConverter:
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D image, got shape {raw.shape}")
 
-        raw = raw.astype(np.float32)
-        p_lo, p_hi = np.percentile(raw, [1, 99])
-        img_uint8 = np.clip((raw - p_lo) / (p_hi - p_lo + 1e-6), 0, 1)
-        img_uint8 = (img_uint8 * 255).astype(np.uint8)
+        img_uint8 = _rescale_to_uint8(raw)
+        del raw  # the source plane is not needed for tiling
 
         h, w = img_uint8.shape
         max_zoom = max_zoom_override or max(0, math.ceil(math.log2(max(h, w) / 256)))
@@ -510,45 +640,70 @@ class XeniumConverter:
 # ---------------------------------------------------------------------------
 
 
+# Rows per batch of the table scans below (a batch of two float64 columns is about 1 MiB), and how the
+# file is opened for them: no read-ahead of the column chunks (the default buffers every selected chunk
+# of the file at once) and a small buffer per column instead of a whole chunk.
+_SCAN_BATCH_ROWS = 1 << 16
+_SCAN_OPEN = {"pre_buffer": False, "buffer_size": 1 << 20}
+
+
 def _bounds_of(path: Path) -> tuple[float, float, float, float] | None:
     """Raw ``(xmin, ymin, xmax, ymax)`` of a vertex or location table, else None.
 
-    Uses a lazy scan collected with the streaming engine, so only the two
-    coordinate columns are read, batch by batch. Row-group statistics are not
-    used: they can disagree with the eager result on NaN.
+    Only the two coordinate columns are read, in batches of ``_SCAN_BATCH_ROWS`` rows on one
+    thread and without read-ahead, so memory is a few MiB whatever the table's size and its row
+    groups (a scan that decodes row groups on every core at once peaks at several GB on large
+    ones). Nulls are left out and NaN counts only when a column holds nothing else, as a
+    whole-table minimum and maximum give; a column without values gives None. Row-group
+    statistics are not used: they can disagree with that on NaN.
     """
-    import polars as pl
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
 
-    lf = pl.scan_parquet(path)
-    cols = lf.collect_schema().names()
+    pf = pq.ParquetFile(path, **_SCAN_OPEN)
+    cols = pf.schema_arrow.names
     if "vertex_x" in cols:
         xc, yc = "vertex_x", "vertex_y"
     elif "x_location" in cols:
         xc, yc = "x_location", "y_location"
     else:
         return None
-    row = (
-        lf.select(
-            pl.col(xc).min().alias("xmin"),
-            pl.col(yc).min().alias("ymin"),
-            pl.col(xc).max().alias("xmax"),
-            pl.col(yc).max().alias("ymax"),
-        )
-        .collect(engine="streaming")
-        .row(0)
-    )
-    return row
+    # per column: [minimum, maximum] over the batches so far, and whether a NaN was the only thing seen
+    best: list[list[float | None]] = [[None, None], [None, None]]
+    only_nan = [False, False]
+    for batch in pf.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=[xc, yc], use_threads=False):
+        for i, name in enumerate((xc, yc)):
+            found = pc.min_max(batch.column(name)).as_py()
+            lo, hi = found["min"], found["max"]
+            if lo is None:
+                continue  # a batch of nulls
+            if lo != lo:  # a batch whose values are all NaN
+                only_nan[i] = best[i][0] is None
+                continue
+            only_nan[i] = False
+            best[i][0] = lo if best[i][0] is None else min(best[i][0], lo)
+            best[i][1] = hi if best[i][1] is None else max(best[i][1], hi)
+    for i in range(2):
+        if only_nan[i]:
+            best[i] = [float("nan"), float("nan")]
+    return (best[0][0], best[1][0], best[0][1], best[1][1])
 
 
 def _distinct_names(path: Path, column: str = "feature_name") -> list[str]:
-    """Sorted distinct values of ``column``; binary values are cast to text."""
-    import polars as pl
+    """Sorted distinct values of ``column``; binary values are read as UTF-8 text, nulls left out.
 
-    lf = pl.scan_parquet(path).select(column)
-    if lf.collect_schema()[column] == pl.Binary:
-        lf = lf.select(pl.col(column).cast(pl.Utf8))
-    df = lf.select(pl.col(column).unique()).collect(engine="streaming")
-    return sorted(df[column].to_list())
+    The column is read in batches of ``_SCAN_BATCH_ROWS`` rows on one thread, without read-ahead,
+    and kept dictionary-encoded, so memory is a few MiB plus the names themselves.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path, read_dictionary=[column], **_SCAN_OPEN)
+    names: set = set()
+    for batch in pf.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=[column], use_threads=False):
+        names.update(pc.unique(batch.column(column)).to_pylist())
+    names.discard(None)
+    return sorted(n.decode() if isinstance(n, bytes) else n for n in names)
 
 
 def _merge_tile_trees(layer_dirs: list[Path], out_dir: Path) -> int:

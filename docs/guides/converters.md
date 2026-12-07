@@ -171,7 +171,7 @@ The three layers are fixed:
 | `nuclei` | `nucleus_boundaries.parquet` | polygon | `#00ff00` |
 | `transcripts` | `transcripts.parquet` | point (`x_location`/`y_location`/`feature_name`) | `#ff4444` |
 
-Missing layer files are skipped with a printed message rather than raising. Polygon layers tile from min zoom `0`; the transcripts layer starts deeper (see `point_zoom_offset`).
+Missing layer files are skipped with a printed message rather than raising. Polygon layers tile from min zoom `0`; the transcripts layer starts deeper (see `point_zoom_offset` and [Dense point layers](#dense-point-layers)).
 
 !!! danger "Extra dependencies required"
     The Xenium converter's runtime deps are gated behind the `[xenium]` extra: **polars**, **tifffile**, and **pillow**. Install them with:
@@ -192,12 +192,35 @@ All keys are read from `config` via `config.get(...)`.
 |-----|------|---------|-------------|
 | `temp_dir` | str | system temp (`tempfile.gettempdir()`) | Temp dir for MVT/Parquet fragments. Put it on a real disk with room for a layer's fragment shard files and, for a layer whose estimate is over half of `max_batch_bytes`, its bucket files as well; see [Temp folder](2d-tiling.md#temp-folder). |
 | `max_batch_bytes` | int | `8 * 1024**3` (8 GiB) | Byte budget for encoding each layer, used for both its vector tiles and its Parquet. See [Memory](2d-tiling.md#memory). |
-| `max_zoom` | int | derived from image size | Override raster max zoom. Default is `ceil(log2(max(h, w) / 256))`, or `7` if no morphology image. `vector_max_zoom = max_zoom + 1`. |
-| `point_zoom_offset` | int | `3` | Transcripts layer min zoom = `max(0, vector_max_zoom - point_zoom_offset)`. |
+| `max_zoom` | int | derived from image size | Override the tile grid's zoom (the raster max zoom). Default is `ceil(log2(max(h, w) / 256))` of the image, and `vector_max_zoom = max_zoom + 1`. Without a morphology image see below. |
+| `point_zoom_offset` | int | `3` | Lowest zoom the transcripts layer may ever have: `max(0, vector_max_zoom - point_zoom_offset)`. A dense layer starts higher; see `point_tile_budget`. |
+| `point_tile_budget` | int | `30000` | Most points a transcripts tile should hold on average. The layer's min zoom is raised until the average fits; see [Dense point layers](#dense-point-layers). `0` or `None` turns the rule off. |
 | `id_column` | str | `"cell_id"` | Boundary polygon ID column for cells and nuclei. |
 | `skip_raster` | bool | `false` | Skip raster generation if a `raster/` dir already exists (max_zoom inferred from existing tiles). |
 
+A bundle without a morphology image gets no picture tiles and no `raster` entry in `metadata.json`. Its tile grid comes from the data: `max_zoom` defaults to `ceil(log2(max(w, h) / 256))`, where `w` and `h` are the upper bounds of the layers' coordinates in pixels (micrometres divided by the pixel size), and `vector_max_zoom = max_zoom`. A reader places such a dataset at its deepest vector zoom, where one tile pixel is one pixel of that frame. A `max_zoom` given for such a bundle must be large enough for the data: coordinates beyond `256 * 2^max_zoom` pixels fall outside the grid.
+
+The raster step reads one plane of the morphology image whole and maps it to 8 bits between its 1st and 99th percentile. For an 8- or 16-bit image it holds the plane and its 8-bit copy while doing so (1.5 times a 16-bit plane: about 7.5 GB for 50,000 x 50,000 pixels), and the 8-bit copy alone while it writes the tiles. An image of another data type is rescaled on the whole plane at once, which takes several times the plane. The vector and Parquet steps are bounded by `max_batch_bytes`.
+
 A boundary file that has a `label_id` column numbers the rings of each cell, and the converter makes one feature per ring (see [`add_parquet_polygons`](2d-tiling.md#add_parquet_polygons)). For that layer, `layer_counts` and the layer's `feature_count` in the written metadata count rings, and several features can share a `cell_id`.
+
+### Dense point layers
+
+The tiler thins a point layer below its top zoom: a point is kept at zoom `z` when its feature id is divisible by `2^(max_zoom - z)`. That halves the points per level down while a tile covers four times the area, so a tile holds about twice as many points at each level down. On a very dense layer the coarse levels are then heavy to fetch and draw, and show a solid sheet of dots.
+
+The converter therefore gives the transcripts layer no levels where the average tile would hold more than `point_tile_budget` points. With `n` points in the table and `tiles(z)` the number of zoom-`z` tiles that the points' bounding box touches:
+
+```
+mean(z) = n / 2^(vector_max_zoom - z) / tiles(z)
+```
+
+Starting at the top zoom, the layer's min zoom goes down a level for as long as the level below still has `mean(z) <= point_tile_budget`, and never lower than the zoom `point_zoom_offset` gives. If even the top zoom is over the budget the layer has the top zoom only; nothing is thinned there, so no point is lost. Below the layer's min zoom there are no transcripts in the vector tiles and no transcripts rows in the Parquet. When the rule raises the min zoom the converter prints one line saying so, and the layer's `min_zoom` in `metadata.json` is the raised one.
+
+An average under-states the fullest tiles, because the points seldom fill their bounding box: expect the fullest tiles at the layer's min zoom to hold somewhat more than the budget.
+
+The 2D viewer has a rule of its own for what it shows at first. From the layer's `feature_count`, its zoom range and the image size it estimates the average points per 256-pixel tile at the layer's min zoom, and a point layer over 10,000 starts unticked in the layer list. Ticking it shows it as usual. A layer whose metadata lacks one of those numbers starts ticked.
+
+When a dataset has a point layer with tiles, the layer list also has a **Point size** slider: the radius of every point, from 1 to 5 pixels in half steps, starting at 2. Moving it redraws the points already loaded and requests nothing. The choice is kept while switching datasets in the page.
 
 ### Facet stores
 
@@ -251,6 +274,8 @@ Each row of `features.tsv.gz` has an id, a name and a type. Rows of type `Protei
 ```
 
 `name` is how a client addresses the store and is unique among the dataset's stores; `facet` is the store's name column, `value` its value column, and `layer` and `key` say which features the rows join to. The block itself also lists `layer`, `key`, `fields` and, under `fieldenums`, the names of each store in matrix order. For a gene store of up to 2,000 names it carries `vocabularies.gene` as well, a muDM vocabulary with a term for each name that has a `uri`; a larger panel has its URIs in the per-name table only.
+
+The 2D viewer reads these entries. Its "Cell Expression" overlay colours the cells by the name chosen in the gene dropdown, from the gene store. Every further store with `"layout": "long"` gets a dropdown of its own, titled from the entry's `title` or its `facet` ("Protein" here) and filled from `fieldenums`, or from the per-name table when the block has no list for it. While such a dropdown has a name selected, that store colours the cells and the gene dropdown only filters the transcripts, so one gene's transcripts can be shown over cells coloured by a protein. Hovering a cell shows the stored value divided by `value_scale`, labelled with the `facet` and the `value_metric`. For a store whose `value` is not `count`, the colour ramp ends at the 99th percentile of the selected name's values.
 
 A name that occurs twice within one store's rows raises `ValueError`, and a matrix folder without `features.tsv.gz` raises `FileNotFoundError`: the converter does not read the names from the bundle's `.h5` file.
 
@@ -329,7 +354,7 @@ A name that occurs twice within one store's rows raises `ValueError`, and a matr
 
 ```text
 output_dir/
-  metadata.json            # name, platform, um_per_px, bounds_um, raster{}, vectors{layers}, parquet{}
+  metadata.json            # name, platform, um_per_px, bounds_um, raster{} (with an image), vectors{layers}, parquet{}
   gene_list.json           # sorted unique transcript feature names (only if transcripts.parquet present)
   raster/                  # PNG tile pyramid (only if morphology image present / not skipped)
     {z}/{x}/{y}.png        # 256x256 grayscale ("L") DAPI tiles

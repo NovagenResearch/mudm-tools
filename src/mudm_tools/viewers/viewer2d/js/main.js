@@ -18,44 +18,35 @@ function _geneCountInline(exprStr, g){
   while (j < exprStr.length) { const ch = exprStr[j]; if (ch >= '0' && ch <= '9') { n += ch; j++; } else break; }
   return n ? +n : 0;
 }
-function _facetParquetHref(facets, facetName){
-  const a = ((facets && facets.assets) || []).find(x => x.facet === facetName && String(x.media_type||'').indexOf('parquet') >= 0);
-  return a ? a.href : null;
-}
-function _statToStr(v){
-  if (v == null) return null;
-  if (typeof v === 'string') return v;
-  if (v instanceof Uint8Array) return new TextDecoder().decode(v);
-  return String(v);
-}
-// Range-read one gene's (cell_id -> count) from facets/expression.parquet. The file is sorted by `gene`,
-// so we read ONLY the row-group span whose [min,max] gene stats include the target (full read if stats absent).
-async function _facetGeneMap(datasetId, facets, gene){
+// Range-read one name's (key -> value) from a LONG store (genes with counts, proteins with intensities, ...).
+// The table is sorted by its name column, so only the row groups whose statistics include the name are read
+// (all of them when a group has no statistics). The store says which columns to read; cached per dataset,
+// store and name, since a gene and a protein can share a name.
+async function _facetLongMap(datasetId, store, name){
   window._facetCache = window._facetCache || {};
-  if (window._facetCache[gene]) return window._facetCache[gene];
-  const href = _facetParquetHref(facets, 'gene');
+  const ck = cacheKey(datasetId, store, name);
+  if (window._facetCache[ck]) return window._facetCache[ck];
   const m = new Map();
-  if (!href || !gene) return m;
-  const url = `${BASE_URL}/tiles2d/${datasetId}/${href}`;
+  if (!store || !name) return m;
+  const url = `${BASE_URL}/tiles2d/${datasetId}/${store.href}`;
   const file = await asyncBufferFromUrl({ url });
   const md = await parquetMetadataAsync(file);
-  const rgs = md.row_groups || [];
-  let cum = 0, rowStart = -1, rowEnd = -1;
-  for (const rg of rgs){
-    const n = Number(rg.num_rows);
-    const col = (rg.columns||[]).find(c => (((c.meta_data && c.meta_data.path_in_schema)||[]).join('.')) === 'gene');
-    const st = col && col.meta_data && col.meta_data.statistics;
-    const lo = st ? _statToStr(st.min_value != null ? st.min_value : st.min) : null;
-    const hi = st ? _statToStr(st.max_value != null ? st.max_value : st.max) : null;
-    const hit = (lo == null || hi == null) ? true : (gene >= lo && gene <= hi);
-    if (hit){ if (rowStart < 0) rowStart = cum; rowEnd = cum + n; }
-    cum += n;
+  const span = rowSpan(md.row_groups, store.nameColumn, name);
+  if (span){
+    const rows = await parquetReadObjects({ file, metadata: md, columns: [store.key, store.nameColumn, store.valueColumn], rowStart: span[0], rowEnd: span[1] });
+    for (const r of rows){ if (r[store.nameColumn] === name) m.set(String(r[store.key]), Number(r[store.valueColumn])); }
   }
-  if (rowStart < 0){ window._facetCache[gene] = m; return m; }
-  const rows = await parquetReadObjects({ file, metadata: md, columns: ['cell_id','gene','count'], rowStart, rowEnd });
-  for (const r of rows){ if (r.gene === gene) m.set(String(r.cell_id), Number(r.count)); }
-  window._facetCache[gene] = m;
+  window._facetCache[ck] = m;
   return m;
+}
+// The names of a store whose list is not in the descriptor: the key column of its per-name table.
+async function _facetStoreNames(datasetId, store){
+  if (store.names) return store.names;
+  if (!store.terms || !store.terms.href) return [];
+  const file = await asyncBufferFromUrl({ url: `${BASE_URL}/tiles2d/${datasetId}/${store.terms.href}` });
+  const col = store.terms.key || store.nameColumn;
+  const rows = await parquetReadObjects({ file, columns: [col] });
+  return rows.map(function(r){ return String(r[col]); });
 }
 // Locate the WIDE-layout facet asset (one float column per marker, keyed by cell_id). Selected by the
 // asset's `layout`, not by a facet name (a wide store has no per-row `facet`/`gene` discriminator column).
@@ -152,8 +143,8 @@ function _withFacetMarkers(out, cid){
 }
 // Surface facet data on HOVER. ONLY for cells of a facet dataset; non-facet datasets (CODEX/CosMx markers,
 // transcripts, …) and non-cell features pass through unchanged — their per-object data is inline in the tile.
-// LONG facets (Xenium): the selected gene's value is dereferenced inline (quick readout — never hundreds of
-// genes). WIDE facets (CODEX/CosMx markers): the whole per-cell marker vector is shown from the prefetched
+// LONG facets (Xenium): the selected name's value, from the store that colours the cells (the gene store or a
+// further one such as proteins), is dereferenced inline (quick readout — never hundreds of names). WIDE facets (CODEX/CosMx markers): the whole per-cell marker vector is shown from the prefetched
 // store (the markers are no longer in the tile). ?debug=1 also shows the full muDM Feature JSON with the
 // facets AS DEFERRED REFERENCES (instant — no whole-store load).
 function _withFacets(props){
@@ -164,13 +155,30 @@ function _withFacets(props){
   if (f.layout === 'wide'){
     _withFacetMarkers(out, cid);                      // WIDE: full per-cell marker vector from the prefetched store
   } else {
-    const g = window._exprGene;                       // LONG: only the selected gene's value (no gene dump)
-    if (g && window._facetMap){ const v = window._facetMap.get(cid); out[g + ' (facet)'] = (v == null ? 0 : v); }
+    const g = window._exprGene, st = window._exprStore;   // LONG: only the selected name's value (no dump)
+    if (g && window._facetMap){
+      const v = window._facetMap.get(cid);
+      if (st) out[hoverLabel(st, g)] = shownValue(v, st); else out[g + ' (facet)'] = (v == null ? 0 : v);
+    }
   }
   if (window._facetDebug){ out['muDM (debug)'] = JSON.stringify(_muDMFeatureJSON(props)); }
   return out;
 }
+let _geneFilterOverlayHandler = null;   // the gene dropdown's overlay listener of the dataset now shown
+// Numbers the overlay's loads, over all datasets: the values of a selection are shown only while its load is
+// the latest one (see latestOnly in FacetStores.mjs).
+const _exprLatest = latestOnly();
 function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
+  _exprLatest.next();   // a load of the previous dataset that is still in flight is dropped when it answers
+  // The store dropdowns belong to one dataset: drop the previous dataset's before anything else, also when
+  // this dataset has no facet store (the early return below), or they pile up in the panel on every switch.
+  const _panelEl = document.getElementById('layer-panel');
+  if (_panelEl) _panelEl.querySelectorAll('.facet-store-control').forEach(function(el){ el.remove(); });
+  // The same goes for the previous dataset's listener on the gene dropdown and for the store it selected.
+  const _gf = document.getElementById('gene-filter');
+  if (_geneFilterOverlayHandler && _gf) _gf.removeEventListener('change', _geneFilterOverlayHandler);
+  _geneFilterOverlayHandler = null;
+  window._exprStore = null;
   const facets = metadata.facets;
   const legacyInline = !facets && metadata.expression_lod && metadata.expression_lod.enabled;
   if (!facets && !legacyInline) return;
@@ -182,6 +190,11 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   // not markers, so wide datasets get a SEPARATE marker dropdown to drive the expression overlay (below);
   // #gene-filter keeps driving the cell-type coloring. LONG facets (Xenium): #gene-filter == the gene panel.
   const _isWide = !!(facets && facets.layout === 'wide');
+  // LONG stores come from the descriptor: the gene store follows #gene-filter, and every further long store
+  // (proteins today) gets a dropdown of its own below. window._exprStore is the store of window._exprGene.
+  const _stores = (_store && !_isWide) ? longStores(facets) : [];
+  const _geneStore = primaryStore(_stores);
+  const _further = furtherStores(_stores);
   const _hide = { fill:false, stroke:false, weight:0, fillOpacity:0, opacity:0, radius:0 };
   const _dim = { fill:true, fillColor:'#1a1a1a', fillOpacity:0.12, weight:0, stroke:false };
   if (window._geneMax == null) window._geneMax = 1;
@@ -220,41 +233,92 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
       getFeatureId: function(f){ return (f.properties && f.properties.cell_id != null) ? 'ce_' + f.properties.cell_id : null; } }
   );
 
-  // Fetch the selected gene's (cell_id->count) map BEFORE (re)rendering, so the overlay paints correct colors
-  // in a SINGLE pass. Fetching first is what kills the flicker: adding the layer and THEN redraw()ing tears
-  // every tile down and reloads it (a blank frame). 'All genes' needs no fetch (uses the inline total_counts).
-  async function _ensureData(){
-    if (window._exprGene){
-      if (_store){
-        // Wide layout (markers): read one marker column (or project the prefetched whole store) and join by
-        // cell_id. Long layout (Xenium genes): range-read facets/expression.parquet by the sorted `gene` column.
-        if (facets && facets.layout === 'wide'){
-          window._facetMap = await _facetWideMap(datasetId, facets, window._exprGene);
-        } else {
-          window._facetMap = await _facetGeneMap(datasetId, facets, window._exprGene);
-        }
-        let mx = 1; window._facetMap.forEach(function(v){ if (v > mx) mx = v; }); window._geneMax = mx;
+  // Read the values of the selection (window._exprGene in window._exprStore) BEFORE (re)rendering, so the
+  // overlay paints correct colours in a SINGLE pass: adding the layer and THEN redrawing tears every tile down
+  // and reloads it (a blank frame). 'All genes' needs no read (the inline total_counts colours the cells).
+  // The values are read into locals and become the shown ones only if this load is still the latest: a load
+  // started later (another name, another dataset) wins, however late this one answers. Resolves to
+  // whether its values are the shown ones.
+  async function _loadSelection(){
+    const number = _exprLatest.next();
+    const name = window._exprGene, st = window._exprStore;
+    let values = null, max = 1;
+    if (name && _store){
+      // Wide layout (markers): read one marker column (or project the prefetched whole store) and join by
+      // cell_id. Long layout: range-read the selected store by its sorted name column.
+      if (_isWide){
+        values = await _facetWideMap(datasetId, facets, name);
+        values.forEach(function(v){ if (v > max) max = v; });
+      } else if (st){
+        values = await _facetLongMap(datasetId, st, name);
+        max = rampMax(values.values(), st);
       } else {
-        window._geneMax = _geneMaxInline(window._exprGene);
+        values = new Map();
       }
     }
+    if (!_exprLatest.isLatest(number)) return false;
+    if (name && _store){ window._facetMap = values; window._geneMax = max; }
+    else if (name){ window._geneMax = _geneMaxInline(name); }
+    return true;
   }
-  // Gene change while the overlay is already on: fetch the new gene, THEN repaint once.
-  async function _recolor(){
-    if (!(window._cellExprGrid && map.hasLayer(window._cellExprGrid))) return;
-    await _ensureData();
-    if (window._cellExprGrid && map.hasLayer(window._cellExprGrid)) window._cellExprGrid.redraw();
+  // The one way the overlay gets onto the map or takes a new selection, for the tick and for every dropdown
+  // that colours the cells: read the selection, and if it is still the latest and the box is still ticked,
+  // add the layer, or repaint it once when it is already there.
+  let _cb = null;   // the Cell Expression tick box, made at the end of this function
+  const _grid = window._cellExprGrid;
+  async function _show(){
+    if (!_cb || !_cb.checked) return;
+    const shown = await _loadSelection();
+    if (!shown || !_cb.checked) return;
+    if (map.hasLayer(_grid)) _repaint(); else _grid.addTo(map);
+  }
+  // Reload the overlay's tiles so they take the new colours. Not Leaflet's redraw(): that takes the map zoom
+  // unrounded and ignores the layer's zoom range, so at a fractional zoom (the first, fitted view) it asked
+  // for tiles such as vectors/1.7/0/0.pbf and the overlay stayed empty until the next zoom. _resetView rounds
+  // the zoom and keeps to the range, as every ordinary view change does.
+  function _repaint(){
+    _grid._removeAllTiles();
+    _grid._resetView();
   }
   function _geneMaxInline(g){ let mx=1; if(!g) return mx;
     const vts=(window._cellExprGrid && window._cellExprGrid._vectorTiles)||{};
     for (const k in vts){ const fs=vts[k]._features||{}; for (const id in fs){ const p=fs[id].feature&&fs[id].feature.properties;
       if(p&&p.expression){ const v=_geneCountInline(p.expression,g); if(v>mx)mx=v; } } } return mx; }
 
-  const _gf = document.getElementById('gene-filter');
   // LONG facets only: cell coloring follows the gene filter (a selected gene -> that gene's per-cell count,
   // range-read from the store; nothing selected -> the inline total_counts). For WIDE facets the #gene-filter
   // is the CELL-TYPE selector — it must NOT touch window._exprGene (a dedicated marker dropdown does that).
-  if (!_isWide && _gf) _gf.addEventListener('change', function(){ window._exprGene = _gf.value || ''; _recolor(); });
+  // One listener only: the previous dataset's handler was removed at the top of this function.
+  if (!_isWide && _gf){
+    _geneFilterOverlayHandler = function(){
+      const store = window._exprStore, name = window._exprGene;
+      _useSource();   // no repaint while a further store colours the cells: the gene then only filters points
+      if (window._exprStore !== store || window._exprGene !== name) _show();
+    };
+    _gf.addEventListener('change', _geneFilterOverlayHandler);
+  }
+
+  // FURTHER long stores: one dropdown each, the pattern of the wide stores' marker dropdown. A further store
+  // colours the cells while its dropdown has a name selected; otherwise the gene dropdown does, as before. So
+  // the transcripts of one gene can be shown over cells coloured by a protein.
+  const _furtherSelects = [];
+  if (_panelEl) _further.forEach(function(st){
+    const div = document.createElement('div'); div.className = 'panel-divider facet-store-control'; _panelEl.appendChild(div);
+    const title = document.createElement('div'); title.className = 'panel-title facet-store-control';
+    title.textContent = st.label + ' (Cell Expression)'; _panelEl.appendChild(title);
+    const sel = document.createElement('select'); sel.className = 'facet-store-filter facet-store-control';
+    sel.dataset.store = st.name;
+    sel.innerHTML = '<option value="">Select ' + st.label.toLowerCase() + '…</option>';
+    _facetStoreNames(datasetId, st).then(function(names){
+      names.slice().sort().forEach(function(n){ const o = document.createElement('option'); o.value = n; o.textContent = n; sel.appendChild(o); });
+    }).catch(function(e){ console.warn('names of the ' + st.name + ' store could not be read', e); });
+    sel.addEventListener('change', function(){
+      if (sel.value) _furtherSelects.forEach(function(o){ if (o.sel !== sel) o.sel.value = ''; });
+      _useSource(); _show();
+    });
+    _panelEl.appendChild(sel);
+    _furtherSelects.push({ sel: sel, store: st });
+  });
 
   // WIDE facets: a DEDICATED marker dropdown (NOT the cell-type #gene-filter) drives the expression overlay.
   // Populated from the wide store's field names (== markers); on change the chosen marker becomes the active
@@ -265,45 +329,54 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
     const _names = Object.keys(facets.fields || {}).slice().sort();
     const _panel = document.getElementById('layer-panel');
     if (_names.length && _panel){
-      const _div = document.createElement('div'); _div.className = 'panel-divider'; _panel.appendChild(_div);
-      const _t = document.createElement('div'); _t.className = 'panel-title'; _t.textContent = 'Marker (Cell Expression)';
+      const _div = document.createElement('div'); _div.className = 'panel-divider facet-store-control'; _panel.appendChild(_div);
+      const _t = document.createElement('div'); _t.className = 'panel-title facet-store-control'; _t.textContent = 'Marker (Cell Expression)';
       _panel.appendChild(_t);
-      _mf = document.createElement('select'); _mf.id = 'marker-filter';
+      _mf = document.createElement('select'); _mf.id = 'marker-filter'; _mf.className = 'facet-store-control';
       _mf.innerHTML = '<option value="">Select marker…</option>';
       _names.forEach(function(n){ const o = document.createElement('option'); o.value = n; o.textContent = n; _mf.appendChild(o); });
-      const _markerFilterChange = function(){ window._exprGene = _mf.value || ''; _recolor(); };
+      const _markerFilterChange = function(){ _useSource(); _show(); };
       _mf.addEventListener('change', _markerFilterChange);
       _panel.appendChild(_mf);
     }
     if (facets.prefetch) _facetPrefetchAll(datasetId, facets);  // eager: hover is synchronous, store must be ready
   }
-  const _exprSource = function(){ return (_isWide ? (_mf && _mf.value) : (_gf && _gf.value)) || ''; };
+  // What colours the cells now: WIDE: the marker dropdown; LONG: a further store's dropdown with a selection,
+  // else the gene dropdown on the gene store (without a gene store it selects nothing here).
+  function _useSource(){
+    if (_isWide){ window._exprStore = null; window._exprGene = (_mf && _mf.value) || ''; return; }
+    const chosen = _furtherSelects.find(function(o){ return o.sel.value; });
+    if (chosen){ window._exprStore = chosen.store; window._exprGene = chosen.sel.value; return; }
+    window._exprStore = _geneStore;
+    window._exprGene = ((_store && !_geneStore) ? '' : (_gf && _gf.value)) || '';
+  }
 
   const _tc = document.getElementById('layer-toggles');
   if (!_tc) return;
   const _w = document.createElement('label'); _w.className = 'layer-toggle';
-  const _cb = document.createElement('input'); _cb.type = 'checkbox'; _cb.checked = false;
-  _cb.addEventListener('change', async function(){
+  _cb = document.createElement('input'); _cb.type = 'checkbox'; _cb.checked = false;
+  _cb.addEventListener('change', function(){
     if (_cb.checked) {
-      window._exprGene = _exprSource();                  // WIDE: the marker dropdown; LONG: the gene filter
-      await _ensureData();                               // fetch FIRST -> overlay renders once, correctly (no redraw flicker)
-      if (_cb.checked) window._cellExprGrid.addTo(map);  // re-check: user may have toggled off during the fetch
+      _useSource();                                      // WIDE: the marker dropdown; LONG: see _useSource
+      _show();
     } else {
-      map.removeLayer(window._cellExprGrid);
+      map.removeLayer(_grid);                            // a load still in flight keeps its values; _show adds nothing
     }
   });
   const _sw = document.createElement('span'); _sw.className = 'layer-swatch'; _sw.style.background = 'linear-gradient(90deg,#00007f,#0000ff,#00ffff,#00ff00,#ffff00,#ff0000,#7f0000)';
   _w.appendChild(_cb); _w.appendChild(_sw); _w.appendChild(document.createTextNode('Cell Expression'));
   _tc.appendChild(_w);
 }
-function _rasterOf(m){
-  if (m && m.raster) return m.raster;
-  const b = (m && m.bounds_um) || [0,0,1,1]; const upp = (m && m.um_per_px) || 1;
-  const sizeFromBounds = [Math.ceil((b[2]-b[0])/upp), Math.ceil((b[3]-b[1])/upp)];
+// Sizes and zooms come from the carrier drawn (`carrier`, by default the one on show): its single tile raster,
+// else its default channel. A dataset without a raster is sized by its bounds and vector layers.
+function _rasterOf(m, carrier = _carrier){
+  if (carrier !== 'store' && m && m.raster) return m.raster;
+  const sizeFromBounds = frameSizeFromBounds(m && m.bounds_um, m && m.um_per_px);
   let mz = 0; (((m && m.vectors && m.vectors.layers) || [])).forEach(function(l){ mz = Math.max(mz, l.max_zoom||0); });
-  // A z-stack or multichannel dataset carries `rasters` (no singular `raster`): its default asset (else the
-  // first) gives the native max zoom, size and tile size, so a raster-only stack is not sized by its vectors.
-  const rs = (m && m.rasters) || [];
+  // A z-stack or multichannel dataset carries `rasters` (no singular `raster`), a store its `store_rasters`: the
+  // default asset (else the first) gives the native max zoom, size and tile size, so a raster-only stack is
+  // not sized by its vectors.
+  const rs = channelsOf(m, carrier);
   const dflt = rs.find(function(r){ return r.is_default; }) || rs[0];
   if (dflt) {
     return {image_size_px: dflt.image_size_px || sizeFromBounds, max_zoom: (dflt.max_zoom != null ? dflt.max_zoom : mz),
@@ -324,9 +397,15 @@ import { LayerPanel } from "./LayerPanel.js";
 import { InfoPanel } from "./InfoPanel.js";
 import { PropertiesPanel } from "./PropertiesPanel.js";
 import { matchingIds } from "./FeatureGroup.js";
-import { loadDescriptor } from "./descriptor.js";
+import { activeCarrier, channelsOf, frameSizeFromBounds, loadDescriptor } from "./descriptor.js";
+import { ChunkCache, openStore } from "./ZarrStore.js";
+import { createZarrChannelLayer } from "./ZarrChannelLayer.js";
+import { displayWindow, windowRange } from "./ZarrImage.js";
+import { decompress } from "./vendor/fzstd.mjs";
 import { TileLoadCounter } from "./TileLoadCounter.mjs";
 import { SelectValueCache } from "./SelectValueCache.mjs";
+import { POINT_RADIUS, pointRadius, pointSize, startsHidden } from "./PointDensity.mjs";
+import { longStores, primaryStore, furtherStores, cacheKey, rampMax, shownValue, hoverLabel, rowSpan, latestOnly } from "./FacetStores.mjs";
 import { LoadingIndicator } from "./LoadingIndicator.js";
 
 let map;
@@ -460,14 +539,73 @@ function _installArchiveFetch() {
 }
 _installArchiveFetch();
 function _vectorTemplate(url) { return _isArchive(url) ? PMTILES_SCHEME + url + '/{z}/{x}/{y}' : url; }
-// --- Stack channels: every checked channel is its own tile layer in its own pane, tinted by an SVG colour
-// matrix and screen-blended over the others, so several channels read as one additive overlay.
+// --- Channels: every checked channel is its own layer (tiles, or an OME-Zarr store's canvases) in its own pane,
+// tinted by an SVG colour matrix and screen-blended over the others, so several channels read as one additive
+// overlay.
 const _TINTS = ['#ffffff', '#00ffff', '#ff00ff', '#ffff00', '#00ff00', '#ff0000', '#0000ff'];  // white, then the palette
-let _stack = null;          // { id, m } of the stack on show; null for a flat dataset
-let _chans = [];            // per raster asset of the stack: { on, tint (index into _TINTS), opacity 0-100, layer }
+let _carrier = null;        // the carrier on show: 'tiles' (tile pyramids), 'store' (an OME-Zarr store) or null
+// `?raster=tiles` or `?raster=store`: the carrier every dataset of the page load opens on when it lists it.
+const _rasterAsked = new URLSearchParams(location.search).get('raster');
+let _stack = null;          // { id, m } of the dataset whose channels are on show; null for a single image
+let _chans = [];            // per channel of the carrier on show: { on, color '#rrggbb', opacity 0-100, layer,
+                            //   asset (its descriptor entry), store (the opened store, store carrier only),
+                            //   window ([lo, hi] in stored units, store carrier only) }
 let _rasterOpts = null;     // loadDataset's raster layer options; every channel layer starts from them
-let _rasterHidden = false;  // the layer panel's raster toggle, for a stack
+let _rasterHidden = false;  // the layer panel's raster toggle, for the channel panes
+const _MAX_STORE_CHANNELS = 6;  // store channels on at once: the palette's six colours beyond white
 function _isStack(m) { return !!(m && m.depth && m.rasters); }
+// Channels mode: a layer and a row per channel, for a stack, for more than one channel in the carrier on show,
+// and for the store carrier whatever its channel count. A single tile image stays one plain layer.
+function _usesChannels(m) {
+    if (_carrier === 'store') return true;
+    return _carrier === 'tiles' && (_isStack(m) || channelsOf(m, 'tiles').length > 1);
+}
+// A colour of the descriptor or of the store ('rrggbb', '#' optional) as '#rrggbb'; null when it is none.
+function _hexColor(v) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(typeof v === 'string' ? v.trim() : '');
+    return m ? '#' + m[1].toLowerCase() : null;
+}
+// OME-Zarr stores: opened once per URL for the session; their decoded chunks share one cache on the page.
+function _rasterCacheMiB() {
+    const mib = Number(new URLSearchParams(location.search).get('rasterCache'));   // ?rasterCache=<MiB>
+    return Number.isFinite(mib) && mib > 0 ? mib : 256;
+}
+const _chunkCache = new ChunkCache(_rasterCacheMiB() * 1024 * 1024);
+const _stores = new Map();  // store URL -> Promise of the opened store; an opening that fails is forgotten
+// A store asset's `href` is relative to the dataset's folder, or a server path starting with '/'.
+function _storeUrl(id, href) {
+    return href.charAt(0) === '/' ? BASE_URL + href : `${BASE_URL}/tiles2d/${id}/${href}`;
+}
+function _storeFor(href) {
+    const url = _storeUrl(currentDatasetId, href);
+    let opened = _stores.get(url);
+    if (!opened) {
+        const m = metadata;
+        const asset = channelsOf(m, 'store').find(function (r) { return r.href === href; });
+        const slices = m.depth && m.depth.slice_count != null ? m.depth.slice_count : null;
+        opened = openStore(url, asset, slices, {
+            fetch: function (u, init) { return fetch(u, init); }, zstd: decompress, cache: _chunkCache,
+            log: function (line) { console.warn('OME-Zarr store ' + url + ': ' + line); },
+        });
+        _stores.set(url, opened);
+        opened.catch(function () { if (_stores.get(url) === opened) _stores.delete(url); });
+    }
+    return opened;
+}
+// A store channel's tile with a chunk that could not be read is painted with the fill value, and Leaflet fires
+// `tileerror` with the error (an aborted tile never gets there). Said once per store and raster build, in the
+// console and under the image toggle; the tile stays as painted and the carrier stays.
+const _chunkFailures = new Set();  // the store hrefs said so in the build on show; _buildRaster empties it
+function _sayChunkFailures(layer, href) {
+    const datasetId = currentDatasetId, build = _rasterBuilds;
+    layer.on('tileerror', function (e) {
+        if (build !== _rasterBuilds || _chunkFailures.has(href)) return;
+        _chunkFailures.add(href);
+        const first = (e.error && e.error.message) || String(e.error);
+        console.warn(`Dataset ${datasetId}: the OME-Zarr store ${href}: some chunks could not be read and are drawn as the fill value (first: ${first})`);
+        LayerPanel.rasterNote(`The OME-Zarr store ${href}: some chunks could not be read and are drawn as the fill value (first: ${first})`);
+    });
+}
 function _chPaneName(i) { return 'ch-' + i; }
 function _chPane(i) {
     const p = map.getPane(_chPaneName(i)) || map.createPane(_chPaneName(i));  // Leaflet keeps panes: reuse them
@@ -513,7 +651,7 @@ function _injectTints(n) {
     document.body.appendChild(svg);
 }
 function _applyTint(i) {
-    const hex = _TINTS[_chans[i].tint];
+    const hex = _chans[i].color;
     const rgb = [1, 3, 5].map(function (k) { return parseInt(hex.substr(k, 2), 16) / 255; });
     const f = document.getElementById('tint-' + i);
     // Grey in, colour out: the input's red (its grey value) scaled by the colour's r, g and b; alpha kept.
@@ -521,10 +659,32 @@ function _applyTint(i) {
     // White leaves grey as it is, so it gets no filter: a lone default channel renders exactly as before.
     map.getPane(_chPaneName(i)).style.filter = hex === '#ffffff' ? '' : 'url(#tint-' + i + ')';
 }
-function _chUrl(i, z) { return _rasterUrl(_stack.id, _stack.m, i, z); }
+// A channel layer's identity, which the slice step compares: a tile channel's URL template, or for a store
+// channel `<store>#c<channel>z<slice>`, the `_mudmUrl` ZarrChannelLayer gives its layers.
+function _chUrl(i, z) {
+    if (_carrier === 'store') {
+        const c = _chans[i];
+        return c.store.url + '#c' + c.asset.channel_index + 'z' + _chSlice(c, z);
+    }
+    return _rasterUrl(_stack.id, _stack.m, i, z);
+}
+// The slice a store channel draws: the one on show (or `z`), 0 for a store without a slice axis.
+function _chSlice(c, z) {
+    if (c.store.table.sliceAxis === null) return 0;
+    return z != null ? z : (window.__curZ || 0);
+}
 function _chNew(i) {
-    const l = _rasterLayerFor(_chUrl(i), L.extend({}, _rasterOpts,
-        { pane: _chPaneName(i), opacity: _chans[i].opacity / 100, className: 'ch-layer' }));
+    const c = _chans[i];
+    const opts = L.extend({}, _rasterOpts, { pane: _chPaneName(i), opacity: c.opacity / 100, className: 'ch-layer' });
+    let l;
+    if (_carrier === 'store') {
+        l = createZarrChannelLayer(c.store, {
+            channel: c.asset.channel_index, slice: _chSlice(c), options: opts, window: c.window,
+        });
+        _sayChunkFailures(l, c.asset.href);
+    } else {
+        l = _rasterLayerFor(_chUrl(i), opts);
+    }
     _wireTileCounting(l);
     return l;
 }
@@ -615,9 +775,10 @@ function _dropPrefetch() {
     _prefetched = [];
 }
 function _prefetch() {
+    if (_carrier === 'store') return;  // a store's neighbouring slices are not fetched ahead (three times the bytes)
     const want = [];
     const on = _chans.map(function (c, i) { return c.on ? i : -1; }).filter(function (i) { return i >= 0; });
-    if (_stack && on.length && on.length <= _PREFETCH_MAX_CHANNELS) {
+    if (_stack && _stack.m.depth && on.length && on.length <= _PREFETCH_MAX_CHANNELS) {
         const z = window.__curZ || 0, last = (_stack.m.depth.slice_count || 1) - 1;
         on.forEach(function (i) {
             for (let d = -_PREFETCH_SPAN; d <= _PREFETCH_SPAN; d++) {
@@ -644,20 +805,22 @@ function _prefetch() {
     _prefetched = kept;
 }
 // Dataset switch: nothing of the previous stack may stay. Leaflet cannot remove panes, so the channel panes
-// stay, emptied and with their styles cleared; the tint <svg> goes.
+// stay, emptied and with their styles cleared; the tint <svg> goes, and so does the control with the channel
+// rows (also while the next dataset's store is still opening).
 function _dropStack() {
     _dropPending();
     _dropPrefetch();
     _chans.forEach(function (c) { if (c.layer) map.removeLayer(c.layer); });
     _chans = []; _stack = null; _rasterHidden = false;
+    if (_zCtrl) { map.removeControl(_zCtrl); _zCtrl = null; }
     for (let i = 0, p; (p = map.getPane(_chPaneName(i))); i++) {
         p.style.filter = ''; p.style.mixBlendMode = ''; p.style.display = '';
     }
     const svg = document.getElementById('channel-tints');
     if (svg) svg.remove();
 }
-// LayerPanel keeps the object it is given and calls setOpacity(0 or 1) on it. A flat dataset has one raster
-// layer; for a stack the toggle hides or shows every channel pane, and each channel keeps its own opacity.
+// LayerPanel keeps the object it is given and calls setOpacity(0 or 1) on it. A single image has one raster
+// layer; with channels the toggle hides or shows every channel pane, and each channel keeps its own opacity.
 const _rasterHandle = {
     setOpacity(o) {
         if (rasterLayer) rasterLayer.setOpacity(o);
@@ -666,13 +829,17 @@ const _rasterHandle = {
     },
 };
 let _zCtrl = null;   // the current dataset's Z/channel control (one at a time; replaced on every switch)
-function _init25DControls(m, map, id) {
-    window._map = map;                          // debug / Playwright hook (all datasets)
-    // Drop the previous dataset's control first, also when the new dataset is not a stack: otherwise a
-    // second slider appears, and listeners looked up by id attach to the first one. Removing the control
-    // removes its elements and their listeners, so the old closure can no longer drive the current layers.
-    if (_zCtrl) { map.removeControl(_zCtrl); _zCtrl = null; }
-    if (!_isStack(m)) return;                   // no-op for normal single-plane 2D datasets
+// Point a vector grid at a new address. Leaflet's setUrl redraws at the map's unrounded zoom and ignores the
+// layer's zoom range (a fractional first view then asked for tiles such as vectors/z001/2.85/0/0.pbf), so set
+// the address alone and rebuild the tiles by _resetView, which rounds the zoom and keeps to the range.
+function _setVectorUrl(layer, url) {
+    layer.setUrl(url, true);
+    if (layer._map) { layer._removeAllTiles(); layer._resetView(); }
+}
+// A stack opens framed at an integer zoom on its middle slice. Set once per dataset, before its raster is
+// built: a carrier switch rebuilds the raster and keeps both.
+function _initStackView(m, map, id) {
+    if (!m.depth || !_usesChannels(m)) return;  // no-op for normal single-plane 2D datasets
     // Small-image edge case: _clamp_min_zoom_to_data can leave minZoom > maxZoom (a small image's fit
     // zoom exceeds the raster native max) → blank map. Give overzoom headroom so tiles render + zoom-in works.
     // Small-image fix: _clamp_min_zoom_to_data leaves the map at a fractional fit-zoom (e.g. 2.15) that
@@ -694,13 +861,46 @@ function _init25DControls(m, map, id) {
     map.setMaxZoom(_dmax);                       // allow zoom-IN to the finest available tiles
     map.setZoom(Math.min(_nat, _dmax));          // start framed at the fit (never past the data max)
     window.__curZ = Math.floor((m.depth.slice_count || 1) / 2); // start mid-stack (dense tissue)
-    // The default channel (the nuclear 405 one when present, else the first) starts checked and white, so the
-    // stack opens as it did with one grey channel; the other channels take the palette in order.
-    var nuc = m.rasters.findIndex(function (r) { return String(r.id) === '405'; });
-    var first = nuc >= 0 ? nuc : 0, rank = 0;
+    // setupVectorLayer built the grid before the mid-stack slice was chosen; it shows nothing yet, so
+    // pointing it at the slice costs no flicker here. The channel layers are created at that slice directly.
+    if (vectorGridLayer && vectorGridLayer.setUrl) _setVectorUrl(vectorGridLayer, _vectorTemplate(_vectorUrl(id, m)));
+}
+// The channels that open. A store: its `is_default` channels, at most six, else its first. Tiles: the default
+// channel, else the first; a stack keeps its rule, the nuclear 405 channel when present, else the first.
+function _startChannels(m, rs) {
+    if (_carrier === 'store') {
+        const dflt = rs.map(function (r, i) { return r.is_default ? i : -1; }).filter(function (i) { return i >= 0; });
+        return dflt.length ? dflt.slice(0, _MAX_STORE_CHANNELS) : [0];
+    }
+    if (_isStack(m)) {
+        const nuc = rs.findIndex(function (r) { return String(r.id) === '405'; });
+        return [nuc >= 0 ? nuc : 0];
+    }
+    const d = rs.findIndex(function (r) { return r.is_default; });
+    return [d >= 0 ? d : 0];
+}
+// The channel rows and their layers, for a dataset in channels mode (_usesChannels): every channel of the
+// carrier on show gets a layer in its own pane, tinted and screen-blended; `stores` holds the opened stores by
+// href for the store carrier. The slice slider comes only with a slice axis.
+function _init25DControls(m, map, id, stores) {
+    window._map = map;                          // debug / Playwright hook (all datasets)
+    // Drop the previous dataset's control first, also when the new dataset is not a stack: otherwise a
+    // second slider appears, and listeners looked up by id attach to the first one. Removing the control
+    // removes its elements and their listeners, so the old closure can no longer drive the current layers.
+    if (_zCtrl) { map.removeControl(_zCtrl); _zCtrl = null; }
+    if (!_usesChannels(m)) return;              // one image, or none: no channel rows
+    var rs = channelsOf(m, _carrier);
+    var starts = _startChannels(m, rs), rank = 0;
+    // Colours: the asset's, else the store's omero colour, else white for the first channel that opens (so a
+    // stack opens as it did with one grey channel) and the palette in order for the others.
     _stack = { id: id, m: m };
-    _chans = m.rasters.map(function (r, i) {
-        return { on: i === first, tint: i === first ? 0 : 1 + (rank++ % (_TINTS.length - 1)), opacity: 100, layer: null };
+    _chans = rs.map(function (r, i) {
+        var store = _carrier === 'store' ? stores.get(r.href) : null;
+        var omero = store && store.omero ? store.omero[r.channel_index] : null;
+        var color = _hexColor(r.color) || _hexColor(omero && omero.color);
+        if (!color) color = i === starts[0] ? _TINTS[0] : _TINTS[1 + (rank++ % (_TINTS.length - 1))];
+        return { on: starts.indexOf(i) >= 0, color: color, opacity: 100, layer: null, asset: r, store: store,
+                 window: store ? displayWindow({ 'mudm:window': r.window }, omero, store.table.dtype) : null };
     });
     _injectTints(_chans.length);
     _chans.forEach(function (c, i) { _chPane(i); _applyTint(i); });
@@ -709,33 +909,50 @@ function _init25DControls(m, map, id) {
         // must still never point the current layers at this dataset's tiles.
         if (id !== currentDatasetId) return;
         _swapStack();
-        if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorTemplate(_vectorUrl(id, m)));
-        if (window._cellExprGrid && window._cellExprGrid.setUrl) window._cellExprGrid.setUrl(_vectorTemplate(_vectorUrl(id, m)));
+        if (vectorGridLayer && vectorGridLayer.setUrl) _setVectorUrl(vectorGridLayer, _vectorTemplate(_vectorUrl(id, m)));
+        if (window._cellExprGrid && window._cellExprGrid.setUrl) _setVectorUrl(window._cellExprGrid, _vectorTemplate(_vectorUrl(id, m)));
     };
     var ctrl = L.control({ position: 'topleft' });   // topleft (under zoom); bottomleft is the InfoPanel
     ctrl.onAdd = function () {
         var d = L.DomUtil.create('div', 'zslice-ctrl');
         d.style.cssText = 'background:rgba(0,0,0,0.65);color:#fff;padding:6px 8px;border-radius:4px;font:12px sans-serif;';
-        d.innerHTML = 'Z <input id="z-sl" type="range" min="0" max="' + ((m.depth.slice_count || 1) - 1) +
-            '" value="' + window.__curZ + '" style="vertical-align:middle"> <span id="z-lab">' + window.__curZ + '</span>';
-        _chans.forEach(function (c, i) { d.appendChild(_chRow(m.rasters[i], i)); });
+        if (m.depth) {   // the slice slider: only with a slice axis
+            d.innerHTML = 'Z <input id="z-sl" type="range" min="0" max="' + ((m.depth.slice_count || 1) - 1) +
+                '" value="' + window.__curZ + '" style="vertical-align:middle"> <span id="z-lab">' + window.__curZ + '</span>';
+        }
+        var limit = L.DomUtil.create('div', 'ch-limit', d);   // says why a seventh store channel was refused
+        limit.hidden = true;
+        var rows = L.DomUtil.create('div', 'ch-rows', d);     // scrolls beyond twelve rows (style.css)
+        _chans.forEach(function (c, i) { _chWin(i, rows.appendChild(_chRow(rs[i], i))); });
         L.DomEvent.disableClickPropagation(d);
+        L.DomEvent.disableScrollPropagation(rows);            // the wheel scrolls the rows, not the map
         // Bind to this control's own elements, not document.getElementById: the ids are the same for every
         // dataset, and a lookup by id would find whichever control came first.
-        d.querySelector('#z-sl').addEventListener('input', function (e) {
-            window.__curZ = +e.target.value; d.querySelector('#z-lab').textContent = e.target.value; refresh();
-        });
+        if (m.depth) {
+            d.querySelector('#z-sl').addEventListener('input', function (e) {
+                window.__curZ = +e.target.value; d.querySelector('#z-lab').textContent = e.target.value; refresh();
+            });
+        }
         return d;
     };
     ctrl.addTo(map);
     _zCtrl = ctrl;
-    // setupVectorLayer built the grid before the mid-stack slice was chosen; it shows nothing yet, so setUrl
-    // costs no flicker here. The default channel's layer is created at that slice directly.
-    if (vectorGridLayer && vectorGridLayer.setUrl) vectorGridLayer.setUrl(_vectorTemplate(_vectorUrl(id, m)));
-    _chShow(first);
+    starts.forEach(function (i) { _chShow(i); });
 }
-// Cursor readout (bottom right): column and row at full resolution, millimetres and, for a stack, the slice.
-// Display only. One at a time; the handler goes with the control so it never reads another dataset's scale.
+// A refused seventh store channel: the control says why for three seconds.
+let _chLimitTimer = null;
+function _chLimit(row) {
+    var box = row.closest('.zslice-ctrl');
+    var limit = box && box.querySelector('.ch-limit');
+    if (!limit) return;
+    limit.textContent = 'At most six channels at once.';
+    limit.hidden = false;
+    clearTimeout(_chLimitTimer);
+    _chLimitTimer = setTimeout(function () { limit.hidden = true; }, 3000);
+}
+// Cursor readout (bottom right): column and row at full resolution, millimetres, with the store carrier the stored
+// value of each channel that is on and, for a stack, the slice. Display only. One at a time; the handler goes with
+// the control so it never reads another dataset's scale.
 let _readoutCtrl = null;
 let _readoutHandler = null;
 function _setupReadout(m, map, rasterMaxZoom, umPerPx) {
@@ -757,11 +974,19 @@ function _setupReadout(m, map, rasterMaxZoom, umPerPx) {
         var p = map.project(e.latlng, rasterMaxZoom);
         var t = Math.floor(p.x) + ', ' + Math.floor(p.y) + ' px \u00b7 ' +
             (p.x * umPerPx / 1000).toFixed(2) + ', ' + (p.y * umPerPx / 1000).toFixed(2) + ' mm';
+        // From memory only, at the level on show (`~`: a coarser level's mean); a chunk not in memory is left out.
+        if (_carrier === 'store') _chans.forEach(function (c, i) {
+            var v = c.on && c.layer ? c.layer.valueAt(p.x, p.y, map.getZoom()) : null;
+            if (v) t += ' \u00b7 ' + (c.asset.name != null ? c.asset.name : i) + ' ' + (v.exact ? '' : '~') +
+                _storedText(v.value, c.store.table.dtype);
+        });
         if (stack) t += ' \u00b7 slice ' + window.__curZ;
         box.textContent = t;
     };
     map.on('mousemove', _readoutHandler);
 }
+// A stored value as shown: an integer as it is, a float with four significant digits.
+function _storedText(v, dtype) { return dtype === 'float32' ? v.toPrecision(4) : String(v); }
 // One control row per channel: checkbox, colour swatch (click to cycle the colours), name and opacity slider.
 function _chRow(r, i) {
     var c = _chans[i];
@@ -774,7 +999,7 @@ function _chRow(r, i) {
     var sw = L.DomUtil.create('span', 'ch-swatch', row);
     sw.title = 'Click to change the colour';
     sw.style.cssText = 'display:inline-block;width:12px;height:12px;border-radius:2px;cursor:pointer;' +
-        'border:1px solid rgba(255,255,255,0.6);background:' + _TINTS[c.tint];
+        'border:1px solid rgba(255,255,255,0.6);background:' + c.color;
     var name = L.DomUtil.create('span', 'ch-name', row);
     name.textContent = r.name != null ? r.name : String(i);  // descriptor text: never as HTML
     // An asset's optional `description` (a per-channel detail) is the row's tooltip and, cut to about 40
@@ -790,13 +1015,69 @@ function _chRow(r, i) {
     var op = L.DomUtil.create('input', 'ch-op', row);
     op.type = 'range'; op.min = '0'; op.max = '100'; op.value = String(c.opacity); op.title = 'Opacity';
     op.style.width = '70px';
-    on.addEventListener('change', function () { if (!live()) return; if (on.checked) _chShow(i); else _chHide(i); });
-    sw.addEventListener('click', function () {
+    on.addEventListener('change', function () {
         if (!live()) return;
-        c.tint = (c.tint + 1) % _TINTS.length; sw.style.background = _TINTS[c.tint]; _applyTint(i);
+        // At most six store channels on at once: a seventh springs back, and the control says why.
+        if (on.checked && _carrier === 'store' &&
+            _chans.filter(function (o) { return o.on; }).length >= _MAX_STORE_CHANNELS) {
+            on.checked = false;
+            _chLimit(row);
+            return;
+        }
+        if (on.checked) _chShow(i); else _chHide(i);
+        _chWin(i, row);
+    });
+    sw.addEventListener('click', function () {   // the next colour of the palette (white after a colour of its own)
+        if (!live()) return;
+        c.color = _TINTS[(_TINTS.indexOf(c.color) + 1) % _TINTS.length]; sw.style.background = c.color; _applyTint(i);
     });
     op.addEventListener('input', function () { if (live()) _chOpacity(i, +op.value); });
     return row;
+}
+// The window row under a store channel that is on: two sliders over the store's range, the window's two ends, and
+// `auto`, back to the starting window. A drag repaints the tiles on show from the chunks they hold. Rebuilt or
+// removed at every check and uncheck, from the channel's window; a tile channel has none.
+function _chWin(i, row) {
+    var c = _chans[i], old = row.nextElementSibling;
+    if (old && old.classList.contains('ch-window')) old.remove();
+    if (_carrier !== 'store' || !c.on) return;
+    var dtype = c.store.table.dtype, omero = (c.store.omero || [])[c.asset.channel_index];
+    var start = displayWindow({ 'mudm:window': c.asset.window }, omero, dtype), r = windowRange(omero, dtype);
+    var range = [Math.min(r[0], start[0]), Math.max(r[1], start[1])];  // a foreign store's window may lie outside
+    var step = dtype === 'float32' ? (range[1] - range[0]) / 1000 || 1 : 1;
+    var win = L.DomUtil.create('div', 'ch-window');
+    row.after(win);
+    var lo = L.DomUtil.create('input', 'ch-win', win), hi = L.DomUtil.create('input', 'ch-win', win);
+    var shown = L.DomUtil.create('span', 'ch-win-val', win);
+    var auto = L.DomUtil.create('button', 'ch-auto', win);
+    auto.type = 'button'; auto.textContent = 'auto'; auto.title = 'Back to the starting window';
+    var show = function (w) {
+        lo.value = String(w[0]); hi.value = String(w[1]);
+        shown.textContent = _windowText(w[0], dtype) + ' \u2013 ' + _windowText(w[1], dtype);
+    };
+    var set = function (w) {
+        if (_chans[i] !== c) return;  // a removed control's row must not drive a later stack
+        c.window = w; show(w);
+        [c.layer, _pending && _pending.layers.get(i)].forEach(function (l) { if (l) l.setWindow(w); });
+    };
+    [lo, hi].forEach(function (s, k) {
+        s.type = 'range'; s.min = String(range[0]); s.max = String(range[1]); s.step = String(step);
+        s.title = k ? 'Window high' : 'Window low';
+        s.addEventListener('input', function () { set(_windowKept(+lo.value, +hi.value, k, range, step)); });
+    });
+    auto.addEventListener('click', function () { set(start); });
+    show(c.window);
+}
+// A window end as shown (the window applied keeps its exact value): for an integer type rounded to the nearest
+// integer, since a measured window need not be whole; a float with four significant digits.
+function _windowText(v, dtype) { return dtype === 'float32' ? v.toPrecision(4) : String(Math.round(v)); }
+// The window after one slider moved (`moved`: 0 the low end, 1 the high end): the moved end stops a step short of
+// the other, and pushes it where the range leaves no room, so `lo` stays at least a step below `hi`.
+function _windowKept(lo, hi, moved, range, step) {
+    if (hi - lo >= step) return [lo, hi];
+    if (moved === 0) { lo = Math.max(range[0], hi - step); return [lo, Math.max(hi, lo + step)]; }
+    hi = Math.min(range[1], lo + step);
+    return [Math.min(lo, hi - step), hi];
 }
 
 
@@ -829,6 +1110,21 @@ async function loadDatasets() {
     }
 }
 
+// The radius of every point layer's points, set by the layer panel's slider (PointDensity.mjs). Kept for the
+// page, so it survives a dataset switch.
+let _pointRadius = POINT_RADIUS.initial;
+function _pointSize(weight) { return pointSize(_pointRadius, weight); }
+
+// A restyled point is cleared only inside its new outline, so a jump to a much smaller size would leave a rim of
+// the old circles. Dropping a tile's partial repaint area makes its pending repaint clear and draw the whole tile.
+function _repaintTilesWhole() {
+    const tiles = vectorGridLayer && vectorGridLayer._vectorTiles;
+    if (!tiles) return;
+    for (const key in tiles) {
+        if (tiles[key] && tiles[key]._redrawRequest) tiles[key]._redrawBounds = null;
+    }
+}
+
 async function loadDataset(datasetId) {
     if (datasetId === currentDatasetId) return;  // ignore duplicate re-selects (deep-link shim's 'change')
     currentDatasetId = datasetId;
@@ -842,6 +1138,7 @@ async function loadDataset(datasetId) {
     // the layers never show a dataset that is no longer selected; the latest load does the work.
     if (load !== datasetLoad) return;
     metadata = vm.meta;
+    _carrier = activeCarrier(metadata, _rasterAsked);  // `?raster=` if listed, else the first listed, or none
     if (metadata.properties) PropertiesPanel.show(metadata.properties);
 
     if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
@@ -876,6 +1173,14 @@ async function loadDataset(datasetId) {
     const [imgW, imgH] = _rasterOf(metadata).image_size_px;
     const rasterMaxZoom = _rasterOf(metadata).max_zoom;
 
+    // A very dense point layer starts unticked (PointDensity.mjs): the style rule and the layer panel
+    // both read this set, so it is filled before the grid and the panel are made.
+    for (const layerDef of ((metadata.vectors && metadata.vectors.layers) || [])) {
+        if (startsHidden(layerDef, { image_size_px: [imgW, imgH], max_zoom: rasterMaxZoom })) {
+            hiddenLayers.add(layerDef.id);
+        }
+    }
+
     const southWest = map.unproject([0, imgH], rasterMaxZoom);
     const northEast = map.unproject([imgW, 0], rasterMaxZoom);
     const imageBounds = L.latLngBounds(southWest, northEast);
@@ -901,34 +1206,106 @@ async function loadDataset(datasetId) {
         noWrap: true,
         bounds: imageBounds,
     };
-    // A stack gets one layer per checked channel from _init25DControls, once its zoom and slice are set.
-    if (!_isStack(metadata)) {
-        rasterLayer = _rasterLayerFor(_rasterUrl(datasetId, metadata), _rasterOpts);
-        _wireTileCounting(rasterLayer);
-        rasterLayer.addTo(map);
-    }
+    // The raster layers themselves come from _buildRaster, once the view, the vector layers and (for a stack)
+    // the zoom and the slice are set.
 
-    map.fitBounds(dataBounds);
-    // muDM-min-zoom: frame the tissue at the fractional data-fit zoom + floor minZoom there, so
-    // zoom-out can't reveal the empty black margin of the square tile world around the slide.
-    // Compute the fractional fit by briefly disabling zoomSnap, then RESTORE it (integer zoom
-    // interaction — leaving zoomSnap:0 on would thrash/flicker the canvas expression overlay).
-    const _zs = map.options.zoomSnap; map.options.zoomSnap = 0;
-    const _fitZoom = map.getBoundsZoom(dataBounds); map.options.zoomSnap = _zs;
-    if (isFinite(_fitZoom)) { map.setMinZoom(_fitZoom); map.setZoom(_fitZoom); }
-    map.setMaxBounds(dataBounds.pad(0.2));
-    map.setMaxZoom(mapMaxZoom);  // muDM-cap-maxzoom: block zoom past available tiles (plus over-zoom when raster-only)
+    _firstView(dataBounds, mapMaxZoom);
 
     if (rasterOnly) {
         vectorGridLayer = null;  // no vector tiles to fetch; LayerPanel hides the feature filter without a grid
     } else {
         setupVectorLayer(datasetId, imageBounds, vectorMaxZoom);
     }
-    LayerPanel.init(metadata, _rasterHandle, vectorGridLayer, hiddenLayers, datasetId);
-    _init25DControls(metadata, map, datasetId);
+    LayerPanel.init(metadata, _carrier ? _rasterHandle : null, vectorGridLayer, hiddenLayers, datasetId, {
+        min: POINT_RADIUS.min, max: POINT_RADIUS.max, step: POINT_RADIUS.step, value: _pointRadius,
+        // Loaded tiles are restyled in place: no tile is requested again.
+        onChange(value) {
+            _pointRadius = pointRadius(value);
+            if (vectorGridLayer && vectorGridLayer.restyleAll) {
+                vectorGridLayer.restyleAll();
+                _repaintTilesWhole();
+            }
+            return _pointRadius;
+        },
+    });
+    // Two carriers listed: the `Pixels:` switch. A click on the panel of an earlier load does nothing.
+    LayerPanel.carrierSwitch(metadata.raster_carriers, _carrier, function (kind) {
+        if (load === datasetLoad) _setCarrier(kind);
+    });
+    _initStackView(metadata, map, datasetId);
+    _buildRaster(datasetId);  // at once for tiles; a store is opened first, and the rest does not wait for it
     _setupReadout(metadata, map, rasterMaxZoom, umPerPx);
     _setupCellExpressionLayer(datasetId, imageBounds, vectorMaxZoom);  // facet-store join overlay + toggle
     _updateZoomUI();  // initialize the zoom readout + per-layer badges for the freshly-built panel
+}
+
+// The raster of the carrier on show: one plain layer for a single tile image, else the channel rows and a
+// layer per channel that is on. A store is opened first (once per page); one that cannot be drawn is said so
+// in the console and the layer panel, and gives way to the tiles when the dataset lists them, else the dataset
+// shows no image. The view, the slice and the vector layers are not touched: a carrier switch calls this again.
+// It is started without `await`, so nothing may escape it: anything else that throws is one console line.
+let _rasterBuilds = 0;  // numbers the builds: a store that opens after a later build or dataset load is dropped
+async function _buildRaster(datasetId) {
+    const load = datasetLoad, build = ++_rasterBuilds, m = metadata;
+    _chunkFailures.clear();  // the chunks that fail in this build are said again
+    try {
+        let stores = null;
+        if (_carrier === 'store') {
+            const hrefs = Array.from(new Set(channelsOf(m, 'store').map(function (r) { return r.href; })));
+            // A promise per store, so a throw while opening one (an asset without `href`) fails that store only.
+            const opened = await Promise.allSettled(hrefs.map(function (href) {
+                return new Promise(function (resolve) { resolve(_storeFor(href)); });
+            }));
+            if (load !== datasetLoad || build !== _rasterBuilds) return;
+            stores = new Map();
+            opened.forEach(function (o, k) {
+                if (o.status === 'fulfilled') { stores.set(hrefs[k], o.value); return; }
+                const message = (o.reason && o.reason.message) || String(o.reason);
+                console.warn(`Dataset ${datasetId}: the OME-Zarr store ${hrefs[k]} cannot be drawn: ${message}`);
+                LayerPanel.rasterNote(`The OME-Zarr store ${hrefs[k]} cannot be drawn: ${message}`);
+            });
+            if (stores.size < hrefs.length) {
+                stores = null;
+                _carrier = activeCarrier(m, 'tiles') === 'tiles' ? 'tiles' : null;
+                LayerPanel.markCarrier(_carrier);  // the switch, if any, shows the carrier drawn
+            }
+        }
+        if (_carrier) {
+            // The raster options follow the carrier drawn: its default channel's size, native zoom and tile size.
+            const r = _rasterOf(m, _carrier);
+            _rasterOpts = L.extend({}, _rasterOpts, {
+                maxNativeZoom: r.max_zoom, tileSize: r.tile_size || 256,
+                bounds: L.latLngBounds(map.unproject([0, r.image_size_px[1]], r.max_zoom),
+                                       map.unproject([r.image_size_px[0], 0], r.max_zoom)),
+            });
+        }
+        _init25DControls(m, map, datasetId, stores);  // the channel rows and their layers, in channels mode
+        if (!_usesChannels(m) && _carrier === 'tiles') {
+            // A single tile image: one plain layer, kept under the vector layers that are already on the map, and
+            // hidden when a carrier switch finds the image toggle off.
+            rasterLayer = _rasterLayerFor(_rasterUrl(datasetId, m),
+                                          L.extend({}, _rasterOpts, { zIndex: 0, opacity: _rasterHidden ? 0 : 1 }));
+            _wireTileCounting(rasterLayer);
+            rasterLayer.addTo(map);
+        }
+    } catch (e) {
+        if (load !== datasetLoad || build !== _rasterBuilds) return;  // a later build or dataset owns the view
+        console.error(`Dataset ${datasetId}: the image could not be built:`, e);
+    }
+}
+// The layer panel's `Pixels:` switch: the raster of the other carrier, built in place. The view, the slice, the
+// vector layers, the facet overlay and the layer toggles stay; the channel rows and windows start afresh.
+function _setCarrier(kind) {
+    if (!metadata || kind === _carrier || activeCarrier(metadata, kind) !== kind) return;
+    const gone = _chans.map(function (c) { return c.layer; }).concat([rasterLayer]).filter(Boolean);
+    const hidden = _rasterHidden;
+    _dropStack();  // the channel layers and rows, and the slice step in flight
+    if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
+    gone.forEach(_releaseLoading);  // removed mid-load they never fire `load`: the loading pill must not wait for them
+    _rasterHidden = hidden;  // the image toggle keeps its state
+    _carrier = kind;
+    LayerPanel.markCarrier(kind);
+    _buildRaster(currentDatasetId);  // started as loadDataset starts it
 }
 
 // Reflect the current tile zoom in the layer panel: a "Zoom z / max" readout plus per-layer presence
@@ -999,12 +1376,11 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
                     }
                 }
                 const color = geneColorMap[properties.gene_name] || geneColorMap._default;
-                return {
-                    radius: 5, weight: 1,
+                return Object.assign({
                     color: color, fillColor: color,
                     fillOpacity: 0.7, fill: true,
                     interactive: true,
-                };
+                }, _pointSize(1));
             }
             if (geneColorMap) {
                 const _muDMcat = properties.cell_type || properties.cluster || properties.class || properties.category || properties.gene_name;
@@ -1013,7 +1389,8 @@ function setupVectorLayer(datasetId, imageBounds, maxZoom) {
                         return { opacity: 0, fillOpacity: 0, radius: 0, weight: 0 };
                     }
                     const _c = geneColorMap[_muDMcat];
-                    return { color: _c, fillColor: _c, weight: 1, fillOpacity: 0.45, fill: true, radius: 4, interactive: true };
+                    // The radius matters to points only; a polygon keeps its 1 px outline.
+                    return Object.assign({ color: _c, fillColor: _c, fillOpacity: 0.45, fill: true, interactive: true }, _pointSize(1));
                 }
             }
             return getLayerStyle(layerDef);
@@ -1148,15 +1525,53 @@ function getLayerStyle(layerDef) {
     // Points: interactive: true is REQUIRED here — VectorGrid's PointSymbolizer
     // skips L.CircleMarker's constructor, so options.interactive is unset unless
     // we include it in the style. Without it, Canvas hit detection ignores points.
-    return {
-        radius: 5,
-        weight: 2,
+    return Object.assign({
         color: layerDef.color,
         fillColor: layerDef.color,
         fillOpacity: 0.7,
         fill: true,
         interactive: true,
-    };
+    }, _pointSize(2));
+}
+
+// The first view of a dataset, set in one step: the data fitted and centred, zoom-out floored at the fit
+// (muDM-min-zoom: it cannot reveal the empty margin of the square tile world), panning bound to the data and
+// a margin, and the zoom capped at the available tiles, plus over-zoom when raster-only (muDM-cap-maxzoom).
+// The order matters. The previous dataset's bounds and lowest zoom go first: a fit computed under them is
+// clamped to the old floor. Nothing animates: a call that runs while an animation is under way ends on the
+// animation's target, and the tiles are then placed for one view and the map shows another. zoomSnap is off
+// throughout, so the fit keeps its fraction in the view as well, and is restored for the user's zooming (left
+// off, integer zoom steps are lost and the canvas expression overlay flickers).
+// Not map.stop(): from a fractional zoom (the fitted view) it snaps the zoom with an animation of its own.
+let _firstViews = 0;  // numbers the calls: a view waiting for a zoom animation gives way to a later one
+function _firstView(dataBounds, mapMaxZoom) {
+    const call = ++_firstViews;
+    map.setMaxBounds(null);
+    map.setMinZoom(0);
+    // Into the new zoom range without animation first: setMaxZoom zooms a map that is above it, animated.
+    if (map.getZoom() > mapMaxZoom) map.setView(map.getCenter(), mapMaxZoom, { animate: false });
+    map.setMaxZoom(mapMaxZoom);
+    const snap = map.options.zoomSnap;
+    map.options.zoomSnap = 0;
+    try {
+        const fit = map.getBoundsZoom(dataBounds);
+        if (isFinite(fit)) {
+            map.setView(dataBounds.getCenter(), fit, { animate: false });
+            if (map.getZoom() !== fit) {
+                // A zoom animation was under way (the user's wheel, a double click) and the map ignores a new
+                // view until it ends: set this one then.
+                map.once("zoomend", function () { if (call === _firstViews) _firstView(dataBounds, mapMaxZoom); });
+                return;
+            }
+            map.setMinZoom(fit);
+        } else {
+            map.fitBounds(dataBounds, { animate: false });
+        }
+        map.panInsideBounds(dataBounds.pad(0.2), { animate: false });
+        map.setMaxBounds(dataBounds.pad(0.2));
+    } finally {
+        map.options.zoomSnap = snap;
+    }
 }
 
 function initMap() {
