@@ -156,7 +156,8 @@ function _withFacets(props){
     _withFacetMarkers(out, cid);                      // WIDE: full per-cell marker vector from the prefetched store
   } else {
     const g = window._exprGene, st = window._exprStore;   // LONG: only the selected name's value (no dump)
-    if (g && window._facetMap){
+    // Only from values loaded for this very selection: none while it loads, after a failed load or a switch.
+    if (g && sameSelection(window._facetMapOf, currentDatasetId, st, g)){
       const v = window._facetMap.get(cid);
       if (st) out[hoverLabel(st, g)] = shownValue(v, st); else out[g + ' (facet)'] = (v == null ? 0 : v);
     }
@@ -168,6 +169,12 @@ let _geneFilterOverlayHandler = null;   // the gene dropdown's overlay listener 
 // Numbers the overlay's loads, over all datasets: the values of a selection are shown only while its load is
 // the latest one (see latestOnly in FacetStores.mjs).
 const _exprLatest = latestOnly();
+// Called by loadDataset before the view changes: the previous overlay left on the map would answer that change
+// with tile requests for the previous dataset. The setup below still clears the handle, which stays until then.
+function _dropExpressionOverlay(){
+  _exprLatest.next();
+  if (window._cellExprGrid) map.removeLayer(window._cellExprGrid);
+}
 function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   _exprLatest.next();   // a load of the previous dataset that is still in flight is dropped when it answers
   // The store dropdowns belong to one dataset: drop the previous dataset's before anything else, also when
@@ -179,6 +186,10 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   if (_geneFilterOverlayHandler && _gf) _gf.removeEventListener('change', _geneFilterOverlayHandler);
   _geneFilterOverlayHandler = null;
   window._exprStore = null;
+  // And the previous dataset's overlay: left on the map it goes on asking for that dataset's tiles, and a stack's
+  // slice step (_init25DControls) must find no handle on it when this dataset gets no overlay.
+  if (window._cellExprGrid) map.removeLayer(window._cellExprGrid);
+  window._cellExprGrid = null;
   const facets = metadata.facets;
   const legacyInline = !facets && metadata.expression_lod && metadata.expression_lod.enabled;
   if (!facets && !legacyInline) return;
@@ -237,8 +248,9 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   // overlay paints correct colours in a SINGLE pass: adding the layer and THEN redrawing tears every tile down
   // and reloads it (a blank frame). 'All genes' needs no read (the inline total_counts colours the cells).
   // The values are read into locals and become the shown ones only if this load is still the latest: a load
-  // started later (another name, another dataset) wins, however late this one answers. Resolves to
-  // whether its values are the shown ones.
+  // started later (another name, another dataset) wins, however late this one answers. The shown values keep
+  // a record of the dataset, store and name they belong to (the hover row's check). Resolves to whether its
+  // values are the shown ones.
   async function _loadSelection(){
     const number = _exprLatest.next();
     const name = window._exprGene, st = window._exprStore;
@@ -257,7 +269,7 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
       }
     }
     if (!_exprLatest.isLatest(number)) return false;
-    if (name && _store){ window._facetMap = values; window._geneMax = max; }
+    if (name && _store){ window._facetMap = values; window._facetMapOf = { datasetId, store: st, name }; window._geneMax = max; }
     else if (name){ window._geneMax = _geneMaxInline(name); }
     return true;
   }
@@ -267,9 +279,10 @@ function _setupCellExpressionLayer(datasetId, imageBounds, maxZoom){
   let _cb = null;   // the Cell Expression tick box, made at the end of this function
   const _grid = window._cellExprGrid;
   async function _show(){
-    if (!_cb || !_cb.checked) return;
+    // Nothing of an earlier dataset: its controls may still be used while loadDataset awaits, before this setup runs.
+    if (datasetId !== currentDatasetId || !_cb || !_cb.checked) return;
     const shown = await _loadSelection();
-    if (!shown || !_cb.checked) return;
+    if (!shown || !_cb.checked || datasetId !== currentDatasetId) return;
     if (map.hasLayer(_grid)) _repaint(); else _grid.addTo(map);
   }
   // Reload the overlay's tiles so they take the new colours. Not Leaflet's redraw(): that takes the map zoom
@@ -397,7 +410,7 @@ import { LayerPanel } from "./LayerPanel.js";
 import { InfoPanel } from "./InfoPanel.js";
 import { PropertiesPanel } from "./PropertiesPanel.js";
 import { matchingIds } from "./FeatureGroup.js";
-import { activeCarrier, channelsOf, frameSizeFromBounds, loadDescriptor } from "./descriptor.js";
+import { activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, loadDescriptor } from "./descriptor.js";
 import { ChunkCache, openStore } from "./ZarrStore.js";
 import { createZarrChannelLayer } from "./ZarrChannelLayer.js";
 import { displayWindow, windowRange } from "./ZarrImage.js";
@@ -405,7 +418,7 @@ import { decompress } from "./vendor/fzstd.mjs";
 import { TileLoadCounter } from "./TileLoadCounter.mjs";
 import { SelectValueCache } from "./SelectValueCache.mjs";
 import { POINT_RADIUS, pointRadius, pointSize, startsHidden } from "./PointDensity.mjs";
-import { longStores, primaryStore, furtherStores, cacheKey, rampMax, shownValue, hoverLabel, rowSpan, latestOnly } from "./FacetStores.mjs";
+import { longStores, primaryStore, furtherStores, cacheKey, rampMax, shownValue, hoverLabel, rowSpan, latestOnly, sameSelection } from "./FacetStores.mjs";
 import { LoadingIndicator } from "./LoadingIndicator.js";
 
 let map;
@@ -1144,6 +1157,7 @@ async function loadDataset(datasetId) {
     if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
     _dropStack();  // the previous stack's channel layers, loading or fading out included, must not stay
     if (vectorGridLayer) { map.removeLayer(vectorGridLayer); }
+    _dropExpressionOverlay();
     // Again after the removals: a layer removed mid-load (a pan, or a channel checked during the awaits above)
     // never fires `load`, and its tiles would keep the pill up.
     _resetLoading();
@@ -1316,10 +1330,10 @@ function _setCarrier(kind) {
 function _updateZoomUI() {
     if (!map || !metadata) return;
     const z = Math.round(map.getZoom());
-    const rmax = (_rasterOf(metadata) && _rasterOf(metadata).max_zoom) ||
-        Math.max(0, ...metadata.vectors.layers.map((l) => l.max_zoom || 0));  // 0, never -Infinity, with no layers
+    // The deepest zoom of the data: the raster drawn (if any) or a real vector layer, whichever goes deeper.
+    const zmax = dataMaxZoom(_carrier ? _rasterOf(metadata).max_zoom : null, _realLayers(metadata));
     const readout = document.getElementById("zoom-readout");
-    if (readout) readout.textContent = `Zoom ${z} / ${rmax}`;
+    if (readout) readout.textContent = `Zoom ${z} / ${zmax}`;
     document.querySelectorAll(".layer-badge").forEach((b) => {
         const mz = parseInt(b.dataset.minZoom || "0", 10);
         const active = z >= mz;

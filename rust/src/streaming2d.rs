@@ -28,6 +28,7 @@ use ahash::AHashMap;
 
 use crate::types2d::BBox2D;
 use crate::clip2d::{self, ClipFeature2D};
+use crate::feature_id::{checked_next_fid, FeatureId, MAX_FEATURE_ID};
 use crate::fragment2d::{frag2d_cmp, Fragment2D, Fragment2DWriter, Fragment2DReader, RotatingFragment2DWriter, NO_ATTR};
 use crate::simplify2d;
 use crate::streaming::{TagValue, extract_tags};
@@ -159,7 +160,7 @@ struct ParquetRow2D {
     zoom: u8,
     tile_x: u16,
     tile_y: u16,
-    feature_id: u32,
+    feature_id: FeatureId,
     geom_type: u8,
     positions: Vec<u8>,    // raw LE float32 bytes [x,y,x,y,...]
     indices: Vec<u8>,      // raw LE uint32 bytes (line segment indices)
@@ -177,8 +178,8 @@ struct ParquetRow2D {
 /// the property's values in order of first appearance. A point's fragment
 /// carries its value as an index into `dict` (`Fragment2D::attr`).
 struct PointRecord {
-    fid_start: u32,
-    fid_end: u32,
+    fid_start: FeatureId,
+    fid_end: FeatureId,
     layer_type: String,
     prop_name: String,
     dict: Vec<String>,
@@ -191,9 +192,9 @@ struct PointRecord {
 /// gate on tags (`tag_min_zoom`) is left to the caller. A registry entry is
 /// lent, not copied; only a point's two pairs are built.
 fn resolve_tags<'a>(
-    registry: &'a HashMap<u32, Vec<(String, TagValue)>>,
+    registry: &'a HashMap<FeatureId, Vec<(String, TagValue)>>,
     records: &[PointRecord],
-    fid: u32,
+    fid: FeatureId,
     attr: u32,
 ) -> Cow<'a, [(String, TagValue)]> {
     if let Some(tags) = registry.get(&fid) {
@@ -216,16 +217,6 @@ fn resolve_tags<'a>(
         }
         _ => Cow::Borrowed(&[]),
     }
-}
-
-/// The id counter after assigning `add` more ids from `current`, or an error
-/// when that would pass `u32::MAX`. Every ingest path advances its counter
-/// through this before it writes the fragments of the ids it assigns.
-fn checked_next_fid(current: u32, add: usize) -> Result<u32, String> {
-    (current as u64)
-        .checked_add(add as u64)
-        .and_then(|next| u32::try_from(next).ok())
-        .ok_or_else(|| format!("feature ids exhausted: {} + {} exceeds {}", current, add, u32::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,8 +501,10 @@ pub struct StreamingTileGenerator2D {
     min_zoom: u32,
     max_zoom: u32,
     buffer: f64,
-    feature_count: u32,
-    tags_registry: HashMap<u32, Vec<(String, TagValue)>>,
+    /// The next feature id to hand out (`checked_next_fid` keeps it at or
+    /// below `MAX_FEATURE_ID`).
+    feature_count: FeatureId,
+    tags_registry: HashMap<FeatureId, Vec<(String, TagValue)>>,
     /// The tags of point features, one record per `add_parquet_points` call, in
     /// ascending id order (points have no registry entry; see `resolve_tags`).
     point_records: Vec<PointRecord>,
@@ -648,14 +641,14 @@ impl StreamingTileGenerator2D {
         &mut self,
         id_key: &str,
         attrs: HashMap<String, Vec<(String, String)>>,
-    ) -> PyResult<u32> {
+    ) -> PyResult<u64> {
         if !self.point_records.is_empty() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "attach_tags_by_id does not apply to point layers: this generator holds points \
                  from add_parquet_points, whose tags are kept per ingest call, not per feature",
             ));
         }
-        let mut n: u32 = 0;
+        let mut n: u64 = 0;
         for tags in self.tags_registry.values_mut() {
             // Read the id value first; the immutable borrow ends before we push.
             let id_val = tags.iter().find_map(|(k, v)| {
@@ -685,7 +678,7 @@ impl StreamingTileGenerator2D {
     /// min_x/min_y/max_x/max_y, and optionally tags, ring_lengths.
     ///
     /// Returns the assigned feature ID.
-    fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<u32> {
+    fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<FeatureId> {
         self.check_usable()?;
         let fid = self.feature_count;
         self.feature_count = checked_next_fid(fid, 1)
@@ -749,7 +742,7 @@ impl StreamingTileGenerator2D {
         &mut self,
         json_str: &str,
         bounds: (f64, f64, f64, f64),
-    ) -> PyResult<Vec<u32>> {
+    ) -> PyResult<Vec<FeatureId>> {
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
@@ -811,7 +804,7 @@ impl StreamingTileGenerator2D {
                 for ((tz, tx, ty), clipped) in fragments {
                     // Decimation for point features: at lower zooms, skip most points
                     if gt == POINT && tz < self.max_zoom {
-                        let skip_factor = 1u32 << (self.max_zoom - tz);
+                        let skip_factor: FeatureId = 1 << (self.max_zoom - tz);
                         if fid % skip_factor != 0 {
                             continue;
                         }
@@ -873,7 +866,7 @@ impl StreamingTileGenerator2D {
         layer_type: &str,
         bounds: (f64, f64, f64, f64),
         coord_scale: f64,
-    ) -> PyResult<u32> {
+    ) -> PyResult<u64> {
         use arrow::array::{Float32Array, Float64Array, Array};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use std::fs::File;
@@ -922,7 +915,7 @@ impl StreamingTileGenerator2D {
         // Returns the call's dictionary, the id counter after the batches
         // written, the error that stopped the call, if any, and whether a
         // batch's fragments were written.
-        let (dict, final_fid, failure, wrote): (Vec<String>, u32, Option<PyErr>, bool) = py.allow_threads(|| {
+        let (dict, final_fid, failure, wrote): (Vec<String>, FeatureId, Option<PyErr>, bool) = py.allow_threads(|| {
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
@@ -1040,7 +1033,7 @@ impl StreamingTileGenerator2D {
                         let nx = (x - xmin) / proj_dx;
                         let ny = (y - ymin) / proj_dy;
 
-                        let fid = batch_base + ri as u32;
+                        let fid = batch_base + ri as FeatureId;
 
                         let cf = ClipFeature2D {
                             xy: vec![nx, ny],
@@ -1062,7 +1055,7 @@ impl StreamingTileGenerator2D {
                         for ((tz, tx, ty), clipped) in fragments {
                             // Decimation: at lower zooms, skip most points
                             if tz < max_zoom {
-                                let skip_factor = 1u32 << (max_zoom - tz);
+                                let skip_factor: FeatureId = 1 << (max_zoom - tz);
                                 if fid % skip_factor != 0 {
                                     continue;
                                 }
@@ -1157,7 +1150,7 @@ impl StreamingTileGenerator2D {
         bounds: (f64, f64, f64, f64),
         coord_scale: f64,
         ring_col: Option<&str>,
-    ) -> PyResult<u32> {
+    ) -> PyResult<u64> {
         use arrow::array::{Float32Array, Float64Array, Int32Array, Int64Array,
                            UInt32Array, UInt64Array,
                            StringArray, BinaryArray, LargeStringArray, Array};
@@ -1207,7 +1200,7 @@ impl StreamingTileGenerator2D {
         let mut wrote = false;
 
         // Read Parquet and process batches — GIL released
-        let ingest: PyResult<(Vec<Vec<(u32, Vec<(String, TagValue)>)>>, u32)> = py.allow_threads(|| {
+        let ingest: PyResult<(Vec<Vec<(FeatureId, Vec<(String, TagValue)>)>>, FeatureId)> = py.allow_threads(|| {
             let file = File::open(&path).expect("Cannot open parquet file");
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
                 .expect("Parquet reader error");
@@ -1290,11 +1283,11 @@ impl StreamingTileGenerator2D {
             // Clip one batch of complete polygons in parallel and write their
             // fragments; returns (feature id, tags) per polygon, or the first
             // write error as an `OSError`.
-            let emit = |polygons: &[(String, Vec<(f64, f64)>)], batch_base: u32|
-                -> PyResult<Vec<(u32, Vec<(String, TagValue)>)>> {
+            let emit = |polygons: &[(String, Vec<(f64, f64)>)], batch_base: FeatureId|
+                -> PyResult<Vec<(FeatureId, Vec<(String, TagValue)>)>> {
                 polygons.par_iter()
                     .enumerate()
-                    .map(|(pi, (cell_id, verts))| -> std::io::Result<(u32, Vec<(String, TagValue)>)> {
+                    .map(|(pi, (cell_id, verts))| -> std::io::Result<(FeatureId, Vec<(String, TagValue)>)> {
                         // Build normalized polygon ring
                         let mut xy = Vec::with_capacity(verts.len() * 2);
                         let mut bb = BBox2D::empty();
@@ -1310,7 +1303,7 @@ impl StreamingTileGenerator2D {
 
                         let ring_lengths = vec![verts.len() as u32];
 
-                        let fid = batch_base + pi as u32; // H2: deterministic
+                        let fid = batch_base + pi as FeatureId; // H2: deterministic
 
                         let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2);
                         tags.push(("layer_type".to_string(), TagValue::Str(lt_str.clone())));
@@ -1479,7 +1472,7 @@ impl StreamingTileGenerator2D {
         }
 
         // Collect tags into registry
-        let mut total_count: u32 = 0;
+        let mut total_count: u64 = 0;
         for batch in all_tags {
             for (fid, tags) in batch {
                 self.tags_registry.insert(fid, tags);
@@ -1503,7 +1496,7 @@ impl StreamingTileGenerator2D {
         py: Python<'_>,
         paths: Vec<String>,
         bounds: (f64, f64, f64, f64),
-    ) -> PyResult<Vec<u32>> {
+    ) -> PyResult<Vec<FeatureId>> {
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
@@ -1536,24 +1529,24 @@ impl StreamingTileGenerator2D {
         // twice — acceptable on this path), offsets are prefix-summed
         // sequentially. Every extracted feature consumes an id, including
         // those whose geometry yields no clip output (deterministic gaps).
-        let counts: Vec<u32> = py.allow_threads(|| {
+        let counts: Vec<usize> = py.allow_threads(|| {
             paths.par_iter().map(|path| {
                 let json_str = match std::fs::read_to_string(path) {
                     Ok(s) => s,
-                    Err(_) => return 0u32,
+                    Err(_) => return 0,
                 };
                 let parsed: serde_json::Value = match serde_json::from_str(&json_str) {
                     Ok(v) => v,
-                    Err(_) => return 0u32,
+                    Err(_) => return 0,
                 };
-                extract_geojson_features(&parsed).len() as u32
+                extract_geojson_features(&parsed).len()
             }).collect()
         });
-        let mut file_base: Vec<u32> = Vec::with_capacity(paths.len());
+        let mut file_base: Vec<FeatureId> = Vec::with_capacity(paths.len());
         let mut acc = self.feature_count;
         for c in &counts {
             file_base.push(acc);
-            acc = checked_next_fid(acc, *c as usize)
+            acc = checked_next_fid(acc, *c)
                 .map_err(pyo3::exceptions::PyValueError::new_err)?;
         }
         let file_base_ref = &file_base;
@@ -1561,8 +1554,8 @@ impl StreamingTileGenerator2D {
 
         // Collect tags from all files in parallel; a fragment write error
         // stops the call
-        let all_results: std::io::Result<Vec<Vec<(u32, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
-            paths.par_iter().enumerate().map(|(pi, path)| -> std::io::Result<Vec<(u32, Vec<(String, TagValue)>)>> {
+        let all_results: std::io::Result<Vec<Vec<(FeatureId, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
+            paths.par_iter().enumerate().map(|(pi, path)| -> std::io::Result<Vec<(FeatureId, Vec<(String, TagValue)>)>> {
                 let json_str = match std::fs::read_to_string(path) {
                     Ok(s) => s,
                     Err(_) => return Ok(vec![]),
@@ -1574,7 +1567,7 @@ impl StreamingTileGenerator2D {
 
                 let features = extract_geojson_features(&parsed);
                 let mut file_results = Vec::new();
-                let mut local_idx: u32 = 0;
+                let mut local_idx: FeatureId = 0;
 
                 for (geom_type, coordinates, properties) in features {
                     let fid = file_base_ref[pi] + local_idx; // H2: deterministic
@@ -1665,7 +1658,7 @@ impl StreamingTileGenerator2D {
     }
 
     /// Number of features added so far.
-    fn feature_count_val(&self) -> u32 {
+    fn feature_count_val(&self) -> FeatureId {
         self.feature_count
     }
 
@@ -1699,6 +1692,24 @@ impl StreamingTileGenerator2D {
         if let Some(w) = self.fragment_writer.as_mut() {
             w.set_limit(n);
         }
+    }
+
+    /// Test hook: the next feature id to hand out, so that a small input can
+    /// get ids past 2^32. `ValueError` for an id below the counter (ids stay
+    /// unique and the point records ascending) or above `MAX_FEATURE_ID`.
+    fn _set_next_feature_id(&mut self, n: FeatureId) -> PyResult<()> {
+        if n < self.feature_count {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "next feature id {} is below the counter {}", n, self.feature_count
+            )));
+        }
+        if n > MAX_FEATURE_ID {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "next feature id {} exceeds {}", n, MAX_FEATURE_ID
+            )));
+        }
+        self.feature_count = n;
+        Ok(())
     }
 
     /// Test hook: the number of shard files this generator has written: those
@@ -1875,7 +1886,7 @@ impl StreamingTileGenerator2D {
         let min_zoom = self.min_zoom;
         let out_dir = output_dir.to_string();
         let ln = layer_name.to_string();
-        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let tags_snapshot: &HashMap<FeatureId, Vec<(String, TagValue)>> = &self.tags_registry;
         let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
 
@@ -2041,7 +2052,7 @@ impl StreamingTileGenerator2D {
 
         let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
-        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let tags_snapshot: &HashMap<FeatureId, Vec<(String, TagValue)>> = &self.tags_registry;
         let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let out_dir = output_dir.to_string();
@@ -2100,7 +2111,7 @@ impl StreamingTileGenerator2D {
         shard_paths.sort(); // stable chunk boundaries
 
         let max_zoom = self.max_zoom;
-        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let tags_snapshot: &HashMap<FeatureId, Vec<(String, TagValue)>> = &self.tags_registry;
         let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let out_dir = output_dir.to_string();
@@ -2171,7 +2182,7 @@ impl StreamingTileGenerator2D {
         let tiles: Vec<((u32, u32, u32), Vec<Fragment2D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
         let min_zoom = self.min_zoom;
-        let tags_snapshot: &HashMap<u32, Vec<(String, TagValue)>> = &self.tags_registry;
+        let tags_snapshot: &HashMap<FeatureId, Vec<(String, TagValue)>> = &self.tags_registry;
         let records: &[PointRecord] = &self.point_records;
         let tmz_snapshot: HashMap<String, u32> = self.tag_min_zoom.clone();
         let pbf_out = pbf_dir.to_string();
@@ -2360,7 +2371,7 @@ fn write_parquet_native(
     world_bounds: &(f64, f64, f64, f64),
     max_zoom: u32,
     simplify: bool,
-    tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     records: &[PointRecord],
     compression: &str,
     // G1 (streaming_review.md §G): persistent per-zoom part-number base so the
@@ -2396,7 +2407,7 @@ fn write_parquet_native(
     let schema = Schema::new(vec![
         Field::new("tile_x", DataType::UInt16, false),
         Field::new("tile_y", DataType::UInt16, false),
-        Field::new("feature_id", DataType::UInt32, false),
+        Field::new("feature_id", DataType::UInt64, false),
         Field::new("geom_type", DataType::UInt8, false),
         Field::new("positions", DataType::LargeBinary, false),
         Field::new("indices", DataType::LargeBinary, false),
@@ -2492,7 +2503,7 @@ fn write_parquet_native(
             let n = rows.len();
             let tile_x: UInt16Array = rows.iter().map(|r| Some(r.tile_x)).collect();
             let tile_y: UInt16Array = rows.iter().map(|r| Some(r.tile_y)).collect();
-            let feature_id: UInt32Array = rows.iter().map(|r| Some(r.feature_id)).collect();
+            let feature_id: UInt64Array = rows.iter().map(|r| Some(r.feature_id)).collect();
             let geom_type: UInt8Array = rows.iter().map(|r| Some(r.geom_type)).collect();
             let positions: LargeBinaryArray = rows.iter().map(|r| Some(r.positions.as_slice())).collect();
             let indices: LargeBinaryArray = rows.iter().map(|r| Some(r.indices.as_slice())).collect();
@@ -2712,7 +2723,7 @@ fn generate_pbf_tiles(
     extent: u32,
     simplify: bool,
     layer_name: &str,
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     records: &[PointRecord],
     tag_min_zoom: &HashMap<String, u32>,
     per_zoom_tolerances: Option<&[f64]>,
@@ -2788,7 +2799,7 @@ fn generate_pbf_tiles(
             }
 
             mvt_features.push(encoder_mvt::MvtFeature {
-                id: frag.feature_id as u64,
+                id: frag.feature_id,
                 geom_type: frag.geom_type,
                 geometry_commands: cmds,
                 tags,
@@ -2871,7 +2882,7 @@ fn extract_geojson_features(parsed: &serde_json::Value) -> Vec<(String, serde_js
 fn build_python_dict(
     py: Python<'_>,
     rows: &[ParquetRow2D],
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     records: &[PointRecord],
 ) -> PyResult<PyObject> {
     let n = rows.len();
@@ -2981,7 +2992,7 @@ mod tests {
         assert_eq!(features[0].0, "Point");
     }
 
-    fn point_record(fid_start: u32, fid_end: u32, layer: &str, prop: &str, dict: &[&str]) -> PointRecord {
+    fn point_record(fid_start: FeatureId, fid_end: FeatureId, layer: &str, prop: &str, dict: &[&str]) -> PointRecord {
         PointRecord {
             fid_start,
             fid_end,
@@ -3009,7 +3020,7 @@ mod tests {
     #[test]
     fn resolve_prefers_registry_then_record() {
         let records = vec![point_record(10, 20, "transcripts", "gene_name", &["g0", "g1"])];
-        let mut registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        let mut registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
         registry.insert(5, vec![
             ("layer_type".to_string(), TagValue::Str("cells".to_string())),
             ("cell_id".to_string(), TagValue::Str("cell-00001".to_string())),
@@ -3054,8 +3065,8 @@ mod tests {
             point_record(0, 4, "transcripts", "gene_name", &["x", "y"]),
             point_record(6, 9, "spots", "marker", &["y", "x"]),
         ];
-        let registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
-        let at = |fid: u32, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
+        let registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
+        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
 
         // both edges of the first range
         assert_eq!(at(0, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "x")]));
@@ -3068,7 +3079,44 @@ mod tests {
         assert_eq!(at(8, 1), pairs(&[("layer_type", "spots"), ("marker", "x")]));
         // past the last range
         assert!(at(9, 0).is_empty());
-        assert!(at(u32::MAX, NO_ATTR).is_empty());
+        assert!(at(FeatureId::from(u32::MAX), NO_ATTR).is_empty());
+        assert!(at(MAX_FEATURE_ID, NO_ATTR).is_empty());
+    }
+
+    #[test]
+    fn resolve_finds_ids_on_both_sides_of_2_to_the_32() {
+        const B: FeatureId = 1 << 32;
+        // a call whose ids start below 2^32 and end above it, then a later one
+        let records = vec![
+            point_record(B - 4, B + 4, "transcripts", "gene_name", &["g0", "g1"]),
+            point_record(B + 10, B + 12, "spots", "marker", &["m0"]),
+        ];
+        let mut registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
+        registry.insert(B + 6, vec![("cell_id".to_string(), TagValue::Str("c6".to_string()))]);
+        // the same low 32 bits as B - 2, an id of the first record
+        registry.insert(2 * B - 2, vec![("cell_id".to_string(), TagValue::Str("far".to_string()))]);
+        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
+
+        // both edges of the range, and both sides of 2^32
+        assert_eq!(at(B - 4, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")]));
+        assert_eq!(at(B - 1, 1), pairs(&[("layer_type", "transcripts"), ("gene_name", "g1")]));
+        assert_eq!(at(B, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")]));
+        assert_eq!(at(B + 3, NO_ATTR), pairs(&[("layer_type", "transcripts")]));
+        // before the range, at its (exclusive) end, and in the gap
+        assert!(at(B - 5, 0).is_empty());
+        assert!(at(B + 4, 0).is_empty());
+        assert!(at(B + 9, 0).is_empty());
+        // the ids of the range less 2^32 are not in it
+        assert!(at(0, 0).is_empty());
+        assert!(at(3, 0).is_empty());
+        // the later record
+        assert_eq!(at(B + 11, 0), pairs(&[("layer_type", "spots"), ("marker", "m0")]));
+        assert!(at(B + 12, 0).is_empty());
+        // registry keys above 2^32, each found by its whole value only
+        assert_eq!(at(B + 6, NO_ATTR), pairs(&[("cell_id", "c6")]));
+        assert_eq!(at(2 * B - 2, NO_ATTR), pairs(&[("cell_id", "far")]));
+        assert!(at(6, NO_ATTR).is_empty());
+        assert_eq!(at(B - 2, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")]));
     }
 
     #[test]
@@ -3080,7 +3128,7 @@ mod tests {
             point_record(4, 4, "empty", "q", &[]),
             point_record(4, 7, "b", "r", &["w0"]),
         ];
-        let registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        let registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
         assert_eq!(
             str_pairs(&resolve_tags(&registry, &records, 4, 0)),
             pairs(&[("layer_type", "b"), ("r", "w0")])
@@ -3094,7 +3142,7 @@ mod tests {
     #[test]
     fn resolve_lends_registry_tags_and_builds_point_tags() {
         let records = vec![point_record(10, 20, "transcripts", "gene_name", &["g0"])];
-        let mut registry: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        let mut registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
         registry.insert(5, vec![("layer_type".to_string(), TagValue::Str("cells".to_string()))]);
 
         // a registry hit lends the entry itself: no copy
@@ -3107,19 +3155,6 @@ mod tests {
         assert!(matches!(resolve_tags(&registry, &records, 11, NO_ATTR), Cow::Owned(_)));
         // no hit: an empty borrowed slice, nothing allocated
         assert!(matches!(resolve_tags(&registry, &records, 30, 0), Cow::Borrowed(t) if t.is_empty()));
-    }
-
-    #[test]
-    fn checked_next_fid_errors_at_the_limit() {
-        assert_eq!(checked_next_fid(0, 0), Ok(0));
-        assert_eq!(checked_next_fid(7, 3), Ok(10));
-        assert_eq!(checked_next_fid(u32::MAX - 1, 1), Ok(u32::MAX));
-        assert_eq!(
-            checked_next_fid(u32::MAX - 1, 2),
-            Err("feature ids exhausted: 4294967294 + 2 exceeds 4294967295".to_string())
-        );
-        assert!(checked_next_fid(u32::MAX, 1).is_err());
-        assert!(checked_next_fid(1, usize::MAX).is_err());
     }
 
     #[test]

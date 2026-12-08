@@ -173,7 +173,7 @@ fids = gen.add_geojson_files(
 ```
 
 !!! warning "No point decimation here"
-    Unlike `add_geojson`, this bulk path does **not** apply point decimation — every point is kept at every zoom. Ids are deterministic for a given list of files: each file's ids start where the previous file's end, in the order of `paths`, and every feature in a file takes one id, in file order. The returned list is sorted and leaves a gap for a feature whose geometry produced nothing. Internally this closes the single-feature writer; each worker thread then writes its own series of shard files. If the ids would pass the 32-bit limit the call raises `ValueError` (see [Feature ids](#feature-ids)).
+    Unlike `add_geojson`, this bulk path does **not** apply point decimation — every point is kept at every zoom. Ids are deterministic for a given list of files: each file's ids start where the previous file's end, in the order of `paths`, and every feature in a file takes one id, in file order. The returned list is sorted and leaves a gap for a feature whose geometry produced nothing. Internally this closes the single-feature writer; each worker thread then writes its own series of shard files. If the ids would pass the limit on feature ids the call raises `ValueError` (see [Feature ids](#feature-ids)).
 
 ### `add_feature`
 
@@ -317,7 +317,7 @@ Returns the number of features added so far, which is also the next feature id. 
 
 ### Feature ids
 
-Feature ids are 32-bit and start at `0`. Every ingest method checks, before it writes a batch, that the ids it is about to assign stay at or below 4,294,967,295, and raises `ValueError` (message starting `feature ids exhausted:`) if not. So one generator holds at most 4,294,967,295 features (about 4.29 billion), counted over all its ingest calls together; split a larger set of features over several generators. If the error comes after the call has written fragments, the generator is unusable (see [When an ingest fails](#when-an-ingest-fails)).
+Feature ids are unsigned 64-bit integers and start at `0`. One generator holds at most 9,007,199,254,740,991 features (2^53 − 1), counted over all its ingest calls together. Every id is below that number, so it is exact in JSON and in a JavaScript number. Every ingest method checks, before it writes a batch, that the ids it is about to assign stay below the limit, and raises `ValueError` if not, with the message `feature ids exhausted: <next id> + <ids to assign> exceeds 9007199254740991`. If the error comes after the call has written fragments, the generator is unusable (see [When an ingest fails](#when-an-ingest-fails)).
 
 Ids are deterministic for a given input: the same file ingested into a fresh generator gets the same ids on every run. This matters because point decimation (see [`add_geojson`](#add_geojson)) keeps a point by its id.
 
@@ -416,7 +416,7 @@ def generate_parquet_native(
 |--------|-----------|-------|
 | `tile_x` | `UInt16` | |
 | `tile_y` | `UInt16` | |
-| `feature_id` | `UInt32` | |
+| `feature_id` | `UInt64` | Files written by earlier versions hold `UInt32`. |
 | `geom_type` | `UInt8` | `1`/`2`/`3` |
 | `positions` | `LargeBinary` | `f32` LE world `x,y` pairs |
 | `indices` | `LargeBinary` | `u32` LE line-segment index pairs; empty for non-linestrings |
@@ -512,6 +512,8 @@ While routing, every open bucket file holds a write buffer and a compression con
 
     The check runs only for a layer that is over the budget. Tiles from buckets encoded before the failing one are already on disk, and `metadata.json` is not written, so treat the output folder as incomplete. As the message says, raise `max_batch_bytes`, or, for a dense layer, raise `min_zoom`: that leaves out the coarsest tiles, each of which covers the largest area.
 
+    A fragment is counted 4 bytes larger than in versions with 32-bit feature ids (a point: 81 bytes instead of 77). A `max_batch_bytes` that an earlier version accepted with less than about 5% to spare over the largest tile can therefore raise `ceiling_floor` now; the remedy is the one the message names.
+
 ### Parquet
 
 Ingest starts a new shard file whenever the one it is writing passes about 256 MiB of estimate. `generate_parquet_native_partitioned` reads whole shard files in chunks and writes each chunk's rows before it reads the next. The rows built from a chunk come on top of its fragments, so the generator allows three times a chunk's estimate for the two together: a chunk takes shard files while their estimates add up to no more than a third of `max_batch_bytes`. A layer whose estimate is at most a third of the budget is one chunk, and then the part files are the same on every run.
@@ -530,8 +532,9 @@ Fragments live in `<temp_dir>/microjson_frags2d_<pid>_<genid>_<nonce>` (see the 
 
 - Put `temp_dir` on a real disk. On a memory-backed temp folder, everything written there counts as memory, which defeats the budget.
 - A layer over the vector-tile budget is on disk twice while `generate_pbf` runs: as shard files and as bucket files. Leave room for both.
+- A fragment record holds its feature id in 8 bytes, so it is 4 bytes larger than in versions with 32-bit ids, before compression.
 
-Ids are 32-bit; see [Feature ids](#feature-ids). [`attach_tags_by_id`](#attach_tags_by_id) is for polygon and GeoJSON features, whose tags are stored per feature; it does not apply to point layers.
+Ids are unsigned 64-bit integers; see [Feature ids](#feature-ids). [`attach_tags_by_id`](#attach_tags_by_id) is for polygon and GeoJSON features, whose tags are stored per feature; it does not apply to point layers.
 
 ---
 
@@ -1043,7 +1046,7 @@ output_dir/
 
 `generate_parquet(partitioned=True)` writes the same tree with parts named `part_NNN.parquet`, rotated by `max_file_bytes`.
 
-Columns: `tile_x`(u16), `tile_y`(u16), `feature_id`(u32), `geom_type`(u8), `positions`(large_binary, `f32` LE world x,y pairs), `indices`(large_binary, `u32` LE seg-index pairs; empty for non-linestrings), `ring_lengths`(list&lt;u32&gt;), `tags`(map&lt;utf8,utf8&gt;).
+Columns: `tile_x`(u16), `tile_y`(u16), `feature_id`(u64; u32 in files written by earlier versions), `geom_type`(u8), `positions`(large_binary, `f32` LE world x,y pairs), `indices`(large_binary, `u32` LE seg-index pairs; empty for non-linestrings), `ring_lengths`(list&lt;u32&gt;), `tags`(map&lt;utf8,utf8&gt;).
 
 ### Tiled Parquet — single file (9-col, with `zoom` column)
 

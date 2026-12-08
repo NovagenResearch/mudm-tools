@@ -24,11 +24,12 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rayon::prelude::*;
 use ahash::AHashMap;
 
 use crate::types::BBox3D;
+use crate::feature_id::{checked_next_fid, FeatureId, MAX_FEATURE_ID};
 use crate::fragment::{Fragment3D, Fragment3DWriter, Fragment3DReader};
 use crate::encoder_pbf3;
 use crate::encoder_glb::{self, GlbFeature};
@@ -652,7 +653,7 @@ fn encode_tag_value(val: &TagValue) -> Vec<u8> {
 /// Transform fragment geometry to tile-local integers and encode as protobuf tile.
 fn encode_tile_from_fragments(
     frags: &[Fragment3D],
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     tz: u32, tx: u32, ty: u32, td: u32,
     extent: u32, extent_z: u32,
     layer_name: &str,
@@ -1499,7 +1500,7 @@ const DEFAULT_BASE_CELLS: u32 = 10;
 /// Pure function with no shared state — safe to call from `par_iter`.
 fn fragment_to_glb_feature(
     frag: &Fragment3D,
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     xmin: f64, ymin: f64, zmin: f64,
     dx: f64, dy: f64, dz: f64,
     do_simplify: bool,
@@ -2048,7 +2049,7 @@ fn floor_check(
 /// Returns (tile_count, tile_keys).
 fn read_group_simplify_encode(
     frag_dir: &Path,
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     out_dir: &Path,
     xmin: f64, ymin: f64, zmin: f64,
     dx: f64, dy: f64, dz: f64,
@@ -2211,7 +2212,7 @@ fn read_group_simplify_encode(
 /// keys) never references a missing `.glb` (GLB-4).
 fn _encode_grouped_fragments(
     groups: AHashMap<(u32, u32, u32, u32), Vec<Fragment3D>>,
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     out_dir: &Path,
     xmin: f64, ymin: f64, zmin: f64,
     dx: f64, dy: f64, dz: f64,
@@ -2335,7 +2336,7 @@ struct ParquetRow {
     tile_x: u16,
     tile_y: u16,
     tile_d: u16,
-    feature_id: u32,
+    feature_id: FeatureId,
     geom_type: u8,
     positions: Vec<u8>,  // raw LE float32 bytes [x,y,z,...]
     indices: Vec<u8>,    // raw LE uint32 bytes
@@ -2549,7 +2550,7 @@ fn parquet_tin_direct(
 fn build_batch_dict(
     py: Python<'_>,
     rows: &[ParquetRow],
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
 ) -> PyResult<PyObject> {
     let n = rows.len();
 
@@ -2607,14 +2608,14 @@ fn build_batch_dict(
 /// no per-row Python calls, and `positions`/`indices` written straight into Arrow
 /// `LargeBinary` buffers (eliminating the `PyBytes` + `pa.array(list)` copies of
 /// the dict bridge). Schema matches the Python `_parquet_schema()`: zoom u8,
-/// tile_x/y/d u16, feature_id u32, geom_type u8, positions/indices LargeBinary,
+/// tile_x/y/d u16, feature_id u64, geom_type u8, positions/indices LargeBinary,
 /// tags Map(entries{key:utf8, value:utf8}). Map child field names are
 /// `entries/key/value` to match pyarrow's `pa.map_(utf8,utf8)` default (NOT
 /// arrow-rs's `entries/keys/values`). Tag stringification is identical to
 /// `build_batch_dict`, so output is byte-identical modulo row order.
 fn build_batch_recordbatch(
     rows: &[ParquetRow],
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
 ) -> Result<arrow::record_batch::RecordBatch, String> {
     use arrow::array::*;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -2624,7 +2625,7 @@ fn build_batch_recordbatch(
     let tile_x: UInt16Array = rows.iter().map(|r| Some(r.tile_x)).collect();
     let tile_y: UInt16Array = rows.iter().map(|r| Some(r.tile_y)).collect();
     let tile_d: UInt16Array = rows.iter().map(|r| Some(r.tile_d)).collect();
-    let feature_id: UInt32Array = rows.iter().map(|r| Some(r.feature_id)).collect();
+    let feature_id: UInt64Array = rows.iter().map(|r| Some(r.feature_id)).collect();
     let geom_type: UInt8Array = rows.iter().map(|r| Some(r.geom_type)).collect();
     let positions: LargeBinaryArray = rows.iter().map(|r| Some(r.positions.as_slice())).collect();
     let indices: LargeBinaryArray = rows.iter().map(|r| Some(r.indices.as_slice())).collect();
@@ -2661,7 +2662,7 @@ fn build_batch_recordbatch(
         Field::new("tile_x", DataType::UInt16, true),
         Field::new("tile_y", DataType::UInt16, true),
         Field::new("tile_d", DataType::UInt16, true),
-        Field::new("feature_id", DataType::UInt32, true),
+        Field::new("feature_id", DataType::UInt64, true),
         Field::new("geom_type", DataType::UInt8, true),
         Field::new("positions", DataType::LargeBinary, true),
         Field::new("indices", DataType::LargeBinary, true),
@@ -2689,7 +2690,7 @@ fn build_batch_recordbatch(
 /// `entries/key/value`; nullable=true; identical tag stringification.
 fn build_batch_no_zoom(
     rows: &[ParquetRow],
-    tags_registry: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags_registry: &HashMap<FeatureId, Vec<(String, TagValue)>>,
 ) -> Result<arrow::record_batch::RecordBatch, String> {
     use arrow::array::*;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -2698,7 +2699,7 @@ fn build_batch_no_zoom(
     let tile_x: UInt16Array = rows.iter().map(|r| Some(r.tile_x)).collect();
     let tile_y: UInt16Array = rows.iter().map(|r| Some(r.tile_y)).collect();
     let tile_d: UInt16Array = rows.iter().map(|r| Some(r.tile_d)).collect();
-    let feature_id: UInt32Array = rows.iter().map(|r| Some(r.feature_id)).collect();
+    let feature_id: UInt64Array = rows.iter().map(|r| Some(r.feature_id)).collect();
     let geom_type: UInt8Array = rows.iter().map(|r| Some(r.geom_type)).collect();
     let positions: LargeBinaryArray = rows.iter().map(|r| Some(r.positions.as_slice())).collect();
     let indices: LargeBinaryArray = rows.iter().map(|r| Some(r.indices.as_slice())).collect();
@@ -2730,7 +2731,7 @@ fn build_batch_no_zoom(
         Field::new("tile_x", DataType::UInt16, true),
         Field::new("tile_y", DataType::UInt16, true),
         Field::new("tile_d", DataType::UInt16, true),
-        Field::new("feature_id", DataType::UInt32, true),
+        Field::new("feature_id", DataType::UInt64, true),
         Field::new("geom_type", DataType::UInt8, true),
         Field::new("positions", DataType::LargeBinary, true),
         Field::new("indices", DataType::LargeBinary, true),
@@ -2831,7 +2832,7 @@ impl RotatingWriterRs {
     fn write(
         &mut self,
         rows: &[ParquetRow],
-        tags: &HashMap<u32, Vec<(String, TagValue)>>,
+        tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     ) -> Result<(), String> {
         if rows.is_empty() {
             return Ok(());
@@ -2979,7 +2980,7 @@ fn consume_chunk(
     out: &std::path::Path,
     schema: &std::sync::Arc<arrow::datatypes::Schema>,
     props: &std::sync::Arc<parquet::file::properties::WriterProperties>,
-    tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     world_bounds: (f64, f64, f64, f64, f64, f64),
     max_zoom: u32,
     base_cells: u32,
@@ -3093,7 +3094,7 @@ fn consume_chunk_rotating(
     out: &std::path::Path,
     schema: &std::sync::Arc<arrow::datatypes::Schema>,
     props: &std::sync::Arc<parquet::file::properties::WriterProperties>,
-    tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     world_bounds: (f64, f64, f64, f64, f64, f64),
     max_zoom: u32,
     base_cells: u32,
@@ -3141,7 +3142,7 @@ fn run_native_partitioned(
     max_zoom: u32,
     base_cells: u32,
     io_threads: usize,
-    tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     max_batch_bytes: usize,
     max_file_bytes: u64,
     props: std::sync::Arc<parquet::file::properties::WriterProperties>,
@@ -3394,8 +3395,10 @@ pub struct StreamingTileGenerator {
     extent_z: u32,
     buffer: f64,
     base_cells: u32,
-    feature_count: u32,
-    tags_registry: HashMap<u32, Vec<(String, TagValue)>>,
+    /// The next feature id to hand out (`checked_next_fid` keeps it at or
+    /// below `MAX_FEATURE_ID`).
+    feature_count: FeatureId,
+    tags_registry: HashMap<FeatureId, Vec<(String, TagValue)>>,
     fragment_writer: Option<Fragment3DWriter>,
     frag_dir: PathBuf,
     shard_counter: std::sync::atomic::AtomicUsize,
@@ -3551,9 +3554,10 @@ impl StreamingTileGenerator {
     /// minX/minY/minZ/maxX/maxY/maxZ, and optionally tags, ring_lengths.
     ///
     /// Returns the assigned feature ID.
-    fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<u32> {
+    fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<FeatureId> {
         let fid = self.feature_count;
-        self.feature_count += 1;
+        self.feature_count = checked_next_fid(fid, 1)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         // Store tags in registry
         let tags = extract_tags(feat)?;
@@ -3677,7 +3681,7 @@ impl StreamingTileGenerator {
         let tiles: Vec<((u32, u32, u32, u32), Vec<Fragment3D>)> = groups.into_iter().collect();
         let max_zoom = self.max_zoom;
         let base_cells = self.base_cells;
-        let tags_snapshot: HashMap<u32, Vec<(String, TagValue)>> = self.tags_registry.clone();
+        let tags_snapshot: HashMap<FeatureId, Vec<(String, TagValue)>> = self.tags_registry.clone();
         let out_dir = output_dir.to_string();
         let comp = compression.to_string();
 
@@ -3778,7 +3782,7 @@ impl StreamingTileGenerator {
     }
 
     /// Number of features added so far.
-    fn feature_count_val(&self) -> u32 {
+    fn feature_count_val(&self) -> FeatureId {
         self.feature_count
     }
 
@@ -4035,6 +4039,25 @@ impl StreamingTileGenerator {
     /// explicit per-call budget is not supplied. Mirrors `_set_io_threads`.
     fn _set_max_memory(&mut self, max_memory_bytes: usize) {
         self.max_memory_bytes = max_memory_bytes;
+    }
+
+    /// Test hook: the next feature id to hand out, so that a small input can
+    /// get ids past 2^32. `ValueError` for an id below the counter (ids stay
+    /// unique, and so do the file names built from them) or above
+    /// `MAX_FEATURE_ID`.
+    fn _set_next_feature_id(&mut self, n: FeatureId) -> PyResult<()> {
+        if n < self.feature_count {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "next feature id {} is below the counter {}", n, self.feature_count
+            )));
+        }
+        if n > MAX_FEATURE_ID {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "next feature id {} exceeds {}", n, MAX_FEATURE_ID
+            )));
+        }
+        self.feature_count = n;
+        Ok(())
     }
 
     /// Set the run directory for the WS-D error-log facility.
@@ -4393,7 +4416,7 @@ impl StreamingTileGenerator {
         path: &str,
         bounds: (f64, f64, f64, f64, f64, f64),
         tags: &Bound<'_, PyDict>,
-    ) -> PyResult<u32> {
+    ) -> PyResult<FeatureId> {
         let (xmin, ymin, zmin, xmax, ymax, zmax) = bounds;
         let dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let dy = if ymax != ymin { ymax - ymin } else { 1.0 };
@@ -4404,7 +4427,8 @@ impl StreamingTileGenerator {
 
         // Assign feature ID and store tags
         let fid = self.feature_count;
-        self.feature_count += 1;
+        self.feature_count = checked_next_fid(fid, 1)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let mut tag_vec: Vec<(String, TagValue)> = Vec::new();
         for (k, v) in tags.iter() {
@@ -4487,7 +4511,7 @@ impl StreamingTileGenerator {
         tags_list: &Bound<'_, PyList>,
         ingest_threads: usize,
         simplify: bool,
-    ) -> PyResult<Vec<u32>> {
+    ) -> PyResult<Vec<FeatureId>> {
         let n_files = paths.len();
         if n_files != tags_list.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -4502,10 +4526,12 @@ impl StreamingTileGenerator {
         // `crate::simplify` module, which shares the `simplify` name in value position).
         let do_simplify = simplify;
 
-        // Pre-assign sequential feature IDs
+        // Pre-assign sequential feature IDs (all or none: past the limit the
+        // call fails before anything is written)
         let base_fid = self.feature_count;
-        self.feature_count += n_files as u32;
-        let fids: Vec<u32> = (base_fid..base_fid + n_files as u32).collect();
+        self.feature_count = checked_next_fid(base_fid, n_files)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let fids: Vec<FeatureId> = (base_fid..self.feature_count).collect();
 
         // Extract all tags from Python dicts (GIL held)
         for (i, item) in tags_list.iter().enumerate() {
@@ -4561,7 +4587,7 @@ impl StreamingTileGenerator {
         let collector_ref = &collector;
         // Successful fids (honest count) — only files that parsed and wrote
         // every fragment cleanly. Bounded O(n_files); rayon-safe.
-        let ok_fids: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let ok_fids: std::sync::Mutex<Vec<FeatureId>> = std::sync::Mutex::new(Vec::new());
         let ok_fids_ref = &ok_fids;
         let ingest_start = std::time::Instant::now();
 
@@ -4572,7 +4598,7 @@ impl StreamingTileGenerator {
         py.allow_threads(|| {
             let do_ingest = |indexed_paths: &[(usize, &String)]| {
             indexed_paths.par_iter().with_min_len(1).for_each(|(i, path)| {
-                let fid = base_fid + *i as u32;
+                let fid = base_fid + *i as FeatureId;
 
                 // Parse OBJ in Rust
                 let (vertices, faces) = match obj_parser::parse_obj(path) {
@@ -4608,7 +4634,7 @@ impl StreamingTileGenerator {
                 // NOT Drop, which take()s the writer making Drop a no-op).
                 let write_clip_results = |clip_results: Vec<((u32,u32,u32,u32), ClipFeature)>,
                                           frag_path: PathBuf,
-                                          fid: u32| -> io::Result<()> {
+                                          fid: FeatureId| -> io::Result<()> {
                     let mut writer = Fragment3DWriter::new(&frag_path)?;
                     for ((tz, tx_coord, ty, td), cf) in clip_results {
                         let frag = Fragment3D {
@@ -4782,7 +4808,7 @@ impl StreamingTileGenerator {
         prop_name: Option<&str>,
         layer_type: &str,
         bounds: (f64, f64, f64, f64, f64, f64),
-    ) -> PyResult<u32> {
+    ) -> PyResult<u64> {
         use arrow::array::{Array, LargeBinaryArray, BinaryArray, StringArray, LargeStringArray};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use std::fs::File;
@@ -4811,8 +4837,15 @@ impl StreamingTileGenerator {
         let layer_type_str = layer_type.to_string();
         let path = path.to_string();
 
-        let fid_counter = AtomicU32::new(self.feature_count);
+        // Ids are handed out in the order the rows are processed. Each one is
+        // taken with the checked advance in one atomic step, so the counter
+        // never passes MAX_FEATURE_ID and no two rows get the same id. A row
+        // that finds the ids exhausted gets none and keeps the first such
+        // error here; the call then fails (see below).
+        let fid_counter = AtomicU64::new(self.feature_count);
         let fid_counter_ref = &fid_counter;
+        let exhausted: Mutex<Option<String>> = Mutex::new(None);
+        let exhausted_ref = &exhausted;
 
         // Per-thread fragment writers for lock-free parallelism
         let n_writers = rayon::current_num_threads() + 1;
@@ -4835,7 +4868,7 @@ impl StreamingTileGenerator {
         let writers_ref = &writers;
 
         // Read Parquet and process batches — GIL released
-        let all_tags: PyResult<Vec<Vec<(u32, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
+        let all_tags: PyResult<Vec<Vec<(FeatureId, Vec<(String, TagValue)>)>>> = py.allow_threads(|| {
             use arrow::datatypes::DataType;
             use crate::streaming2d::{
                 batch_read_error, check_column_type, is_dictionary_text, plain_text_column,
@@ -4931,7 +4964,7 @@ impl StreamingTileGenerator {
                 }
 
                 // Process rows in parallel
-                let this_tags: Vec<(u32, Vec<(String, TagValue)>)> = rows.par_iter()
+                let this_tags: Vec<(FeatureId, Vec<(String, TagValue)>)> = rows.par_iter()
                     .filter_map(|row| {
                         // Deserialize positions: flat f32 LE bytes → Vec<f32>
                         let n_floats = row.positions_bytes.len() / 4;
@@ -4969,7 +5002,20 @@ impl StreamingTileGenerator {
                         }
 
                         // Assign feature ID
-                        let fid = fid_counter_ref.fetch_add(1, Ordering::Relaxed);
+                        let fid = match fid_counter_ref.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |current| checked_next_fid(current, 1).ok(),
+                        ) {
+                            Ok(fid) => fid,
+                            Err(current) => {
+                                let mut first = exhausted_ref.lock().unwrap();
+                                if first.is_none() {
+                                    *first = checked_next_fid(current, 1).err();
+                                }
+                                return None;
+                            }
+                        };
 
                         // Build tags
                         let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2);
@@ -5006,6 +5052,9 @@ impl StreamingTileGenerator {
                     })
                     .collect();
 
+                if let Some(msg) = exhausted_ref.lock().unwrap().take() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(msg));
+                }
                 batch_tags.push(this_tags);
             }
 
@@ -5033,7 +5082,7 @@ impl StreamingTileGenerator {
         }
 
         // Collect tags into registry and update feature count
-        let mut total_count: u32 = 0;
+        let mut total_count: u64 = 0;
         for batch in all_tags {
             for (fid, tags) in batch {
                 self.tags_registry.insert(fid, tags);
@@ -5093,7 +5142,7 @@ impl StreamingTileGenerator {
         let tags_ref = &self.tags_registry;
 
         // Process features in parallel
-        let features: Vec<(u32, Vec<Fragment3D>)> = feature_groups.into_iter().collect();
+        let features: Vec<(FeatureId, Vec<Fragment3D>)> = feature_groups.into_iter().collect();
 
         let count = py.allow_threads(|| {
             // Create output directory
@@ -5235,7 +5284,7 @@ impl StreamingTileGenerator {
             let mut columns: Vec<Vec<serde_json::Value>> = Vec::new();
 
             // Collect all feature IDs and property keys
-            let mut sorted_features: Vec<&(u32, Vec<Fragment3D>)> = features.iter().collect();
+            let mut sorted_features: Vec<&(FeatureId, Vec<Fragment3D>)> = features.iter().collect();
             sorted_features.sort_by_key(|(fid, _)| *fid);
 
             for (fid, _) in &sorted_features {
@@ -5348,14 +5397,14 @@ impl StreamingTileGenerator {
         let wb = world_bounds;
         let layer = layer_name.to_string();
 
-        let features: Vec<(u32, Vec<Fragment3D>)> = feature_groups.into_iter().collect();
+        let features: Vec<(FeatureId, Vec<Fragment3D>)> = feature_groups.into_iter().collect();
 
         // Results include lod_count for manifest
         let count = py.allow_threads(|| {
             std::fs::create_dir_all(&out_dir).ok();
 
             // Process each feature in parallel → collect results for manifest
-            let results: Vec<(u32, [f64; 6], usize, u32)> = features.par_iter()
+            let results: Vec<(FeatureId, [f64; 6], usize, u32)> = features.par_iter()
                 .filter_map(|(feature_id, frags)| {
                     if multilod {
                         // Multi-LOD: use all zoom levels
@@ -5589,7 +5638,7 @@ impl StreamingTileGenerator {
             minishard_bits: minishard_bits as u32,
             shard_bits: shard_bits as u32,
         };
-        let sharded_segments: std::sync::Mutex<Vec<(u64, Vec<u8>, Vec<u8>)>> =
+        let sharded_segments: std::sync::Mutex<Vec<(FeatureId, Vec<u8>, Vec<u8>)>> =
             std::sync::Mutex::new(Vec::new());
         let sharded_ref = &sharded_segments;
 
@@ -5641,7 +5690,7 @@ impl StreamingTileGenerator {
             // per-feature geometry is dropped per bucket. The feature-bucket
             // partition is now applied INSIDE the reader's decode loop (see the
             // `(b, k)` args below), so no DefaultHasher is needed here.
-            let mut seen_fids: std::collections::BTreeSet<u32> =
+            let mut seen_fids: std::collections::BTreeSet<FeatureId> =
                 std::collections::BTreeSet::new();
             let mut segment_count: u32 = 0;
             // M1 (streaming_review.md): per-shard errors are deduped by message
@@ -5721,7 +5770,7 @@ impl StreamingTileGenerator {
                 // encode. Per-feature completeness still holds: a feature's
                 // fragments are merged across all shards within the one bucket
                 // that owns its hash. This is what bounds peak RSS to ≈ 1/k.
-                let bucket_features: Vec<(u32, Vec<Fragment3D>)> =
+                let bucket_features: Vec<(FeatureId, Vec<Fragment3D>)> =
                     bucket_map.into_iter().collect();
 
                 for (fid, _) in &bucket_features {
@@ -5948,7 +5997,7 @@ impl StreamingTileGenerator {
                         sharded_ref
                             .lock()
                             .unwrap()
-                            .push((*feature_id as u64, index_buf, all_draco_data));
+                            .push((*feature_id, index_buf, all_draco_data));
                     } else {
                         let index_path = out_dir.join(format!("{}.index", feature_id));
                         std::fs::write(&index_path, &index_buf).ok();
@@ -5999,7 +6048,7 @@ impl StreamingTileGenerator {
 
             // `seen_fids` is a BTreeSet → already fid-sorted, matching the prior
             // `sorted_features.sort_by_key(fid)` order exactly.
-            let sorted_fids: Vec<u32> = seen_fids.iter().copied().collect();
+            let sorted_fids: Vec<FeatureId> = seen_fids.iter().copied().collect();
 
             for fid in &sorted_fids {
                 ids.push(fid.to_string());
@@ -6192,7 +6241,7 @@ fn write_parquet_native_3d(
     max_zoom: u32,
     base_cells: u32,
     _simplify: bool,
-    tags: &HashMap<u32, Vec<(String, TagValue)>>,
+    tags: &HashMap<FeatureId, Vec<(String, TagValue)>>,
     compression: &str,
 ) -> Result<u64, String> {
     use arrow::array::*;
@@ -6220,7 +6269,7 @@ fn write_parquet_native_3d(
         Field::new("tile_x", DataType::UInt16, false),
         Field::new("tile_y", DataType::UInt16, false),
         Field::new("tile_d", DataType::UInt16, false),
-        Field::new("feature_id", DataType::UInt32, false),
+        Field::new("feature_id", DataType::UInt64, false),
         Field::new("geom_type", DataType::UInt8, false),
         Field::new("positions", DataType::LargeBinary, false),
         Field::new("indices", DataType::LargeBinary, false),
@@ -6319,7 +6368,7 @@ fn write_parquet_native_3d(
             let tile_x: UInt16Array = rows.iter().map(|r| Some(r.tile_x)).collect();
             let tile_y: UInt16Array = rows.iter().map(|r| Some(r.tile_y)).collect();
             let tile_d: UInt16Array = rows.iter().map(|r| Some(r.tile_d)).collect();
-            let feature_id: UInt32Array = rows.iter().map(|r| Some(r.feature_id)).collect();
+            let feature_id: UInt64Array = rows.iter().map(|r| Some(r.feature_id)).collect();
             let geom_type: UInt8Array = rows.iter().map(|r| Some(r.geom_type)).collect();
             let positions: LargeBinaryArray = rows.iter().map(|r| Some(r.positions.as_slice())).collect();
             let indices: LargeBinaryArray = rows.iter().map(|r| Some(r.indices.as_slice())).collect();
@@ -6446,7 +6495,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("rwdrop_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let tags: HashMap<u32, Vec<(String, TagValue)>> = HashMap::new();
+        let tags: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
         let schema = build_batch_no_zoom(&[], &tags).unwrap().schema();
         let props = std::sync::Arc::new(native_writer_props("zstd", 3).unwrap());
         let rows = vec![
@@ -6639,7 +6688,7 @@ mod tests {
 
         // Assorted fragments across several tile keys + zooms; geom_type 4 (TIN)
         // at tile_z < max_zoom would hit the simplify gate if simplify were true.
-        let mk = |feature_id: u32, tz: u32, tx: u32, ty: u32, td: u32, v: f32| Fragment3D {
+        let mk = |feature_id: FeatureId, tz: u32, tx: u32, ty: u32, td: u32, v: f32| Fragment3D {
             feature_id,
             tile_z: tz,
             tile_x: tx,

@@ -89,6 +89,15 @@ export function hoverLabel(store, name) {
     return name + " (" + store.facet + (store.metric ? ", " + store.metric : "") + ")";
 }
 
+// Do the values loaded last belong to this selection? `loaded` is what the load recorded when its values became
+// the shown ones ({ datasetId, store, name }, null before any). A store is known by its name, as cacheKey knows
+// it, so the stores of a descriptor read again are the same stores.
+export function sameSelection(loaded, datasetId, store, name) {
+    const storeName = (s) => (s ? s.name : null);
+    return !!loaded && loaded.datasetId === datasetId && storeName(loaded.store) === storeName(store)
+        && loaded.name === name;
+}
+
 function _text(v) {
     if (v == null) return null;
     if (typeof v === "string") return v;

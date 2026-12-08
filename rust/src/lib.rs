@@ -7,6 +7,7 @@ mod clip;
 mod simplify;
 mod tile_transform;
 mod encoder_pbf3;
+mod feature_id;
 mod fragment;
 mod error_log;
 mod encoder_glb;

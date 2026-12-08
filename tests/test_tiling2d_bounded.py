@@ -280,9 +280,9 @@ import re
 import subprocess
 import sys
 
-# Fragment2D::estimate_bytes() of a point: five u32 and a u8 (21), two Vec
-# headers (48), one x,y pair of f32 (8).
-POINT_FRAG_BYTES = 77
+# Fragment2D::estimate_bytes() of a point: the u64 feature id (8), four u32
+# and a u8 (17), two Vec headers (48), one x,y pair of f32 (8).
+POINT_FRAG_BYTES = 81
 
 
 def _tile_bytes(d) -> dict[str, bytes]:
@@ -635,7 +635,7 @@ def _part_bytes(d) -> dict[str, bytes]:
 def _least_point_shards(layer: int, limit: int) -> int:
     """The fewest shard files a point layer of tracked estimate ``layer`` fills at
     rotate limit ``limit``, whatever the thread count: a file takes point
-    fragments until it has passed the limit, ceil(limit / 77) of them, and only
+    fragments until it has passed the limit, ceil(limit / POINT_FRAG_BYTES) of them, and only
     a writer's last file holds fewer."""
     assert layer % POINT_FRAG_BYTES == 0
     per_file = -(-limit // POINT_FRAG_BYTES)
@@ -717,7 +717,9 @@ def _rotate_in_child(tmp_path: Path, src: Path, name: str, rotate: int, threads:
 
 
 def test_a_large_ingest_rotates_shard_files(tmp_path):
-    limit = 5_000
+    # about 5,000: a whole number of point fragments, so that a full file holds
+    # exactly the limit
+    limit = 62 * POINT_FRAG_BYTES
     off = _rotating_points_gen(tmp_path / "off", ROTATE_OFF)
     on = _rotating_points_gen(tmp_path / "on", limit)
     # every shard file on disk is one the generator recorded with its estimate

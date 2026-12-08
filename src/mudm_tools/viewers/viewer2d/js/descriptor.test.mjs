@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  activeCarrier, channelsOf, frameSizeFromBounds, hasTileRaster, loadDescriptor, metadataToViewModel, tileModelToMetadata,
+  activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, hasTileRaster, loadDescriptor, metadataToViewModel,
+  tileModelToMetadata,
 } from './descriptor.js';
 
 const ZARR = 'application/vnd.ome.zarr';
@@ -220,4 +221,29 @@ test('the frame of a dataset without a raster reaches the far corner of its boun
 test('a dataset without bounds or pixel size gets a one-pixel frame', () => {
     assert.deepEqual(frameSizeFromBounds(null, 1), [1, 1]);
     assert.deepEqual(frameSizeFromBounds([0, 0, 40, 30], undefined), [40, 30]);
+});
+
+// --- the deepest zoom of a dataset's data (the zoom readout's second number) --------------------------------
+// dataMaxZoom(the drawn raster's max_zoom or null without a raster, the dataset's real vector layers)
+
+test('a raster alone gives its own max_zoom', () => {
+    assert.equal(dataMaxZoom(8, []), 8);
+});
+
+test('vector layers deeper than the raster give the deepest layer', () => {
+    assert.equal(dataMaxZoom(8, [{ max_zoom: 9 }, { max_zoom: 6 }]), 9);
+});
+
+test('a raster deeper than the vector layers gives the raster', () => {
+    assert.equal(dataMaxZoom(8, [{ max_zoom: 5 }, { max_zoom: 7 }]), 8);
+});
+
+test('without a raster the vector layers alone count', () => {
+    assert.equal(dataMaxZoom(null, [{ max_zoom: 4 }, { max_zoom: 2 }]), 4);
+});
+
+test('neither a raster nor a vector layer gives 0, never -Infinity', () => {
+    assert.equal(dataMaxZoom(null, []), 0);
+    assert.equal(dataMaxZoom(undefined, undefined), 0);
+    assert.equal(dataMaxZoom(null, [{ id: 'cells' }]), 0);   // a layer without max_zoom counts as 0
 });

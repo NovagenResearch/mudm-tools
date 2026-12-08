@@ -6,7 +6,7 @@ Supports three modes:
 - Partitioned streaming: batch reads, one file per zoom. O(batch) strict.
 
 Schema (9 columns):
-    zoom (uint8), tile_x (uint16), tile_y (uint16), feature_id (uint32),
+    zoom (uint8), tile_x (uint16), tile_y (uint16), feature_id (uint64),
     geom_type (uint8), positions (large_binary), indices (large_binary),
     ring_lengths (list<uint32>), tags (map<utf8,utf8>)
 """
@@ -333,7 +333,7 @@ def _dict_to_record_batch(data: dict) -> pa.RecordBatch:
     zoom_arr = pa.array(list(data["zoom"]), type=pa.uint8())
     tx_arr = pa.array(list(data["tile_x"]), type=pa.uint16())
     ty_arr = pa.array(list(data["tile_y"]), type=pa.uint16())
-    fid_arr = pa.array(list(data["feature_id"]), type=pa.uint32())
+    fid_arr = pa.array(list(data["feature_id"]), type=pa.uint64())
     gt_arr = pa.array(list(data["geom_type"]), type=pa.uint8())
     pos_arr = pa.array(list(data["positions"]), type=pa.large_binary())
     idx_arr = pa.array(list(data["indices"]), type=pa.large_binary())
@@ -377,7 +377,7 @@ def _parquet_schema() -> pa.Schema:
             pa.field("zoom", pa.uint8()),
             pa.field("tile_x", pa.uint16()),
             pa.field("tile_y", pa.uint16()),
-            pa.field("feature_id", pa.uint32()),
+            pa.field("feature_id", pa.uint64()),
             pa.field("geom_type", pa.uint8()),
             pa.field("positions", pa.large_binary()),
             pa.field("indices", pa.large_binary()),
@@ -392,7 +392,7 @@ def _parquet_schema_no_zoom() -> pa.Schema:
         [
             pa.field("tile_x", pa.uint16()),
             pa.field("tile_y", pa.uint16()),
-            pa.field("feature_id", pa.uint32()),
+            pa.field("feature_id", pa.uint64()),
             pa.field("geom_type", pa.uint8()),
             pa.field("positions", pa.large_binary()),
             pa.field("indices", pa.large_binary()),

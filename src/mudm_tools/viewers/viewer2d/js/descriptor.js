@@ -169,6 +169,14 @@ export function frameSizeFromBounds(boundsUm, umPerPx) {
     return [Math.ceil(b[2] / upp), Math.ceil(b[3] / upp)];
 }
 
+// The deepest zoom any data of a dataset has: the larger of its drawn raster's max_zoom (null or undefined
+// without a raster) and the max_zoom of its real vector layers. 0 with neither, never -Infinity.
+export function dataMaxZoom(rasterMaxZoom, layers) {
+    let z = rasterMaxZoom || 0;
+    for (const l of layers || []) z = Math.max(z, l.max_zoom || 0);
+    return z;
+}
+
 // --- metadata.json shape → ViewModel -------------------------------------------------------------------
 export function metadataToViewModel(meta) {
     const rastersRaw = meta.rasters

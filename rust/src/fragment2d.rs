@@ -1,9 +1,10 @@
 /// Binary fragment format for 2D tile assembly.
 ///
-/// Fragment2D binary format (MF2A) — little-endian, ZSTD-compressed stream:
-///   [4 bytes] magic: b"MF2A" (b"MF2D" was the layout without attr; such a
-///             record is refused as bad magic, not misread)
-///   [4 bytes] feature_id: u32
+/// Fragment2D binary format (MF2B) — little-endian, ZSTD-compressed stream:
+///   [4 bytes] magic: b"MF2B" (b"MF2A" was the layout with a 4-byte
+///             feature_id, b"MF2D" the one without attr; a record of either
+///             is refused as bad magic, not misread)
+///   [8 bytes] feature_id: u64 (`FeatureId`)
 ///   [4 bytes] tile_z: u32
 ///   [4 bytes] tile_x: u32
 ///   [4 bytes] tile_y: u32
@@ -22,7 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
-const MAGIC: &[u8; 4] = b"MF2A";
+use crate::feature_id::FeatureId;
+
+const MAGIC: &[u8; 4] = b"MF2B";
 const END_MAGIC: &[u8; 4] = b"2END";
 
 /// `Fragment2D::attr` of a fragment without a point property value: every
@@ -32,7 +35,7 @@ pub const NO_ATTR: u32 = u32::MAX;
 /// A single 2D tile fragment — the clipped portion of one feature in one tile.
 #[derive(Debug, Clone)]
 pub struct Fragment2D {
-    pub feature_id: u32,
+    pub feature_id: FeatureId,
     pub tile_z: u32,
     pub tile_x: u32,
     pub tile_y: u32,
@@ -49,7 +52,7 @@ pub struct Fragment2D {
 impl Fragment2D {
     /// Estimate the in-memory byte footprint of this fragment.
     pub fn estimate_bytes(&self) -> usize {
-        const FIXED: usize = 5 * 4 + 1 + 2 * 24; // 5×u32 + 1×u8 + 2 Vec headers
+        const FIXED: usize = 8 + 4 * 4 + 1 + 2 * 24; // the id + 4×u32 + 1×u8 + 2 Vec headers
         FIXED + self.xy.len() * 4 + self.ring_lengths.len() * 4
     }
 }
@@ -106,7 +109,7 @@ impl Fragment2DWriter {
         let n_verts = (frag.xy.len() / 2) as u32;
 
         w.write_all(MAGIC)?;
-        w.write_u32::<LittleEndian>(frag.feature_id)?;
+        w.write_u64::<LittleEndian>(frag.feature_id)?;
         w.write_u32::<LittleEndian>(frag.tile_z)?;
         w.write_u32::<LittleEndian>(frag.tile_x)?;
         w.write_u32::<LittleEndian>(frag.tile_y)?;
@@ -335,7 +338,7 @@ impl ShardReader2D {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad fragment2d magic"));
         }
 
-        let feature_id = self.reader.read_u32::<LittleEndian>()?;
+        let feature_id: FeatureId = self.reader.read_u64::<LittleEndian>()?;
         let tile_z = self.reader.read_u32::<LittleEndian>()?;
         let tile_x = self.reader.read_u32::<LittleEndian>()?;
         let tile_y = self.reader.read_u32::<LittleEndian>()?;
@@ -608,6 +611,109 @@ mod tests {
     }
 
     #[test]
+    fn feature_ids_past_32_bits_round_trip() {
+        use crate::feature_id::MAX_FEATURE_ID;
+        let dir = std::env::temp_dir().join(format!("test_frag2d_wide_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard_wide.mf2d");
+
+        let ids: [FeatureId; 5] = [0, 4_294_967_295, 1 << 32, (1 << 32) + 1, MAX_FEATURE_ID];
+        let frags: Vec<Fragment2D> = ids.iter().enumerate()
+            .map(|(i, &fid)| Fragment2D {
+                feature_id: fid,
+                tile_z: 3, tile_x: i as u32, tile_y: 5,
+                attr: if i % 2 == 0 { i as u32 } else { NO_ATTR },
+                geom_type: 1,
+                xy: vec![0.125 * i as f32, 0.5],
+                ring_lengths: vec![],
+            })
+            .collect();
+        {
+            let mut w = Fragment2DWriter::new(&path).unwrap();
+            for f in &frags {
+                w.write(f).unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let mut reader = Fragment2DReader::new(&path).unwrap();
+        for want in &frags {
+            let got = reader.read_next().unwrap().unwrap();
+            // the id comes back whole, and the fields after it are where they were
+            assert_eq!(
+                (got.feature_id, got.tile_z, got.tile_x, got.tile_y, got.attr, got.geom_type),
+                (want.feature_id, want.tile_z, want.tile_x, want.tile_y, want.attr, want.geom_type)
+            );
+            assert_eq!(got.xy, want.xy);
+            assert_eq!(got.ring_lengths, want.ring_lengths);
+        }
+        assert!(reader.read_next().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frag2d_cmp_orders_ids_across_2_to_the_32() {
+        use std::cmp::Ordering;
+        let mk = |fid| Fragment2D {
+            feature_id: fid,
+            tile_z: 1, tile_x: 1, tile_y: 1,
+            attr: NO_ATTR,
+            geom_type: 1,
+            xy: vec![0.5, 0.5],
+            ring_lengths: vec![],
+        };
+        let (a, b, c) = (mk(4_294_967_295), mk(4_294_967_296), mk(4_294_967_297));
+        assert_eq!(frag2d_cmp(&a, &b), Ordering::Less);
+        assert_eq!(frag2d_cmp(&b, &c), Ordering::Less);
+        assert_eq!(frag2d_cmp(&a, &c), Ordering::Less);
+        // a sort puts them in numeric order, whatever order they come in
+        let mut v = vec![c.clone(), a.clone(), b.clone()];
+        v.sort_by(frag2d_cmp);
+        let order: Vec<_> = v.iter().map(|f| f.feature_id).collect();
+        assert_eq!(order, vec![4_294_967_295, 4_294_967_296, 4_294_967_297]);
+    }
+
+    #[test]
+    fn a_record_of_the_32_bit_layout_is_refused_as_bad_magic() {
+        let dir = std::env::temp_dir().join(format!("test_frag2d_old_magic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard_old.mf2d");
+
+        // one complete record as the layout with a 4-byte id wrote it (magic
+        // MF2A), with its count trailer: a whole, valid shard of that version
+        {
+            let mut w = zstd::stream::write::Encoder::new(File::create(&path).unwrap(), 3).unwrap();
+            w.write_all(b"MF2A").unwrap();
+            w.write_u32::<LittleEndian>(42).unwrap(); // feature_id
+            for v in [2u32, 1, 3, NO_ATTR] {
+                w.write_u32::<LittleEndian>(v).unwrap(); // z, x, y, attr
+            }
+            w.write_u8(1).unwrap(); // a point
+            w.write_u32::<LittleEndian>(1).unwrap();
+            w.write_f32::<LittleEndian>(0.25).unwrap();
+            w.write_f32::<LittleEndian>(0.75).unwrap();
+            w.write_u32::<LittleEndian>(0).unwrap(); // no rings
+            w.write_all(b"2END").unwrap();
+            crate::fragment::write_shard_trailer(&mut w, 1).unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut reader = Fragment2DReader::new(&path).unwrap();
+        match reader.read_next() {
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(e.to_string(), "Bad fragment2d magic");
+            }
+            Ok(got) => panic!("a record of the old layout was read: {:?}", got),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn attr_round_trips() {
         let dir = std::env::temp_dir().join("test_frag2d_attr");
         let _ = std::fs::remove_dir_all(&dir);
@@ -678,8 +784,9 @@ mod tests {
             xy: vec![0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32],
             ring_lengths: vec![4],
         };
-        assert_eq!(point.estimate_bytes(), 77);
-        assert_eq!(polygon.estimate_bytes(), 69 + 8 * 4 + 4);
+        // fixed part: the u64 id (8), four u32 (16), a u8 (1), two Vec headers (48)
+        assert_eq!(point.estimate_bytes(), 81);
+        assert_eq!(polygon.estimate_bytes(), 73 + 8 * 4 + 4);
 
         let mut w = Fragment2DWriter::new(&dir.join("shard_est.mf2d")).unwrap();
         assert_eq!(w.est_bytes(), 0);
@@ -698,7 +805,7 @@ mod tests {
     #[test]
     fn frag2d_cmp_is_a_total_order_on_distinct_fragments() {
         use std::cmp::Ordering;
-        let mk = |fid: u32, gt: u8, xy: Vec<f32>, rl: Vec<u32>, attr: u32| Fragment2D {
+        let mk = |fid: FeatureId, gt: u8, xy: Vec<f32>, rl: Vec<u32>, attr: u32| Fragment2D {
             feature_id: fid,
             tile_z: 1, tile_x: 1, tile_y: 1,
             attr,
@@ -775,7 +882,7 @@ mod tests {
             .map(|i| {
                 let n_verts = 1 + (i % 6) as usize;
                 Fragment2D {
-                    feature_id: i,
+                    feature_id: FeatureId::from(i),
                     tile_z: 2, tile_x: i % 4, tile_y: i % 3,
                     attr: if i % 2 == 0 { i } else { NO_ATTR },
                     geom_type: 2,

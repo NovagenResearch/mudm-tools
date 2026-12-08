@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   longStores, primaryStore, furtherStores, cacheKey, rampMax, shownValue, hoverLabel, rowSpan, latestOnly,
+  sameSelection,
 } from './FacetStores.mjs';
 import { tileModelToMetadata } from './descriptor.js';
 
@@ -205,4 +206,24 @@ test('of two selections in flight the later one is shown, whichever answers firs
         assert.deepEqual(results, [false, true]);
         assert.equal(shown, 'second values');
     }
+});
+
+// The hover row: the values loaded last are shown for the selection they were loaded for, and for no other.
+test('the values loaded last belong to the same dataset, store and name only', () => {
+    const [gene, protein] = longStores(twoStores);
+    const loaded = { datasetId: 'one', store: gene, name: 'BBB2' };
+    assert.equal(sameSelection(loaded, 'one', gene, 'BBB2'), true);
+    assert.equal(sameSelection(loaded, 'one', gene, 'AAA1'), false);      // another name
+    assert.equal(sameSelection(loaded, 'one', protein, 'BBB2'), false);   // another store, the same name
+    assert.equal(sameSelection(loaded, 'one', null, 'BBB2'), false);      // no store selected
+    assert.equal(sameSelection(loaded, 'two', gene, 'BBB2'), false);      // another dataset
+    assert.equal(sameSelection(null, 'one', gene, 'BBB2'), false);        // nothing loaded yet
+    assert.equal(sameSelection(undefined, 'one', gene, 'BBB2'), false);
+});
+
+test('a store is known by its name, as the value cache knows it, so a descriptor read again finds it', () => {
+    const [gene] = longStores(twoStores);
+    const [again] = longStores(twoStores);
+    assert.notEqual(gene, again);
+    assert.equal(sameSelection({ datasetId: 'one', store: gene, name: 'BBB2' }, 'one', again, 'BBB2'), true);
 });

@@ -104,6 +104,8 @@ gen = StreamingTileGenerator(
 | `temp_dir` | `str \| None` | `None` | Base dir for intermediate fragment files; defaults to the system temp dir. Fragments live in `{temp_dir}/microjson_frags_{pid}_{genid}/`. Use a large volume for big datasets. |
 | `num_buckets` | `int` | `256` | Bucket count for redistribution; a passed `0` is replaced by `256`. |
 
+The fragment folder is opened if it does not exist and reused if it does, and the folder name has no random part. A folder left behind by a process that was killed (the same process id and generator number can come up again, in a container, say) should be removed before a new run can meet it: the generate methods read every `*.mjf` file in the folder, so a leftover file would be read with the new run's. Files written by a version with 32-bit feature ids are not read: the generate methods raise `Bad fragment magic` (in most of them without naming the file) or, for `generate_neuroglancer_multilod`, skip the file.
+
 !!! note "Auto-resolved settings at construction"
     On construction the generator resolves two values automatically:
 
@@ -192,6 +194,10 @@ count = gen.add_parquet_meshes(
 Returns the number of features ingested. A `('layer_type', layer_type)` tag pair is always added to each feature; if `prop_col` is set, a `(prop_name or 'name', value)` pair is added too.
 
 A column of another type raises `ValueError` naming the file, the column and its type, before any row is read. A record batch that cannot be read raises `OSError`. In both cases the call adds nothing: the generator holds what it held before the call, also when the failure comes after part of the file was read.
+
+### Feature ids
+
+Feature ids are unsigned 64-bit integers and start at `0`. They name the files of the feature-centric outputs (`{feature_id}.pbf3`, the Neuroglancer segments) and fill the `feature_id` column of the tiled Parquet. One generator holds at most 9,007,199,254,740,991 features (2^53 − 1), counted over all its ingest calls together, the same limit as in the 2D tiler (see [Feature ids](2d-tiling.md#feature-ids)). Every ingest method checks that the ids it is about to assign stay below the limit, and raises `ValueError` if not, with the message `feature ids exhausted: <next id> + <ids to assign> exceeds 9007199254740991`. `add_feature`, `add_obj_file` and `add_obj_files` raise before they write anything. `add_parquet_meshes` raises when a row finds no id left, and the call then adds nothing, as for its other errors. Versions with 32-bit ids did not check: past 4,294,967,295 features the ids started again at `0`. A generator now raises at the limit instead.
 
 !!! warning "No more adds after a generate"
     Calling any `generate_*` method takes the fragment writer. Adding features afterward raises `RuntimeError`. Add everything first, then emit.
@@ -294,7 +300,9 @@ output_dir/
   zoom={z}/part_NNN.parquet
 ```
 
-The schema fields are `tile_x` / `tile_y` / `tile_d` (`UInt16`), `feature_id` (`UInt32`), `geom_type` (`UInt8`), `positions` / `indices` (`LargeBinary`), and `tags` (map). For `generate_parquet_native_partitioned`, the `overlap_read` pipeline is ~23% faster on a cold cache and byte-identical; the env vars `MUDM_OVERLAP` / `MUDM_NO_OVERLAP` (disable wins) and `MUDM_OVERLAP_CAP` (in-flight depth, default 1) tune it.
+The schema fields are `tile_x` / `tile_y` / `tile_d` (`UInt16`), `feature_id` (`UInt64`; files written by earlier versions hold `UInt32`), `geom_type` (`UInt8`), `positions` / `indices` (`LargeBinary`), and `tags` (map). For `generate_parquet_native_partitioned`, the `overlap_read` pipeline is ~23% faster on a cold cache and byte-identical; the env vars `MUDM_OVERLAP` / `MUDM_NO_OVERLAP` (disable wins) and `MUDM_OVERLAP_CAP` (in-flight depth, default 1) tune it.
+
+`generate_parquet_native_partitioned` reads the shard files in chunks, adding shard files to a chunk until three times their total size on disk reaches `max_batch_bytes`, and writes each chunk's rows before it reads the next. When the input is read in more than one chunk, the order of rows inside a part file and the split into part files depend on `max_batch_bytes`, and so on the machine's memory when the budget is automatic (`max_batch_bytes=0`, the default of the method's signature); the set of rows and every value do not. Compare rows, not part files or their digests. Each record is 4 bytes larger than with 32-bit feature ids, so the same budget can cut at a different place than an earlier version did.
 
 ### PBF3
 

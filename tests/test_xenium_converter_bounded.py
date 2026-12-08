@@ -443,11 +443,14 @@ def test_converter_passes_its_max_batch_bytes(tmp_path, monkeypatch):
         return list(_RecordingGenerator.calls), out
 
     default_calls, default_out = convert("default", {})
-    small_calls, small_out = convert("small", {"max_batch_bytes": 200_000})
+    # above the largest tile's estimate (2,500 points at zoom 0, 81 bytes each),
+    # well below the transcripts layer's
+    small = 210_000
+    small_calls, small_out = convert("small", {"max_batch_bytes": small})
 
     # three layers, two encoding calls each, both with the one value
     assert [(step, b) for step, b, _ in default_calls] == [("pbf", 8 * 1024**3), ("parquet", 8 * 1024**3)] * 3
-    assert [(step, b) for step, b, _ in small_calls] == [("pbf", 200_000), ("parquet", 200_000)] * 3
+    assert [(step, b) for step, b, _ in small_calls] == [("pbf", small), ("parquet", small)] * 3
     assert all(k == 1 for step, _, k in default_calls if step == "pbf")
     # the transcripts layer (the last) is over the small budget: it went through buckets
     assert small_calls[4][0] == "pbf" and small_calls[4][2] > 1
