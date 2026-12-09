@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>muDM 2D Viewer (deck.gl)</title>
+    <link rel="stylesheet" href="css/style.css?v=29" />
+    <link rel="stylesheet" href="css/deck.css?v=1" />
+</head>
+<body>
+    <div id="map"></div>
+
+    <!-- Zoom buttons, and under them the channel rows and slice slider of a multichannel dataset -->
+    <div id="controls-topleft">
+        <div class="zoom-ctrl">
+            <button type="button" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>
+        </div>
+        <div id="channel-control"></div>
+    </div>
+
+    <!-- Cursor readout and scale bar -->
+    <div id="controls-bottomright">
+        <div id="coord-readout" class="coord-readout">&mdash;</div>
+        <div id="scale-bar" class="micron-scale-bar"></div>
+    </div>
+
+    <!-- Dataset selector -->
+    <div id="dataset-selector">
+        <select id="dataset-select"></select>
+    </div>
+
+    <!-- Layer panel -->
+    <div id="layer-panel">
+        <div class="panel-title">Layers</div>
+        <div id="layer-toggles"></div>
+        <div class="panel-divider"></div>
+        <div class="panel-title" id="gene-filter-title">Gene Filter</div>
+        <select id="gene-filter">
+            <option value="">All genes</option>
+        </select>
+        <div id="color-legend"></div>
+    </div>
+
+    <!-- Info panel -->
+    <div id="info-panel">
+        <div class="panel-title">Feature Info</div>
+        <div id="info-content">
+            <span class="info-placeholder">Hover over a feature</span>
+        </div>
+    </div>
+
+    <!-- Dataset properties panel (hidden unless the dataset carries properties) -->
+    <div id="properties-panel" hidden>
+        <div class="panel-title">Properties</div>
+        <div id="properties-content"></div>
+    </div>
+
+    <!-- Tile loading indicator (non-blocking) -->
+    <div id="tile-loading" class="loading-pill" hidden>
+        <span class="loading-pill__spinner" aria-hidden="true"></span>
+        <span class="loading-pill__count">0 of 0 loaded</span>
+    </div>
+
+    <script src="js/vendor/deck.gl.min.js"></script>
+    <script src="js/vendor/pmtiles.js"></script>
+    <script type="module" src="js/deck/main.js?v=1"></script>
+</body>
+</html>
