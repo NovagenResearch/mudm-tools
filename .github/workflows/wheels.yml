@@ -16,7 +16,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ubuntu-24.04-arm is GitHub's hosted Linux arm64 runner. With `manylinux: auto`
+        # maturin-action builds there inside quay.io/pypa/manylinux2014_aarch64, so the
+        # wheel is tagged for glibc 2.17 and installs on arm64 servers and in arm64
+        # containers (Docker on Apple silicon, DGX Spark), not only on the runner.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +62,7 @@ jobs:
     needs: [build-wheels]
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
