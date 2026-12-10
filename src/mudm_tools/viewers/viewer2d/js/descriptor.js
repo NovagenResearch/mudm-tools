@@ -13,10 +13,11 @@
 // Building the ViewModel FROM the reconstructed metadata shape means the ViewModel is identical whether the
 // source was tilejson.json or a raw metadata.json — the rest of the viewer is descriptor-shape-agnostic.
 
+const OME_ZARR_MEDIA_TYPE = "application/vnd.ome.zarr";
+
 // --- muDM TileModel → metadata.json shape --------------------------------------------------------------
 // Maps the muDM first-class + sanctioned foreign members back onto the flat metadata shape the viewer's
-// (raster / vector / 2.5D / facet) machinery already consumes. Contract:
-// .claude/reference/mudm-viewer-descriptor.md (in mudm-data).
+// (raster / vector / 2.5D / facet) machinery already consumes.
 export function tileModelToMetadata(tj) {
     const assets = tj.assets || [];
     const ms = tj.multiscale || {};
@@ -26,11 +27,37 @@ export function tileModelToMetadata(tj) {
     const umPerPx = scale ? scale[0] : (tj["mudm:um_per_px"] != null ? tj["mudm:um_per_px"] : 1);
     const hasZ = axes.some((a) => a.name === "z");
 
-    const rasters = assets.filter((a) => a.role === "raster").map((a) => ({
+    // Two carriers of one image: tile pyramids (`rasters`) and OME-Zarr stores (`store_rasters`), kept apart.
+    // `raster_carriers` lists the kinds in the order of their first assets: the viewer draws the first.
+    const rasterAssets = assets.filter((a) => a.role === "raster");
+    const isStore = (a) => a.media_type === OME_ZARR_MEDIA_TYPE;
+    const tileAssets = rasterAssets.filter((a) => !isStore(a));
+    const storeAssets = rasterAssets.filter(isStore);
+    const rasters = tileAssets.map((a) => ({
         id: a.title || a.channel, name: a.title || a.channel, channel: a.channel,
         path: a.href, image_size_px: a.image_size_px, max_zoom: a.max_zoom,
         tile_size: a.tile_size || 256, is_default: !!a.is_default,
+        description: a.description,  // the importer's per-channel detail (shown in the channel rows)
     }));
+    // A store asset's index on the store's channel axis: its `mudm:channel_index`, else its position among
+    // the assets of the same store (`href`), in descriptor order.
+    const sharing = new Map();
+    const storeRasters = storeAssets.map((a) => {
+        const position = sharing.get(a.href) || 0;
+        sharing.set(a.href, position + 1);
+        return {
+            id: a.title || a.channel, name: a.title || a.channel, channel: a.channel,
+            href: a.href, image_size_px: a.image_size_px, max_zoom: a.max_zoom,
+            is_default: !!a.is_default, description: a.description,
+            channel_index: a["mudm:channel_index"] != null ? a["mudm:channel_index"] : position,
+            window: a["mudm:window"], color: a["mudm:color"],
+        };
+    });
+    const carriers = [];
+    rasterAssets.forEach((a) => {
+        const kind = isStore(a) ? "store" : "tiles";
+        if (!carriers.includes(kind)) carriers.push(kind);
+    });
     const vec = assets.find((a) => a.role === "vector");
     const layers = (tj.vector_layers || []).map((l) => ({
         id: l.id, name: l["mudm:label"] || l.id, type: l["mudm:type"] || l.description || "polygon",
@@ -51,23 +78,33 @@ export function tileModelToMetadata(tj) {
             feature_label_plural: tj["mudm:feature_label_plural"] || undefined,
         },
     };
+    // dataset-level summary values (shown by the properties panel); only an object is carried over
+    if (tj["mudm:properties"] && typeof tj["mudm:properties"] === "object") {
+        meta.properties = tj["mudm:properties"];
+    }
     const dflt = rasters.find((r) => r.is_default) || rasters[0];
     // singular `raster` for the common single-channel, non-2.5D case (the viewer's simple path); `rasters`
-    // for multichannel / 2.5D (drives the channel selector). Carry the channel as the toggle `label`.
+    // for multichannel / 2.5D (drives the channel selector).
     if (rasters.length === 1 && !hasZ) {
-        // NB: do NOT set `label` here — a channel-less singular raster's channel is the generic "morphology"
-        // placeholder; leaving label unset lets LayerPanel._rasterLabel pick the accurate per-platform default
-        // (xenium→DAPI, visium→H&E, …), matching what the raw metadata.json path produces.
+        // The toggle's `label` comes from the asset's `title` when it has one (an image that is not the
+        // platform's usual one, e.g. immunofluorescence on a platform whose default is H&E). NB: never from
+        // `channel` — a single raster's channel is the generic "morphology" placeholder; without a title the
+        // label stays unset and LayerPanel._rasterLabel picks the per-platform default (xenium→DAPI,
+        // visium→H&E, …), matching what the raw metadata.json path produces.
         meta.raster = { path: dflt.path, image_size_px: dflt.image_size_px, max_zoom: dflt.max_zoom,
                         tile_size: dflt.tile_size, min_zoom: 0 };
+        if (tileAssets[0].title) meta.raster.label = tileAssets[0].title;
     }
     if (rasters.length) meta.rasters = rasters;
+    if (storeRasters.length) meta.store_rasters = storeRasters;
+    meta.raster_carriers = carriers;
     if (hasZ && ms["mudm:slice_count"] != null) {
         meta.depth = { slice_count: ms["mudm:slice_count"], z_index_format: ms["mudm:z_index_format"],
                        z_spacing_um: (scale && scale.length > 2) ? scale[2] : undefined };
     }
     // facet store: rebuild the block from the facet asset(s) (which carry layer/storage/prefetch/fields +
-    // per-asset facet/layout/key/columns) + the facet layer's fieldenums (the panel — kept off the asset).
+    // per-asset facet/layout/key/columns, and what a store says about itself: name, value, value_metric,
+    // value_scale, terms) + the facet layer's fieldenums (the panel — kept off the asset).
     const facetAssets = assets.filter((a) => a.role === "facets");
     if (facetAssets.length) {
         const a0 = facetAssets[0];
@@ -79,7 +116,8 @@ export function tileModelToMetadata(tj) {
             fields: a0.fields || tl.fields || {}, fieldenums: tl.fieldenums || undefined,
             assets: facetAssets.map((a) => {
                 const o = { role: "facets", href: a.href, media_type: a.media_type };
-                ["facet", "layout", "key", "columns", "sorted_by", "rows"].forEach((k) => {
+                ["facet", "layout", "key", "columns", "sorted_by", "rows",
+                 "name", "title", "layer", "fields", "value", "value_metric", "value_scale", "terms"].forEach((k) => {
                     if (a[k] !== undefined) o[k] = a[k];
                 });
                 return o;
@@ -91,6 +129,52 @@ export function tileModelToMetadata(tj) {
     if (gl) meta._gene_list_href = gl.href;
     if (cm) meta._colormap_href = cm.href;
     return meta;
+}
+
+// Does the dataset have picture tiles to draw? False for a dataset with vector layers only, and for one that
+// lists its image only as an OME-Zarr store: the viewer then makes no tile layer, instead of requesting a
+// default tile path that does not exist.
+export function hasTileRaster(meta) {
+    return !!(meta && (meta.raster || (meta.rasters && meta.rasters.length)));
+}
+
+// The carriers a dataset lists, first-listed first. A metadata.json has no list: its tiles, if any.
+function carriersOf(meta) {
+    if (meta && Array.isArray(meta.raster_carriers)) return meta.raster_carriers;
+    return hasTileRaster(meta) ? ["tiles"] : [];
+}
+
+// The carrier to draw: `wanted` ("tiles" or "store") when the dataset lists it, else the first listed; null
+// for a dataset without a raster.
+export function activeCarrier(meta, wanted) {
+    const listed = carriersOf(meta);
+    if (wanted && listed.includes(wanted)) return wanted;
+    return listed.length ? listed[0] : null;
+}
+
+// The channels of a carrier: the tile assets or the store assets, in descriptor order.
+export function channelsOf(meta, carrier) {
+    if (!meta) return [];
+    if (carrier === "tiles") return meta.rasters || [];
+    if (carrier === "store") return meta.store_rasters || [];
+    return [];
+}
+
+// The frame of a dataset that has no raster, in pixels, from its bounds in micrometres. A pixel is a
+// micrometre over the pixel size, counted from the frame's origin: the frame reaches the far corner of the
+// bounds, also when the data does not start at the origin.
+export function frameSizeFromBounds(boundsUm, umPerPx) {
+    const b = boundsUm || [0, 0, 1, 1];
+    const upp = umPerPx || 1;
+    return [Math.ceil(b[2] / upp), Math.ceil(b[3] / upp)];
+}
+
+// The deepest zoom any data of a dataset has: the larger of its drawn raster's max_zoom (null or undefined
+// without a raster) and the max_zoom of its real vector layers. 0 with neither, never -Infinity.
+export function dataMaxZoom(rasterMaxZoom, layers) {
+    let z = rasterMaxZoom || 0;
+    for (const l of layers || []) z = Math.max(z, l.max_zoom || 0);
+    return z;
 }
 
 // --- metadata.json shape → ViewModel -------------------------------------------------------------------
@@ -124,6 +208,7 @@ export function metadataToViewModel(meta) {
     return {
         name: meta.name,
         platform: meta.platform || null,
+        properties: meta.properties || null,
         umPerPx: meta.um_per_px,
         boundsUm: meta.bounds_um || null,
         zoomMin: 0,
@@ -161,6 +246,8 @@ export async function loadDescriptor(baseUrl, id) {
     } catch (_) { /* fall through to metadata.json */ }
     if (!meta) {
         const r = await fetch(`${baseUrl}/tiles2d/${id}/metadata.json`);
+        // No descriptor at either address: the status says so (an error page's body is no descriptor).
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         meta = await r.json();
         meta._source = "metadata";
     }

@@ -107,3 +107,48 @@ def test_inmemory_convert_smoke(tmp_path):
     )
     assert rep["features"] == 2
     assert (out / "3dtiles" / "tileset.json").exists()
+
+
+def _one_cube():
+    m = np.zeros((12, 12, 12), np.uint16)
+    m[3:9, 3:9, 3:9] = 1  # 6x6x6 cube -> label 1
+    return m
+
+
+def _obj_verts(obj_path):
+    rows = [ln.split()[1:4] for ln in obj_path.read_text().splitlines() if ln.startswith("v ")]
+    return np.array(rows, dtype=float)
+
+
+def test_origin_shifts_bounds(tmp_path):
+    kw = dict(spacing=(1.0, 1.0, 1.0), smooth_sigma=1.0)
+    _, b0 = labelmask.labelmask_to_objs(_one_cube(), tmp_path / "a", **kw)
+    _, b1 = labelmask.labelmask_to_objs(_one_cube(), tmp_path / "b", origin=(100, 200, 300), **kw)
+    shift = (100, 200, 300, 100, 200, 300)
+    for got, base, s in zip(b1, b0, shift):
+        assert abs(got - (base + s)) < 1e-9
+
+
+def test_origin_shifts_obj_vertices(tmp_path):
+    from scipy import ndimage as ndi
+
+    mask = _one_cube()
+    origin = (100.0, 200.0, 1700.123456789)
+    verts, _ = labelmask.label_mesh(mask, 1, ndi.find_objects(mask), (1.0, 1.0, 1.0), smooth_sigma=1.0)
+    labelmask.labelmask_to_objs(
+        mask, tmp_path, spacing=(1.0, 1.0, 1.0), smooth_sigma=1.0, origin=origin
+    )
+    got = _obj_verts(tmp_path / "object-1.obj")
+    assert got.shape == verts.shape
+    assert np.abs(got - (verts + np.array(origin))).max() < 1e-6
+
+
+def test_origin_shifts_features():
+    kw = dict(spacing=(1.0, 1.0, 1.0), smooth_sigma=1.0)
+    a = labelmask.labelmask_to_features(_one_cube(), **kw).features[0].geometry
+    b = labelmask.labelmask_to_features(_one_cube(), origin=(100, 200, 300), **kw).features[0].geometry
+    assert a.model_dump() != b.model_dump()
+
+
+def test_write_obj_public():
+    assert labelmask.write_obj is labelmask._write_obj

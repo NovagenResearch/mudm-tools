@@ -115,7 +115,7 @@ class TestSchema:
         assert schema.field("zoom").type == pa.uint8()
         assert schema.field("tile_x").type == pa.uint16()
         assert schema.field("tile_y").type == pa.uint16()
-        assert schema.field("feature_id").type == pa.uint32()
+        assert schema.field("feature_id").type == pa.uint64()
         assert schema.field("geom_type").type == pa.uint8()
         assert schema.field("positions").type == pa.large_binary()
         assert schema.field("indices").type == pa.large_binary()

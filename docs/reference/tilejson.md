@@ -80,6 +80,55 @@ It may contain the following properties:
 - `"unit"`: Representing the units of the corresponding axis of the geometries in the muDM object. It MUST be one of the following values: `"angstrom"`, `"attometer"`, `"centimeter"`, `"decimeter"`, `"degree"`, `"exameter"`, `"femtometer"`, `"foot"`, `"gigameter"`, `"hectometer"`, `"inch"`, `"kilometer"`, `"megameter"`, `"meter"`, `"micrometer"`, `"mile"`, `"millimeter"`, `"nanometer"`, `"parsec"`, `"petameter"`, `"picometer"`, `"pixel"`, `"radian"`, `"terameter"`, `"yard"`, `"yoctometer"`, `"yottameter"`, `"zeptometer"`, `"zettameter"`.
 - `"description"`: A string describing the axis.
 
+### 3D raster assets
+
+A 3D descriptor (`tilejson3d.json`) lists its files in `assets`, as muDM `Asset` objects: `role`, `href`, `media_type` and `title`, plus members particular to the kind of asset. A voxel volume is one `role: "raster"` asset per channel, the 3D twin of the 2D raster asset; with the media type `application/vnd.mudm.volume-bricks` its voxels are a multiscale pyramid of bricks, and it carries these members:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `media_type` | string | `application/vnd.mudm.volume-bricks`: the voxels are muDM bricks, and the members below apply. `application/vnd.mudm.volume-shard`: the same bricks, one shard file per zoom read by byte ranges; its `href` is `{z}` only, and there is no `mudm:range`. `application/vnd.ome.zarr`: an OME-Zarr 0.5 image group (Zarr v3); its `href` is the store's group folder, and the members below that describe bricks do not apply. |
+| `href` | string | The brick template, with `{z}`, `{x}`, `{y}`, `{d}` (zoom, then brick indices along columns, rows and slices), e.g. `volume/intensity/{z}/{x}/{y}/{d}.bin.gz` (a shard: `volume/intensity/{z}.shard`); relative to the descriptor's folder, or a server path starting with `/`. |
+| `channel` | string | The channel's name, e.g. `intensity`. |
+| `is_default` | boolean | `true` on the channel meant to show first. |
+| `volume_size_vx` | `[int, int, int]` | Columns, rows and slices at full resolution, e.g. `[256, 256, 40]` (the 3D twin of `image_size_px`). |
+| `max_zoom` | int | The zoom of full resolution; each lower zoom halves every axis, and zoom 0 fits in one brick, e.g. `2`. |
+| `tile_size` | `[int, int, int]` | The brick in voxels, the same at every zoom, e.g. `[64, 64, 64]` (the 2D asset's integer, as a 3-list). |
+| `mudm:range` | string | Bricks media type only. The template of a zoom's brick index, with `{z}`, e.g. `volume/intensity/{z}/range.bin`: two bytes per brick, min then max. |
+| `mudm:window` | `[number, number]` | The input range that was mapped onto 0..255, e.g. `[0, 1200]`. On an OME-Zarr store of a type other than uint8 it is the display window in stored units, mapped onto 0..255 on load; absent, the store's `omero` window, then the type's range. |
+| `mudm:floor` | `int` | Optional: the writer zeroed the voxels below this uint8 value before bricking; informative, readers need not act on it. |
+| `mudm:channel_index` | `int` | OME-Zarr only: the index on the store's channel axis; absent, the asset's position among the assets of its volume group that share its `href`. |
+
+The pyramid members (`volume_size_vx`, `max_zoom`, `tile_size`, and `mudm:range` on bricks only) are read only on the bricks and shard media types (an OME-Zarr store carries its levels in its own metadata, which the viewer reads); the same volume may be listed again under another media type for other readers, which take the asset whose media type they understand. When a volume is listed in several carriers the viewer reads (bricks or shards beside an OME-Zarr store, in one volume group), it draws the first-listed kind and leaves the other aside. The voxel-to-world matrix is the descriptor's `multiscale` `transformationMatrix` (4x4, from voxel index (column, row, slice) at full resolution to world). An asset MAY carry its own `multiscale`; when present it replaces the descriptor's `multiscale` for that asset, as in a descriptor that composes volumes with different matrices. The optional `mudm:volume` member is a group key: assets that share it are the channels of one volume (one matrix, one size), and assets without it are the descriptor's own volume. The brick layout, the zoom rule and the viewer's level choice are in the [3D tiling guide](../guides/3d-tiling.md#volume-datasets).
+
+### 2D raster and vector assets
+
+A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset. A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description` (the 2D viewer names a dataset's single image by its `title`; without one it uses a label chosen by platform); a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
+
+A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PMTiles) v3 archive, read by HTTP byte ranges:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `href` | string | The archive path, e.g. `raster.pmtiles`, `vectors.pmtiles`; for a stack `raster/intensity/{d}.pmtiles`, one archive per slice with `{d}` the slice token. |
+| `media_type` | string | `application/vnd.pmtiles`. Readers that do not know it ignore the asset. A descriptor without `media_type` whose `href` ends in `.pmtiles` is read the same way. |
+| `mudm:tree` | string | The tile template the archive replaced, e.g. `raster/{z}/{x}/{y}.jpg`; the hint that lets a tool restore the tree. |
+
+Every other member of the asset is unchanged. The archive's tiles are the tree's files byte for byte; its header holds the tile type (PNG, JPEG or MVT) and no tile compression, and a vector archive's metadata carries `vector_layers`. See the [2D tiling guide](../guides/2d-tiling.md#single-file-packaging-pmtiles).
+
+A 2D raster asset may instead point at an [OME-Zarr](https://ngff.openmicroscopy.org/latest/) image store (OME-NGFF 0.5 on Zarr v3, or any store zarr-python opens), which keeps the source's stored values and data type. One asset per channel, all with the same `href`:
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `href` | string | The store's group folder, relative to the descriptor's folder, e.g. `raster/image.ome.zarr`. It has no template keys. |
+| `media_type` | string | `application/vnd.ome.zarr`. The members `tile_size` and `mudm:tree` do not apply: the store's metadata gives levels, sizes and chunks. Readers select raster assets by `media_type`; a reader that treats every raster asset as tiles misreads a store. |
+| `channel`, `title`, `description`, `is_default` | | As on a tile-pyramid asset. |
+| `image_size_px` | `[int, int]` | `[columns, rows]` of the store's finest level, e.g. `[50000, 40000]`. It must equal the store's. |
+| `max_zoom` | int | `max(0, ceil(log2(max(columns, rows) / 256)))`, the rule the tile pyramids use; when the image is also listed as tiles, both carry the same value. For a store whose levels halve, as this writer's do, dataset `i` of the store is zoom `max_zoom - i`. |
+| `mudm:channel_index` | int | The index on the store's channel axis. Give it when the store has more than one channel: the region reader (`read_ome_zarr_region`) then requires it, while the 2D viewer, without it, takes the asset's position among the assets with the same `href`, in descriptor order. |
+| `mudm:window` | `[number, number]` | Optional. For a `uint8` store, informative: the input range that was mapped onto 0..255. For other data types, the display window `[low, high]` in stored units; absent, the store's `omero` window of that channel. |
+| `mudm:color` | string | Optional `rrggbb`; absent, the store's `omero` colour. |
+
+A descriptor may list the tile assets and the store assets of one image. They are two carriers of one image, not extra channels. Store assets are raster assets too, so a reader that wants picture tiles selects by `media_type`. Pixel (column, row) of the store's finest level is pixel (column, row) of the descriptor's frame; the store's own transforms do not move the image. The order of the raster assets picks the carrier drawn first: the 2D viewer opens on the kind (tiles or store) whose asset comes first, and offers a switch to the other. The store the writer makes, how to list it and how to read values from it are in the [2D tiling guide](../guides/2d-tiling.md#ome-zarr-images).
+
 ## General tiling requirements
 
 This specification is designed to be compatible with the [Vector Tile Specification](https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md) and the [TileJSON 3.0.0 specification](https://github.com/mapbox/tilejson-spec/blob/master/3.0.0/README.md). The Vector Tile Specification specifically requires vector tiles to be **agnostic of the global coordinate system** — each tile carries a relative coordinate system, and the mapping back to global coordinates is defined in the TileJSON (via `bounds`). Our ambitions in general are to follow the same principles.

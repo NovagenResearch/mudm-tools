@@ -1,0 +1,105 @@
+/* The default page of the 2D viewer (index.html, deck.gl): the controls Leaflet drew for leaflet.html. Everything else is style.css. */
+
+#map canvas { outline: none; }
+
+/* In the map area of a browser without WebGL2: why there is no map, and a link to the Leaflet page. */
+.no-webgl2 {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: max-content;
+    max-width: min(420px, calc(100vw - 24px));
+    background: rgba(26, 32, 44, 0.92);
+    border: 1px solid #4a5568;
+    border-radius: 8px;
+    padding: 14px 18px;
+    color: #e2e8f0;
+    font-size: 0.9rem;
+    line-height: 1.5;
+    text-align: center;
+    z-index: 1100;   /* above the panels (1000) */
+}
+.no-webgl2 a {
+    display: inline-block;
+    margin-top: 8px;
+    color: #63b3ed;
+}
+/* The page without WebGL2 (a class on body): its controls would do nothing, so only the message is shown. */
+body.without-webgl2 #dataset-selector,
+body.without-webgl2 #controls-topleft,
+body.without-webgl2 #controls-bottomright,
+body.without-webgl2 #layer-panel,
+body.without-webgl2 #info-panel { display: none; }
+
+/* Top left: zoom buttons, then the channel rows of a multichannel dataset. */
+#controls-topleft {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    pointer-events: none;   /* the gaps let the map through; the controls themselves take the pointer */
+}
+#controls-topleft > * { pointer-events: auto; }
+
+.zoom-ctrl {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #4a5568;
+    border-radius: 4px;
+    overflow: hidden;
+}
+.zoom-ctrl button {
+    width: 30px;
+    height: 30px;
+    background: rgba(26, 32, 44, 0.92);
+    color: #e2e8f0;
+    border: none;
+    font: bold 18px/30px system-ui, sans-serif;
+    cursor: pointer;
+}
+.zoom-ctrl button + button { border-top: 1px solid #4a5568; }
+.zoom-ctrl button:hover { background: #2d3748; }
+
+.zslice-ctrl {
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff;
+    padding: 6px 8px;
+    border-radius: 4px;
+    font: 12px sans-serif;
+}
+.zslice-ctrl .ch-row { display: flex; align-items: center; gap: 5px; margin-top: 4px; }
+.zslice-ctrl .ch-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.6);
+}
+.zslice-ctrl .ch-desc { color: #a0aec0; white-space: nowrap; }
+.zslice-ctrl .ch-op { width: 70px; }
+
+/* Bottom right: the cursor readout above the scale bar. */
+#controls-bottomright {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 10px;
+    pointer-events: none;
+}
+.coord-readout {
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff;
+    padding: 6px 8px;
+    border-radius: 4px;
+    font: 12px sans-serif;
+}

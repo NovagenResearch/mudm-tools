@@ -73,6 +73,7 @@ def labelmask_to_features(
     properties: dict | None = None,
     color: Any = "distinct",
     name_prefix: str = "object",
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ):
     """Build a MuDM ``FeatureCollection`` of per-label TIN surfaces.
 
@@ -80,6 +81,8 @@ def labelmask_to_features(
     ``color``: ``"distinct"`` (golden-angle per label), a ``{label: "#rrggbb"}`` map, or ``None``.
     Each feature carries ``name`` = ``"<name_prefix>-<label>"`` (required by ``build_feature_index``,
     which only harvests glTF-node extras bearing name/acronym/body_id).
+    ``origin``: ``(x, y, z)`` offset in world units added to every vertex (same order as the vertices,
+    not the ``(z, y, x)`` of ``spacing``).
     """
     import numpy as np
     from mudm.model import MuDMFeature, MuDMFeatureCollection
@@ -99,6 +102,7 @@ def labelmask_to_features(
         )
         if len(faces) == 0:
             continue
+        verts = verts + np.asarray(origin, dtype=float)
         props: dict[str, Any] = {"name": f"{name_prefix}-{label}"}
         extra = props_map.get(label, props_map.get(str(label)))
         if extra:
@@ -115,13 +119,17 @@ def labelmask_to_features(
     return MuDMFeatureCollection(type="FeatureCollection", features=feats)
 
 
-def _write_obj(path, verts, faces) -> None:
-    """Write a triangle mesh to a Wavefront OBJ (1-indexed faces)."""
+def write_obj(path, verts, faces) -> None:
+    """Write a triangle mesh to a Wavefront OBJ (1-indexed faces). Vertices carry 12 significant digits,
+    enough for float64 geometry in mm at body scale."""
     import numpy as np
 
-    v = [f"v {x:.6g} {y:.6g} {z:.6g}" for x, y, z in verts]
+    v = [f"v {x:.12g} {y:.12g} {z:.12g}" for x, y, z in verts]
     f = [f"f {a + 1} {b + 1} {c + 1}" for a, b, c in np.asarray(faces, dtype=np.int64)]
     Path(path).write_text("\n".join(v + f) + "\n")
+
+
+_write_obj = write_obj
 
 
 def labelmask_to_objs(
@@ -134,11 +142,13 @@ def labelmask_to_objs(
     properties: dict | None = None,
     color: Any = "distinct",
     name_prefix: str = "object",
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ):
     """Write one Wavefront OBJ per label (smoothed marching-cubes surface) into ``obj_dir``; return
     ``(tags, bounds)``. ``tags`` maps each file stem -> its feature properties (name/color/attributes);
     ``bounds`` is the ``(xmin, ymin, zmin, xmax, ymax, zmax)`` world box. This feeds the streaming Rust
     ``obj`` converter (bounded memory, all cores, meshopt-compressed) — see ``LabelMaskConverter``.
+    ``origin`` is an ``(x, y, z)`` offset in world units added to every vertex (and so to ``bounds``).
     """
     import numpy as np
     from scipy import ndimage as ndi
@@ -159,8 +169,9 @@ def labelmask_to_objs(
         )
         if len(faces) == 0:
             continue
+        verts = verts + np.asarray(origin, dtype=float)
         name = f"{name_prefix}-{label}"
-        _write_obj(obj_dir / f"{name}.obj", verts, faces)
+        write_obj(obj_dir / f"{name}.obj", verts, faces)
         lo = np.minimum(lo, verts.min(axis=0))
         hi = np.maximum(hi, verts.max(axis=0))
         t: dict[str, Any] = {"name": name}

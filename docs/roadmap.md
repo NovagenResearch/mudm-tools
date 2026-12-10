@@ -164,7 +164,7 @@ maturin) and the full 3D tiling stack. See the
       ~20 minutes. See the [2D tiling guide](guides/2d-tiling.md).
 
 3. **Web viewers** *(shipped)*
-    * **2D Leaflet viewer** (`src/mudm_tools/viewers/viewer2d/`) with a DAPI
+    * **2D viewer** (deck.gl, `src/mudm_tools/viewers/viewer2d/`) with a DAPI
       raster base layer and multi-layer MVT overlays, gene-category color
       mapping, layer toggles, a hover/click info panel, and a dataset selector.
     * **3D Three.js viewer** (`src/mudm_tools/viewers/viewer3d/`) for streaming

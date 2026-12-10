@@ -27,7 +27,10 @@ print(mudm_tools.RUST_AVAILABLE)  # True with prebuilt wheel
 - **Format converters**: Xenium spatial transcriptomics, OBJ meshes, GeoJSON
 - **GeoParquet/Arrow**: Import and export via Apache Arrow
 - **glTF/GLB export**: 3D mesh export with optional Draco compression
+- **OME-Zarr volumes**: `write_ome_zarr_volume` writes a voxel volume as an OME-Zarr 0.5 store (sharded, with a mean pyramid), and the 3D viewer reads such stores beside its brick and shard layouts
+- **OME-Zarr images (2D)**: `write_ome_zarr_image` writes a 2D image as an OME-Zarr 0.5 store (sharded, with a mean pyramid, the source's data type and every channel) beside the picture tiles, `link_ome_zarr_image` lists it in the descriptor, and `read_ome_zarr_region` reads stored values back (`pip install "mudm-tools[zarr]"`). The 2D viewer draws the store, with a window per channel, a switch between the store and the picture tiles, and the stored values under the cursor
 - **Neuroglancer**: Precomputed format for browser-based 3D visualization
+- **Single-file packaging**: `mudm-pack --2d [--keep-tree] [--stacks] <dataset dir>...` packs a 2D raster or vector tile tree into one PMTiles archive read by HTTP byte ranges, and `mudm-pack --2d --unpack <dataset dir>...` restores it; `mudm-pack --3d <dataset dir>...` turns a volume's brick files into one shard file per channel and level, read by HTTP byte ranges, and `mudm-pack --3d --unpack <dataset dir>...` restores the bricks
 - **Multiple output formats**: PBF (MVT), 3D Tiles (GLB), tiled Parquet (ZSTD), Neuroglancer precomputed
 
 ## Quick start

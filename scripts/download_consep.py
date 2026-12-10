@@ -411,6 +411,7 @@ def tile_geojson(output_dir: Path, metadata: dict) -> None:
 
     # Second pass: offset coordinates and add to generator
     total_features = 0
+    total_dropped = 0  # features given an id that reach no tile: not stored
     for gj_path_str, x_off, y_off in image_offsets:
         gj_path = Path(gj_path_str)
         raw = json.loads(gj_path.read_text())
@@ -425,9 +426,16 @@ def tile_geojson(output_dir: Path, metadata: dict) -> None:
 
         geojson_str = json.dumps(raw)
         fids = gen.add_geojson(geojson_str, world_bounds)
-        total_features += len(fids)
+        dropped = gen.last_dropped_count()
+        total_features += len(fids) - dropped
+        total_dropped += dropped
 
     print(f"  Ingested {total_features} features")
+    if total_dropped:
+        print(
+            f"  {total_dropped} of {total_features + total_dropped} features are in no tile "
+            "at the deepest zoom and are not stored"
+        )
 
     # Write Parquet
     parquet_path = output_dir / "tiles.parquet"
@@ -443,6 +451,7 @@ def tile_geojson(output_dir: Path, metadata: dict) -> None:
         "max_zoom": max_zoom,
         "n_images": len(geojson_files),
         "n_features": total_features,
+        **({"dropped_count": total_dropped} if total_dropped else {}),
         "n_parquet_rows": n_rows,
         "image_offsets": [
             {"file": Path(p).stem, "x_offset": xo, "y_offset": yo}

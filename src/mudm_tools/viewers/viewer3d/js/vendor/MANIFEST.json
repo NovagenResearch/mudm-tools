@@ -1,0 +1,12 @@
+{
+  "draco/draco_decoder.wasm": "c55a594e8ffd18426d36b27fea9618af3df5e173640a3e56d46f09d76f0574f2",
+  "draco/draco_wasm_wrapper.js": "e8049906ef3f8f75d3456c22a3f31bfdfe5b5b5bd09ccdec613b9e9a49d554d8",
+  "three/LICENSE": "4c40a1ef62450b857c3b2aaf294936304cd552d965fbcd9d32d4c5bcf4ba4454",
+  "three/build/three.core.js": "ad0eb850a183c828dfb01f45b63920fca0e1b56a0fe9c4f7f6532019f9c48987",
+  "three/build/three.module.js": "c4c0f7bb4cd7c18b1bb04f1c606bbcc58da6430eb7b09b3eb5f2877b87dc115a",
+  "three/examples/jsm/controls/OrbitControls.js": "ffe21e98ec99e876f1865bfc990d2ad302464f6b400f3295571fa5fc41abddfc",
+  "three/examples/jsm/libs/meshopt_decoder.module.js": "01f48524f4bac6141eaba07e94cc36e7ee56f311796fa6117c159842941b0468",
+  "three/examples/jsm/loaders/DRACOLoader.js": "8a90b39b6c0d7faa70410cdd19348029a83a9f2d5f71e11b665a5f48330a4c72",
+  "three/examples/jsm/loaders/GLTFLoader.js": "45139faddd5aaf48ed2d62203d976e5cbd703db1a592de40527f9f6cf58abd44",
+  "three/examples/jsm/utils/BufferGeometryUtils.js": "c25b7930e570e9ec56173cd3b866ec8d2e10016630db3937efb439daf1cedbf6"
+}

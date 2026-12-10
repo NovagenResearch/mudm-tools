@@ -2,21 +2,37 @@
 """HTTP server for muDM tile viewers.
 
 Serves 3D Tiles (GLB) or 2D vector tiles (MVT/PBF) with on-the-fly
-Brotli/gzip compression. Bundles both the Three.js 3D viewer and the
-Leaflet 2D viewer as package data.
+Brotli/gzip compression, concurrently (one thread per connection) and over
+keep-alive HTTP/1.1 connections. Bundles both the Three.js 3D viewer and the
+deck.gl 2D viewer (with its Leaflet page at `leaflet.html`) as package data.
 
 Usage:
     mudm-serve --tiles-base output/                    # 3D viewer (default)
     mudm-serve --tiles-base output/ --viewer 2d        # 2D viewer
     mudm-serve --tiles-base output/ --viewer-dir ./my-viewer  # custom viewer
+
+The bundled viewers load data from the same server, so no CORS header is sent unless
+`--cors` asks for one, and every response says `Cross-Origin-Resource-Policy: same-origin`
+so that other sites cannot embed the files. Folders are never listed, and a request whose
+Host header is not an allowed name is refused (421) as a defence against DNS rebinding.
+
+Regular files answer a single `Range: bytes=...` request with 206 (or 416 when it cannot be
+satisfied), as an object store would, and every response says `Accept-Ranges: bytes`. A malformed
+or multi-range header gets the whole file; a ranged `.glb` is sent raw, not compressed.
 """
 
 import argparse
 import gzip as _gzip
+import ipaddress
 import mimetypes
 import os
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+import re
+import threading
+import urllib.parse
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Literal
 
 try:
     import brotli
@@ -35,6 +51,78 @@ _VIEWERS_DIR = Path(__file__).resolve().parent / "viewers"
 _COMP_CACHE: dict[tuple, tuple[bytes, str]] = {}
 _CACHE_MAX_BYTES = 512 * 1024 * 1024
 _cache_total = 0
+# Guards every read and write of _COMP_CACHE and _cache_total (requests run in threads).
+_COMP_LOCK = threading.Lock()
+
+# Generated on request, not read from disk.
+_DATASETS_JSON = "/tiles2d/datasets.json"
+
+# Host names always accepted in the Host header (compared lower-case, IPv6 in brackets).
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
+_MISDIRECTED_BODY = b"Misdirected Request\n"
+# Host header: a name or a bracketed IPv6 literal, then an optional port.
+_HOST_HEADER_RE = re.compile(r"(\[[^\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
+_HOST_NAME_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?")
+# A serialised origin: scheme://host[:port], with no path.
+_ORIGIN_RE = re.compile(r"[a-z][a-z0-9+.-]*://([a-z0-9_.-]+|\[[0-9a-f:.]+\])(:[0-9]{1,5})?")
+# Browsers serialise an origin without its scheme's default port.
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+# Sent on every response: another origin may not embed the files (<img>, <script>, ...), which
+# would reveal whether a file exists. CORS-mode fetches ignore it, so --cors clients still work.
+_CORP_HEADER = ("Cross-Origin-Resource-Policy", "same-origin")
+# C0 and C1 control characters and DEL, the set the standard request log escapes, percent-encoded
+# instead: no backslash, so that log's own escaping (Python 3.11.1+) does not double it.
+_LOG_ESCAPES = str.maketrans({c: f"%{c:02X}" for c in (*range(0x20), *range(0x7F, 0xA0))})
+
+
+def _log_safe(text: str) -> str:
+    """Client-supplied text for a log line, control characters percent-encoded."""
+    return text.translate(_LOG_ESCAPES)
+
+
+def _host_key(name: str) -> str | None:
+    """A host name as the Host check compares it: lower-case, IPv6 in brackets; None if invalid."""
+    name = name.strip(" \t").lower()  # HTTP's optional whitespace only, never Unicode spaces
+    if not name.isascii():
+        return None
+    bare = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+    if ":" in bare:  # an IPv6 literal
+        try:
+            return f"[{ipaddress.IPv6Address(bare).compressed}]"
+        except ValueError:
+            return None
+    return name if _HOST_NAME_RE.fullmatch(name) else None
+
+
+def _allow_host_arg(value: str) -> str:
+    """argparse type for --allow-host: a host name or address without a port."""
+    key = _host_key(value)
+    if key is None:
+        raise argparse.ArgumentTypeError(
+            f"not a host name or address (give it without a scheme or port): {value!r}"
+        )
+    return key
+
+
+def _cors_arg(value: str) -> str:
+    """argparse type for --cors: '*' or one origin such as https://viewer.example.org.
+
+    The port is written as browsers send it: without leading zeros, and dropped when it is the
+    scheme's default (https://x.org:443 becomes https://x.org), so the header can match.
+    """
+    if value == "*":
+        return value
+    origin = value.lower()
+    m = _ORIGIN_RE.fullmatch(origin)
+    port = int(m.group(2)[1:]) if m and m.group(2) else None
+    if not m or (port is not None and port > 65535):
+        raise argparse.ArgumentTypeError(
+            f"not '*' or an origin such as https://viewer.example.org (no path): {value!r}"
+        )
+    if port is not None:
+        scheme = origin.split("://", 1)[0]
+        origin = origin[: m.start(2)] + ("" if port == _DEFAULT_PORTS.get(scheme) else f":{port}")
+    return origin
 
 
 def get_viewer_dir(name: str) -> Path:
@@ -51,13 +139,69 @@ def get_viewer_dir(name: str) -> Path:
 
 
 class TileHandler(SimpleHTTPRequestHandler):
+    # Keep-alive: every response must carry Content-Length (or close the connection).
+    protocol_version = "HTTP/1.1"
     tiles_base: str = ""
     tiles2d_base: str = ""
     viewer_dir: str = ""
     viewer_2d_dir: str = ""
+    # Access-Control-Allow-Origin value; None sends no CORS header (same-origin viewers only).
+    cors_origin: str | None = None
+    # Names accepted in the Host header (see _host_key); anything else gets 421.
+    allowed_hosts: frozenset[str] = _LOOPBACK_HOSTS
+    # A folder is served only through its index.html; it is never listed.
+    index_pages = ("index.html",)
+
+    @staticmethod
+    def _clean_url_path(path: str) -> str:
+        """Drop query/fragment, percent-decode once, and treat backslashes as separators."""
+        path = path.split("?", 1)[0].split("#", 1)[0]
+        return urllib.parse.unquote(path).replace("\\", "/")
+
+    def _root_for(self, path: str) -> str:
+        """Folder that the route for an already-cleaned URL path maps into."""
+        if path == "/tiles/pyramids.json" or path.startswith(("/neuroglancer/", "/tiles/")):
+            return self.tiles_base
+        if path == "/2d" or path.startswith("/2d/"):
+            return self.viewer_2d_dir
+        if path.startswith("/tiles2d/"):
+            return self.tiles2d_base
+        return self.viewer_dir
+
+    def _is_contained(self, url_path: str) -> bool:
+        """True when the URL maps to a location inside the folder its route serves."""
+        path = self._clean_url_path(url_path)
+        # A NUL cannot be opened. A '..' segment is refused outright: the OS resolves it after
+        # following a symlinked folder, so it could leave the root past the lexical check.
+        if "\x00" in path or ".." in path.split("/"):
+            return False
+        if path == _DATASETS_JSON:
+            return True  # generated response, not a file
+        root = self._root_for(path)
+        if not root:
+            return False
+        try:
+            target = os.path.normpath(self.translate_path(url_path))
+            norm_root = os.path.normpath(os.path.abspath(root))
+            # Lexical containment: a symlinked dataset folder inside the root is served.
+            return os.path.commonpath([target, norm_root]) == norm_root
+        except ValueError:
+            return False
 
     def translate_path(self, path: str) -> str:
-        path = path.split("?", 1)[0].split("#", 1)[0]
+        """Absolute, normalised file path for a URL, so the path checked is the path opened."""
+        fs_path = self._map_path(path)
+        if not fs_path:
+            return fs_path
+        norm = os.path.abspath(fs_path)
+        # Keep a trailing separator: the base handler answers 404 for a file path that ends in one.
+        if fs_path.endswith(("/", os.sep)) and not norm.endswith(os.sep):
+            norm += os.sep
+        return norm
+
+    def _map_path(self, path: str) -> str:
+        """File path for a URL path, per route (not yet normalised)."""
+        path = self._clean_url_path(path)
 
         # Tile manifest
         if path == "/tiles/pyramids.json":
@@ -94,9 +238,8 @@ class TileHandler(SimpleHTTPRequestHandler):
                 if os.path.isfile(asset):
                     return asset
 
-        # 2D tile data
-        if path == "/tiles2d/datasets.json":
-            self._serve_2d_datasets_json()
+        # 2D tile data (datasets.json is generated by do_GET/do_HEAD)
+        if path == _DATASETS_JSON:
             return ""
 
         if path.startswith("/tiles2d/") and self.tiles2d_base:
@@ -113,12 +256,96 @@ class TileHandler(SimpleHTTPRequestHandler):
         rel = path.lstrip("/")
         return os.path.join(self.viewer_dir, rel)
 
-    def do_GET(self):
-        file_path = self.translate_path(self.path)
-        if not file_path:
-            return
+    def _host_values(self) -> list[str]:
+        """Every Host header value; none for HTTP/0.9, where the stdlib sets headers to a dict."""
+        get_all = getattr(self.headers, "get_all", None)
+        return (get_all("Host") or []) if get_all else []
 
-        if self.path.endswith(".glb") and os.path.isfile(file_path):
+    def _request_host(self) -> str | None:
+        """Host header name without its port (see _host_key); None if missing, repeated or bad."""
+        values = self._host_values()
+        if len(values) != 1:
+            return None
+        m = _HOST_HEADER_RE.fullmatch(values[0].strip(" \t"))
+        return _host_key(m.group(1)) if m else None
+
+    def _is_bare_folder(self, fs_path: str) -> bool:
+        """True for a folder without an index page: it gets 404, never a listing."""
+        return os.path.isdir(fs_path) and not any(
+            os.path.isfile(os.path.join(fs_path, name)) for name in self.index_pages
+        )
+
+    def _admit(self) -> bool:
+        """Check the Host header, then the path; on failure send the refusal and return False."""
+        if self._request_host() not in self.allowed_hosts:
+            self._refuse_host()
+            return False
+        url_path = self.path
+        if not self._is_contained(url_path) or self._is_bare_folder(self.translate_path(url_path)):
+            self._refuse()
+            return False
+        return True
+
+    def _refuse(self) -> None:
+        # Escaped here: log_message itself escapes only from Python 3.11.1.
+        self.log_message("%s %s refused", self.command, _log_safe(self.path))
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def _refuse_host(self) -> None:
+        """421 with a fixed body and no CORS or cache headers, for a Host that is not allowed."""
+        self.log_message(
+            "%s %s refused: Host %s not allowed (see --allow-host)",
+            self.command,
+            _log_safe(self.path),
+            _log_safe(", ".join(self._host_values() or ["missing"])),
+        )
+        self.send_response(HTTPStatus.MISDIRECTED_REQUEST)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(_MISDIRECTED_BODY)))
+        self.send_header("Connection", "close")
+        self.send_header(*_CORP_HEADER)
+        self.close_connection = True
+        super().end_headers()  # the base method: of the headers this class adds, only CORP
+        if self.command != "HEAD":
+            self.wfile.write(_MISDIRECTED_BODY)
+
+    def list_directory(self, path):
+        """Never list a folder (send_head calls this for a folder without an index page)."""
+        self._refuse()
+        return None
+
+    def do_HEAD(self):
+        if not self._admit():
+            return
+        if self._clean_url_path(self.path) == _DATASETS_JSON:
+            self._serve_2d_datasets_json()
+            return
+        super().do_HEAD()
+
+    def do_GET(self):
+        if not self._admit():
+            return
+        path = self._clean_url_path(self.path)
+        if path == _DATASETS_JSON:
+            self._serve_2d_datasets_json()
+            return
+        file_path = self.translate_path(self.path)
+
+        range_header = self.headers.get("Range")
+        if range_header and os.path.isfile(file_path):
+            size = os.path.getsize(file_path)
+            spec = _parse_range(range_header, size)
+            if spec == "unsatisfiable":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if spec is not None:
+                self._serve_range(file_path, spec)
+                return
+
+        if not range_header and path.endswith(".glb") and os.path.isfile(file_path):
             accept = self.headers.get("Accept-Encoding", "")
             if (_HAS_BROTLI and "br" in accept) or "gzip" in accept:
                 self._serve_compressed(file_path, accept)
@@ -126,63 +353,127 @@ class TileHandler(SimpleHTTPRequestHandler):
 
         super().do_GET()
 
+    def _serve_range(self, file_path: str, spec: tuple[int, int]) -> None:
+        """206 with the inclusive byte range `spec`, streamed in 1 MiB reads."""
+        start, end = spec
+        length = end - start + 1
+        try:
+            f = open(file_path, "rb")
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            self.send_response(206)
+            self.send_header("Content-Type", self.guess_type(file_path))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
     def _serve_compressed(self, file_path: str, accept: str):
         global _cache_total
         can_br = _HAS_BROTLI and "br" in accept
         preferred = "br" if can_br else "gzip"
         cache_key = (file_path, preferred)
 
-        if cache_key in _COMP_CACHE:
-            comp_data, encoding = _COMP_CACHE[cache_key]
+        with _COMP_LOCK:
+            cached = _COMP_CACHE.get(cache_key)
+        if cached is not None:
+            comp_data, encoding = cached
         else:
-            raw = open(file_path, "rb").read()
+            with open(file_path, "rb") as f:
+                raw = f.read()
             if preferred == "br":
                 comp_data, encoding = brotli.compress(raw, quality=5), "br"
             else:
                 comp_data, encoding = _gzip.compress(raw, compresslevel=6), "gzip"
-            if _cache_total + len(comp_data) < _CACHE_MAX_BYTES:
-                _COMP_CACHE[cache_key] = (comp_data, encoding)
-                _cache_total += len(comp_data)
+            with _COMP_LOCK:
+                if cache_key not in _COMP_CACHE and _cache_total + len(comp_data) < _CACHE_MAX_BYTES:
+                    _COMP_CACHE[cache_key] = (comp_data, encoding)
+                    _cache_total += len(comp_data)
 
         self.send_response(200)
         self.send_header("Content-Type", "model/gltf-binary")
         self.send_header("Content-Length", str(len(comp_data)))
         self.send_header("Content-Encoding", encoding)
         self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "public, max-age=86400")
-        self.end_headers()
+        self.end_headers()  # adds the CORS and Cache-Control headers
         self.wfile.write(comp_data)
 
     def _serve_2d_datasets_json(self):
+        """The generated dataset list; HEAD gets the same headers without the body."""
         import json as _json
 
         datasets = []
         base = Path(self.tiles2d_base) if self.tiles2d_base else None
         if base and base.exists():
             for d in sorted(base.iterdir()):
-                meta_path = d / "metadata.json"
-                if meta_path.exists():
-                    meta = _json.loads(meta_path.read_text())
-                    datasets.append({"id": d.name, "name": meta.get("name", d.name)})
+                # A dataset folder holds tilejson.json (the muDM descriptor) or the older
+                # metadata.json; the name comes from the first of them that has one, else the folder.
+                descriptors = [p for p in (d / "tilejson.json", d / "metadata.json") if p.is_file()]
+                if not descriptors:
+                    continue
+                names = [_json.loads(p.read_text()).get("name") for p in descriptors]
+                datasets.append({"id": d.name, "name": next((n for n in names if n), d.name)})
 
+        body = _json.dumps(datasets).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(_json.dumps(datasets).encode())
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        if self.path.endswith(".glb"):
+        """Add CORP, Accept-Ranges, the CORS header (only with --cors) and Cache-Control, once per response."""
+        self.send_header(*_CORP_HEADER)
+        self.send_header("Accept-Ranges", "bytes")
+        if self.cors_origin:
+            self.send_header("Access-Control-Allow-Origin", self.cors_origin)
+        # self.path is unset when the request line could not be parsed.
+        path = self._clean_url_path(getattr(self, "path", ""))
+        if path.endswith(".glb"):
             self.send_header("Cache-Control", "public, max-age=86400")
-        elif self.path.endswith((".js", ".mjs", ".html", ".json", ".css")):
+        elif path.endswith((".js", ".mjs", ".html", ".json", ".css")):
             self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
 
-def main():
+def _parse_range(value: str, size: int) -> tuple[int, int] | None | Literal["unsatisfiable"]:
+    """Inclusive (first, last) of a single `bytes=` range, None to serve the whole file, or "unsatisfiable"."""
+    value = value.strip()
+    if not value.startswith("bytes="):
+        return None
+    m = re.fullmatch(r"(\d*)\s*-\s*(\d*)", value[len("bytes="):].strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return None
+    first, last = m.group(1), m.group(2)
+    if not first:  # suffix: the last n bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            return "unsatisfiable"
+        return (max(size - n, 0), size - 1)
+    a = int(first)
+    if last and int(last) < a:
+        return None
+    if a >= size:
+        return "unsatisfiable"
+    return (a, min(int(last), size - 1) if last else size - 1)
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Serve muDM tile viewer")
+    parser.add_argument(
+        "--host", type=str, default="127.0.0.1", help="Bind address (default: 127.0.0.1)"
+    )
     parser.add_argument("--port", type=int, default=8080, help="Port (default: 8080)")
     parser.add_argument(
         "--tiles-base", type=str, required=True, help="Directory containing pyramids.json"
@@ -200,7 +491,30 @@ def main():
     parser.add_argument(
         "--viewer-dir", type=str, default=None, help="Custom viewer directory (overrides --viewer)"
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--cors",
+        nargs="?",
+        const="*",
+        default=None,
+        type=_cors_arg,
+        metavar="ORIGIN",
+        help="Let pages from another origin read the served files: bare --cors sends "
+        "Access-Control-Allow-Origin: *, --cors ORIGIN sends that origin (default: no CORS header)",
+    )
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        type=_allow_host_arg,
+        metavar="NAME",
+        help="Also accept requests whose Host header names NAME (repeatable). localhost, "
+        "127.0.0.1, [::1] and the --host address are always accepted; other names get 421.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     tiles_base = os.path.abspath(args.tiles_base)
 
@@ -229,18 +543,23 @@ def main():
     TileHandler.tiles2d_base = os.path.abspath(args.tiles2d_base) if args.tiles2d_base else ""
     TileHandler.viewer_dir = viewer_dir
     TileHandler.viewer_2d_dir = viewer_2d_dir
+    TileHandler.cors_origin = args.cors
+    bound = _host_key(args.host)
+    TileHandler.allowed_hosts = _LOOPBACK_HOSTS.union(args.allow_host, [bound] if bound else [])
 
     comp = "Brotli" if _HAS_BROTLI else "gzip (install 'brotli' for better compression)"
     print(f"Compression: {comp}")
-    print(f"Viewer:      http://localhost:{args.port} ({args.viewer})")
+    print(f"Viewer:      http://{args.host}:{args.port} ({args.viewer})")
     if viewer_2d_dir:
-        print(f"2D Viewer:   http://localhost:{args.port}/2d/")
+        print(f"2D Viewer:   http://{args.host}:{args.port}/2d/")
     print(f"Tiles:       {tiles_base}")
     if TileHandler.tiles2d_base:
         print(f"2D Tiles:    {TileHandler.tiles2d_base}")
+    if args.cors:
+        print(f"CORS:        {args.cors}")
     print("Press Ctrl+C to stop")
 
-    server = HTTPServer(("", args.port), TileHandler)
+    server = ThreadingHTTPServer((args.host, args.port), TileHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

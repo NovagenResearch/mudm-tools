@@ -1,0 +1,1276 @@
+"""2D viewer: the default page is the deck.gl page, the Leaflet page is kept (static checks and node tests).
+
+The faults a default page must not have are run in node: the deck page's own script, with the browser
+around it stood in for (a DOM made from the page's body, deck.gl's classes, the server behind fetch).
+"""
+
+import json
+import re
+import shutil
+import subprocess
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+V2 = Path(__file__).resolve().parents[1] / "src" / "mudm_tools" / "viewers" / "viewer2d"
+JS = V2 / "js"
+DECK = JS / "deck"
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _title(html: str) -> str:
+    return re.search(r"<title>(.*?)</title>", html, re.S).group(1).strip()
+
+
+def _addresses(html: str) -> list[str]:
+    return re.findall(r'\b(?:src|href)="([^"]*)"', html)
+
+
+def test_the_default_page_is_the_deck_page():
+    html = _text(V2 / "index.html")
+    gl = html.index('src="js/vendor/deck.gl.min.js"')
+    reader = html.index('src="js/vendor/pmtiles.js"')
+    main = re.search(r'<script type="module" src="js/deck/main\.js\?v=\d+"></script>', html)
+    assert main, "the deck script is not loaded as a module"
+    assert gl < reader < main.start()
+    assert not [a for a in _addresses(html) if re.match(r"https?://", a)]
+    assert _title(html) == "muDM 2D Viewer"
+
+
+def test_the_leaflet_page_is_kept():
+    html = _text(V2 / "leaflet.html")
+    vector_grid = html.index('src="js/Leaflet.VectorGrid.bundled.js"')
+    reader = html.index('src="js/vendor/pmtiles.js"')
+    main = re.search(r'<script type="module" src="js/main\.js\?v=\d+"></script>', html)
+    assert main, "the Leaflet script is not loaded as a module"
+    assert vector_grid < reader < main.start()
+    assert _title(html) == "muDM 2D Viewer (Leaflet)"
+    assert not (V2 / "deck.html").exists()
+
+
+@pytest.mark.parametrize("page", ["index.html", "leaflet.html"])
+def test_every_local_file_a_page_names_exists(page):
+    local = [a for a in _addresses(_text(V2 / page)) if not re.match(r"[a-z]+:|//|#", a)]
+    assert local
+    missing = [a for a in local if not (V2 / a.split("?")[0]).is_file()]
+    assert not missing
+
+
+def test_the_first_view_comment_carries_the_two_marker_words():
+    main = _text(DECK / "main.js")
+    fn = main.index("function _firstView")
+    block = main[:fn].split("\n")
+    lines = []
+    for line in reversed(block[:-1]):
+        if not line.startswith("//"):
+            break
+        lines.append(line)
+    comment = "\n".join(reversed(lines))
+    assert comment, "no comment directly above _firstView"
+    for word in ("muDM-min-zoom", "muDM-cap-maxzoom"):
+        assert main.count(word) == 1, word
+        assert word in comment, word
+
+
+def _node():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    return node
+
+
+@pytest.mark.parametrize("name", ["edges", "mvtKeys", "numericProps", "style", "tiles", "webgl"])
+def test_deck_unit_tests(name):
+    r = subprocess.run(
+        [_node(), "--test", str(DECK / f"{name}.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_tile_load_counter_unit_tests():
+    r = subprocess.run(
+        [_node(), "--test", str(JS / "TileLoadCounter.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_the_worker_is_named_relative_to_the_page():
+    main = _text(DECK / "main.js")
+    m = re.search(r"new URL\('([^']+)', document\.baseURI\)", main)
+    assert m and m.group(1) == "js/vendor/loaders.gl-mvt-worker.js"
+    assert (V2 / m.group(1)).is_file()
+
+
+def test_the_pages_name_the_new_versions():
+    index = _text(V2 / "index.html")
+    assert 'src="js/deck/main.js?v=5"' in index
+    assert 'href="css/deck.css?v=3"' in index
+    assert 'src="js/main.js?v=40"' in _text(V2 / "leaflet.html")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The deck page in node. Its script runs from its own text, with its imports made absolute; the browser is
+# stood in for: a small DOM made from the page's body, deck.gl's classes (which record what the page makes
+# of them), and a server behind fetch whose answers each scenario sets.
+
+_VOID = {"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
+
+
+class _Body(HTMLParser):
+    """A page's body as nested lists, [tag, {attribute: value}, [children]], text as strings; no scripts."""
+
+    def __init__(self):
+        super().__init__()
+        self.tree = None
+        self._open = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            self.tree = ["body", {}, []]
+            self._open = [self.tree]
+        elif self._open and tag != "script":
+            node = [tag, {k: "" if v is None else v for k, v in attrs}, []]
+            self._open[-1][2].append(node)
+            if tag not in _VOID:
+                self._open.append(node)
+
+    def handle_endtag(self, tag):
+        if tag == "body":
+            self._open = []
+        elif self._open and tag != "script" and tag not in _VOID:
+            self._open.pop()
+
+    def handle_data(self, data):
+        if self._open and data.strip():
+            self._open[-1][2].append(data.strip())
+
+
+def _body(page: str) -> str:
+    parser = _Body()
+    parser.feed(_text(V2 / page))
+    return json.dumps(parser.tree)
+
+
+def _page_module() -> str:
+    """The deck page's script with every import made absolute, so that node can run it from its text."""
+    src = _text(DECK / "main.js")
+    out = re.sub(
+        r"(from ')(\.{1,2}/[^']+)(')",
+        lambda m: m.group(1) + (DECK / m.group(2)).resolve().as_uri() + m.group(3),
+        src,
+    )
+    assert "from '." not in out
+    return out
+
+
+def _load_dataset(script: str) -> str:
+    """A page script's loadDataset, from its keyword to its closing brace."""
+    start = script.index("async function loadDataset(")
+    return script[start : script.index("\n}\n", start) + 2]
+
+
+def _first_await(body: str) -> int:
+    """Where the first `await` outside a comment is."""
+    for m in re.finditer(r"\bawait\b", body):
+        if "//" not in body[body.rfind("\n", 0, m.start()) + 1 : m.start()]:
+            return m.start()
+    raise AssertionError("no await")
+
+
+_BROWSER = r"""
+import assert from 'node:assert/strict';
+const [, script, bodyTree, jsUrl] = process.argv;
+
+// ---- A small DOM: the page's body made from its HTML; elements found by id and by simple selectors
+// (tag, #id, .class, descendants, lists). innerHTML is kept as the string set; its text is that string
+// without tags.
+function textNode(data) {
+  return { nodeType: 3, parentNode: null, data: String(data), get textContent() { return this.data; } };
+}
+function descendants(e) {
+  const out = [];
+  for (const c of e.childNodes) if (c.nodeType === 1) out.push(c, ...descendants(c));
+  return out;
+}
+function matchesOne(e, simple) {
+  const m = /^([a-z0-9]*)((?:[#.][\w-]+)*)$/i.exec(simple);
+  if (!m) throw new Error('a selector this DOM does not read: ' + simple);
+  if (m[1] && e.tagName !== m[1].toUpperCase()) return false;
+  return (m[2].match(/[#.][\w-]+/g) || []).every((p) =>
+    (p[0] === '#' ? e.id === p.slice(1) : e.classList.contains(p.slice(1))));
+}
+function matches(e, selector) {
+  return selector.split(',').some((one) => {
+    const parts = one.trim().split(/\s+/);
+    if (!matchesOne(e, parts[parts.length - 1])) return false;
+    let i = parts.length - 2;
+    for (let p = e.parentNode; p && i >= 0; p = p.parentNode) if (matchesOne(p, parts[i])) i--;
+    return i < 0;
+  });
+}
+function element(tag) {
+  const listeners = {};
+  const e = {
+    nodeType: 1, tagName: tag.toUpperCase(), id: '', className: '', parentNode: null, childNodes: [], html: '',
+    hidden: false, value: '', checked: false, type: '', title: '', href: '', dataset: {}, attributes: {},
+    style: { setProperty(name, value) { this[name] = value; } },
+    clientWidth: 800, clientHeight: 600,
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); },
+    get firstChild() { return this.childNodes[0] || null; },
+    get nextSibling() {
+      const s = this.parentNode ? this.parentNode.childNodes : [];
+      return s[s.indexOf(this) + 1] || null;
+    },
+    get classList() {
+      const names = () => this.className.split(/\s+/).filter(Boolean);
+      return {
+        contains: (c) => names().includes(c),
+        add: (...cs) => { this.className = [...new Set([...names(), ...cs])].join(' '); },
+        remove: (...cs) => { this.className = names().filter((c) => !cs.includes(c)).join(' '); },
+      };
+    },
+    get textContent() {
+      return this.html.replace(/<[^>]*>/g, '') + this.childNodes.map((n) => n.textContent).join('');
+    },
+    set textContent(t) { this.html = ''; this.childNodes = []; if (String(t)) this.appendChild(textNode(t)); },
+    get innerHTML() {
+      return this.html + this.childNodes.map((n) => (n.nodeType === 1 ? n.innerHTML : n.data)).join('');
+    },
+    set innerHTML(h) { this.childNodes = []; this.html = String(h); },
+    appendChild(n) { return this.insertBefore(n, null); },
+    insertBefore(n, ref) {
+      if (n.parentNode) n.parentNode.removeChild(n);
+      const at = ref ? this.childNodes.indexOf(ref) : -1;
+      if (at < 0) this.childNodes.push(n); else this.childNodes.splice(at, 0, n);
+      n.parentNode = this;
+      return n;
+    },
+    removeChild(n) { this.childNodes.splice(this.childNodes.indexOf(n), 1); n.parentNode = null; return n; },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    after(n) { this.parentNode.insertBefore(n, this.nextSibling); },
+    setAttribute(k, v) { this.attributes[k] = String(v); },
+    getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+    querySelectorAll(selector) { return descendants(this).filter((d) => matches(d, selector)); },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    closest(selector) {
+      for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (matches(n, selector)) return n;
+      return null;
+    },
+    addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter((f) => f !== fn); },
+    fire(type, event = {}) {
+      for (const fn of [...(listeners[type] || [])]) fn(Object.assign({ target: e, stopPropagation() {} }, event));
+    },
+  };
+  return e;
+}
+function build(node) {
+  if (typeof node === 'string') return textNode(node);
+  const [tag, attributes, kids] = node;
+  const e = element(tag);
+  for (const [k, v] of Object.entries(attributes)) {
+    if (k === 'id') e.id = v;
+    else if (k === 'class') e.className = v;
+    else if (k === 'hidden') e.hidden = true;
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.appendChild(build(k));
+  return e;
+}
+const body = build(JSON.parse(bodyTree));
+const byId = (id) => descendants(body).find((e) => e.id === id) || null;
+// The dataset selector as a browser has it: one option selected, the first by default, or none once its index is
+// set to -1 or its value names no option; its value is the selected option's.
+function selectLike(select) {
+  let index = null;
+  const options = () => select.querySelectorAll('option');
+  Object.defineProperty(select, 'selectedIndex', {
+    get() { const n = options().length; return index === null || index >= n ? (n ? 0 : -1) : index; },
+    set(i) { index = Number(i) >= 0 && Number(i) < options().length ? Number(i) : -1; },
+  });
+  Object.defineProperty(select, 'value', {
+    get() { const o = options()[select.selectedIndex]; return o ? o.value : ''; },
+    set(v) { index = options().findIndex((o) => o.value === String(v)); },
+  });
+}
+if (byId('dataset-select')) selectLike(byId('dataset-select'));
+
+// What a canvas answers when asked for a context (a WebGL2 context by default); every kind asked is recorded.
+let webgl2 = () => ({ getExtension: () => null });
+const contextsAsked = [];
+globalThis.document = {
+  body, baseURI: 'http://localhost/viewer2d/',
+  getElementById: byId,
+  createElement(tag) {
+    const e = element(tag);
+    if (tag === 'canvas') e.getContext = (kind) => { contextsAsked.push(kind); return webgl2(kind); };
+    return e;
+  },
+  createTextNode: textNode,
+  querySelectorAll: (selector) => body.querySelectorAll(selector),
+  querySelector: (selector) => body.querySelector(selector),
+};
+globalThis.window = globalThis;
+
+// ---- deck.gl: every Deck and layer the page makes is kept with its props; nothing is drawn.
+class Layer { constructor(props) { this.props = props; } }
+const decks = [];
+globalThis.deck = {
+  Deck: class {
+    constructor(props) { this.props = Object.assign({}, props); decks.push(this); }
+    setProps(props) { Object.assign(this.props, props); }
+    getViewports() { return [{ unproject: ([x, y]) => [x / 4, y / 4] }]; }
+  },
+  OrthographicView: class {},
+  // Keeps the keys it was built with, so a scenario can read what a transition runs over.
+  LinearInterpolator: class { constructor(keys) { this.keys = keys; } },
+  DataFilterExtension: class {}, _Tileset2D: class {},
+  TileLayer: class extends Layer {}, MVTLayer: class extends Layer {}, BitmapLayer: class extends Layer {},
+  SolidPolygonLayer: class extends Layer {}, GeoJsonLayer: class extends Layer {},
+};
+
+// ---- The server: every address asked for is recorded; one without an answer is missing (404).
+const requests = [];
+const answers = new Map();
+const missing = () => ({ ok: false, status: 404, json: async () => { throw new SyntaxError('not JSON'); } });
+const found = (content) => ({ ok: true, status: 200, json: async () => structuredClone(content) });
+globalThis.fetch = async (url) => {
+  requests.push(String(url));
+  const answer = answers.get(String(url));
+  return answer ? answer() : missing();
+};
+function descriptor(id) {
+  return {
+    name: 'Dataset ' + id, um_per_px: 0.5,
+    raster: { image_size_px: [1024, 768], max_zoom: 2, tile_size: 256 },
+    vectors: { path: 'vectors/{z}/{x}/{y}.pbf',
+               layers: [{ id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 2, color: '#ff8800' }] },
+    properties: { Tissue: 'tissue of ' + id },
+  };
+}
+function datasets(...list) {
+  answers.set('/tiles2d/datasets.json', async () => found(list.map((id) => ({ id, name: 'Dataset ' + id }))));
+}
+function serve(id) { answers.set(`/tiles2d/${id}/metadata.json`, async () => found(descriptor(id))); }
+function fail(id, message) { answers.set(`/tiles2d/${id}/metadata.json`, async () => { throw new Error(message); }); }
+// A descriptor that comes when the scenario says: .serve(), or .fail(message).
+function slow(id) {
+  let answer;
+  const promise = new Promise((resolve, reject) => {
+    answer = { serve: () => resolve(found(descriptor(id))), fail: (message) => reject(new Error(message)) };
+  });
+  answers.set(`/tiles2d/${id}/metadata.json`, () => promise);
+  return answer;
+}
+// Any address answered when the scenario says: .serve(content), or .missing().
+function pending(url) {
+  let answer;
+  const promise = new Promise((resolve) => {
+    answer = { serve: (content) => resolve(found(content)), missing: () => resolve(missing()) };
+  });
+  answers.set(url, () => promise);
+  return answer;
+}
+
+const warnings = [];
+console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+const rejections = [];
+process.on('unhandledRejection', (reason) => { rejections.push(String(reason)); });
+async function settle() { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); }
+
+// ---- The page.
+const { InfoPanel } = await import(new URL('InfoPanel.js', jsUrl));
+async function openPage(search = '') {
+  globalThis.location = { search };
+  await import('data:text/javascript;base64,' + Buffer.from(script).toString('base64'));
+  await settle();
+}
+const select = () => byId('dataset-select');
+// A visitor's choice in the selector: as in a browser, `change` comes only when the selection changes.
+function choose(id) {
+  const before = select().selectedIndex;
+  select().value = id;
+  if (select().selectedIndex !== before) select().fire('change');
+}
+const layers = () => (decks.length ? decks[0].props.layers : []);
+const ids = () => layers().map((l) => l.props.id);
+// deck.gl 9.4.2 draws the per-axis zoom when the view state has one, and `zoom` otherwise.
+const handed = () => decks[0].props.viewState;
+const drawnZoom = () => handed().zoomX ?? handed().zoom;
+// A view state as deck.gl reports it (a wheel step, a drag, a step of a transition): the per-axis zoom keys
+// and its own limits come with it.
+function fromDeck(zoom, target = [500, 400], interactionState = {}, extra = {}) {
+  decks[0].props.onViewStateChange({
+    interactionState,
+    viewState: {
+      height: 600, maxBounds: null, maxBoundsPadding: 0, maxZoomX: Infinity, maxZoomY: Infinity,
+      minZoomX: -Infinity, minZoomY: -Infinity, rubberBand: false, target, width: 800, zoom,
+      zoomAxis: 'all', zoomX: zoom, zoomY: zoom, ...extra,
+    },
+  });
+}
+const click = (id) => byId(id).fire('click');
+const vectorLayer = () => layers().find((l) => l instanceof deck.MVTLayer);
+// The addresses the layers drawn ask for, for their first tile.
+async function tileRequests() {
+  const from = requests.length;
+  for (const l of layers()) {
+    const signal = new AbortController().signal;
+    if (l.props.getTileData) await l.props.getTileData({ index: { x: 0, y: 0, z: 0 }, signal });
+    if (l instanceof deck.MVTLayer) {
+      await l.props.fetch(l.props.data, { loadOptions: { mvt: { tileIndex: { x: 0, y: 0, z: 0 } } }, signal });
+    }
+  }
+  return requests.slice(from);
+}
+// A click on the cell layer's box in the layer panel: the page draws its layers again.
+function toggleCells() {
+  const row = byId('layer-toggles').querySelectorAll('.layer-toggle')
+    .find((r) => r.textContent.includes('Cell Boundaries'));
+  const box = row.querySelector('input');
+  box.checked = !box.checked;
+  box.fire('change');
+}
+const notes = () => byId('layer-toggles').querySelectorAll('.raster-note').map((n) => n.textContent);
+const info = () => byId('info-content').textContent;
+const feature = (cell) => ({ object: { properties: { layerName: 'cells', cell_id: cell } }, index: -1 });
+const descriptorAsks = (id) => requests.filter((u) => u === `/tiles2d/${id}/metadata.json`).length;
+"""
+
+
+def _run(script: str, scenario: str, page: str = "index.html") -> None:
+    r = subprocess.run(
+        [
+            _node(),
+            "--input-type=module",
+            "-e",
+            _BROWSER + scenario,
+            script,
+            _body(page),
+            JS.as_uri() + "/",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.strip().endswith("ok"), r.stdout + r.stderr
+
+
+_NO_WEBGL2 = r"""
+webgl2 = __CANVAS__;
+await openPage('?dataset=x&debug');
+assert.equal(decks.length, 0);                       // no map
+assert.deepEqual(requests, []);                      // no datasets.json, nothing at all
+assert.deepEqual(contextsAsked, ['webgl2']);
+assert.equal(globalThis._deckViewer, undefined);
+const map = byId('map');
+const sentence = 'This viewer needs WebGL2, which this browser does not provide.';
+const links = map.querySelectorAll('a');
+assert.equal(links.length, 1);
+assert.equal(links[0].textContent, 'Open the Leaflet viewer');
+assert.equal(links[0].href, 'leaflet.html?dataset=x&debug');
+assert.equal(map.textContent, sentence + 'Open the Leaflet viewer');
+assert.ok(body.classList.contains('without-webgl2'), body.className);   // the controls that do nothing go
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+@pytest.mark.parametrize(
+    "canvas",
+    ["() => null", "() => { throw new Error('WebGL2 is blocklisted on this GPU'); }"],
+    ids=["null", "throws"],
+)
+def test_without_webgl2_the_page_says_so_and_makes_no_map(canvas):
+    _run(_page_module(), _NO_WEBGL2.replace("__CANVAS__", canvas))
+
+
+def _css_rules(css: str) -> list[tuple[list[str], str]]:
+    """Each rule of a stylesheet as (its selectors, its declarations), comments left out."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    return [
+        ([s.strip() for s in selectors.split(",")], body)
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+    ]
+
+
+def _z_index(declarations: str) -> int:
+    m = re.search(r"z-index\s*:\s*(\d+)", declarations)
+    return int(m.group(1)) if m else 0
+
+
+# Every control of the page sits in one of these; without WebGL2 none of them does anything.
+_CONTROLS = [
+    "#dataset-selector",
+    "#controls-topleft",
+    "#controls-bottomright",
+    "#layer-panel",
+    "#info-panel",
+]
+
+
+def test_without_webgl2_only_the_message_is_shown_and_it_is_on_top():
+    rules = _css_rules(_text(V2 / "css" / "deck.css"))
+    hidden = {
+        s.removeprefix("body.without-webgl2 ")
+        for selectors, body in rules
+        if re.search(r"display\s*:\s*none", body)
+        for s in selectors
+        if s.startswith("body.without-webgl2 ")
+    }
+    assert set(_CONTROLS) <= hidden, sorted(set(_CONTROLS) - hidden)
+    # The message is above every panel.
+    note = max(_z_index(body) for selectors, body in rules if ".no-webgl2" in selectors)
+    panels = [
+        _z_index(body)
+        for selectors, body in _css_rules(_text(V2 / "css" / "style.css")) + rules
+        if any(s in _CONTROLS for s in selectors)
+    ]
+    assert panels and note > max(panels), (note, panels)
+    # The map, where the message goes, comes first; every other focusable element is inside a control hidden then.
+    parser = _Body()
+    parser.feed(_text(V2 / "index.html"))
+    first = next(k for k in parser.tree[2] if not isinstance(k, str))
+    assert first[1].get("id") == "map"
+
+    def focusable_outside(node, inside):
+        tag, attributes, kids = node
+        here = inside or ("#" + attributes.get("id", "")) in _CONTROLS
+        found = (
+            []
+            if here or tag not in ("a", "button", "input", "select", "textarea")
+            else [attributes]
+        )
+        return found + [
+            f for k in kids if not isinstance(k, str) for f in focusable_outside(k, here)
+        ]
+
+    assert not focusable_outside(parser.tree, False)
+
+
+_FAILED_AFTER_A = r"""
+datasets('A', 'B', 'C');
+serve('A');
+fail('B', 'the server did not answer');
+await openPage();
+assert.equal(decks.length, 1);
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+
+choose('B');
+await settle();
+assert.deepEqual(rejections, []);
+const note = 'Dataset B cannot be loaded: the server did not answer';
+assert.deepEqual(notes(), [note]);
+assert.ok(warnings.includes(note), warnings.join('\n'));
+assert.equal(select().value, 'A');
+assert.equal(_deckViewer.metadata.name, 'Dataset A');
+assert.equal(byId('properties-panel').hidden, false);
+assert.match(byId('properties-content').textContent, /tissue of A/);
+
+// A toggle draws the layers again: they are dataset A's, under A's ids, and ask for A's tiles.
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+assert.ok(vectorLayer().props.data.startsWith('/tiles2d/A/vectors/'));
+assert.deepEqual(await tileRequests(), ['/tiles2d/A/raster/0/0/0.png', '/tiles2d/A/vectors/0/0/0.pbf']);
+assert.deepEqual(requests.filter((u) => u.includes('/B/')), ['/tiles2d/B/tilejson.json', '/tiles2d/B/metadata.json']);
+
+// B can be chosen again: its descriptor is asked for again, and B is drawn when it comes.
+serve('B');
+choose('B');
+await settle();
+assert.equal(descriptorAsks('B'), 2);
+assert.deepEqual(ids(), ['raster-B', 'vector-B']);
+assert.equal(select().value, 'B');
+assert.deepEqual(notes(), []);
+assert.deepEqual(rejections, []);
+
+// A dataset with no descriptor at either address (both answered 404) is said with the status, not a parser's words.
+choose('C');
+await settle();
+assert.deepEqual(notes(), ['Dataset C cannot be loaded: HTTP 404']);
+assert.equal(select().value, 'B');
+assert.deepEqual(ids(), ['raster-B', 'vector-B']);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+# A stack shown, then a failed switch: its slider and its channel rows still drive it, and ask for its tiles.
+_FAILED_AFTER_A_STACK = r"""
+const stack = (id) => ({
+  name: 'Dataset ' + id, um_per_px: 0.5, depth: { slice_count: 5 },
+  rasters: [
+    { id: '405', name: 'Nuclei', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+      tile_size: 256, is_default: true },
+    { id: '488', name: 'Membrane', path: 'raster/488/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+      tile_size: 256 },
+  ],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: [{ id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 2 }] },
+});
+datasets('A', 'B');
+answers.set('/tiles2d/A/metadata.json', async () => found(stack('A')));
+fail('B', 'the server did not answer');
+await openPage();
+choose('B');
+await settle();
+assert.deepEqual(rejections, []);
+
+const slider = byId('z-sl');                  // the slice slider moves A's stack ...
+slider.value = '3';
+slider.fire('input');
+await settle();
+for (const l of layers()) if (l.props.id.endsWith('-z003')) l.props.onViewportLoad();
+await settle();
+assert.equal(byId('z-lab').textContent, '3');
+assert.equal(_deckViewer.slice.shown, 3);
+const second = byId('channel-control').querySelectorAll('.ch-row').find((r) => r.dataset.ch === '1');
+second.querySelector('.ch-on').checked = true;    // ... and a channel turned on is A's
+second.querySelector('.ch-on').fire('change');
+await settle();
+assert.ok(ids().includes('ch-A-tiles-1-z003'), ids().join());
+assert.ok(ids().every((id) => !id.includes('B')), ids().join());
+const asked = await tileRequests();
+assert.ok(asked.includes('/tiles2d/A/raster/488/z003/0/0/0.png'), asked.join());
+assert.ok(asked.every((u) => u.startsWith('/tiles2d/A/')), asked.join());
+console.log('ok');
+"""
+
+
+def test_a_failed_descriptor_leaves_the_shown_dataset_as_it_is():
+    _run(_page_module(), _FAILED_AFTER_A)
+    _run(_page_module(), _FAILED_AFTER_A_STACK)
+
+
+_FIRST_FAILS = r"""
+datasets('B', 'A');
+fail('B', 'the server did not answer');
+await openPage();
+assert.deepEqual(rejections, []);
+const note = 'Dataset B cannot be loaded: the server did not answer';
+// In the layer panel as the page has it before any dataset is shown.
+assert.deepEqual(notes(), [note]);
+assert.ok(warnings.includes(note), warnings.join('\n'));
+assert.deepEqual(ids(), []);
+assert.equal(byId('properties-panel').hidden, true);
+// Nothing is shown, so no dataset is selected: choosing any, the failed one included, is a change.
+assert.equal(select().selectedIndex, -1);
+assert.equal(select().value, '');
+
+// A second try asks for the descriptor again.
+serve('B');
+choose('B');
+await settle();
+assert.equal(descriptorAsks('B'), 2);
+assert.deepEqual(ids(), ['raster-B', 'vector-B']);
+assert.equal(select().value, 'B');
+assert.deepEqual(notes(), []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_first_dataset_failing_says_so():
+    _run(_page_module(), _FIRST_FAILS)
+
+
+# A switch fails while the previous one is half built: its descriptor is in, its colour map is not yet, so the
+# dataset shown before is gone and the next one is not drawn.
+_FAILED_WHILE_HALF_BUILT = r"""
+datasets('A', 'B', 'C');
+serve('A');
+await openPage();
+serve('B');
+const colourMapB = pending('/tiles2d/B/gene_colormap.json');
+fail('C', 'the server did not answer');
+choose('B');
+await settle();
+assert.deepEqual(ids(), []);
+choose('C');
+await settle();
+assert.deepEqual(notes(), ['Dataset C cannot be loaded: the server did not answer']);
+assert.deepEqual(ids(), []);
+// Nothing is shown, so no dataset is selected.
+assert.equal(select().selectedIndex, -1);
+assert.equal(select().value, '');
+// B's switch was given up: its colour map finishes nothing.
+colourMapB.missing();
+await settle();
+assert.deepEqual(ids(), []);
+assert.equal(select().selectedIndex, -1);
+
+// The failed dataset itself can be chosen again.
+serve('C');
+choose('C');
+await settle();
+assert.equal(descriptorAsks('C'), 2);
+assert.deepEqual(ids(), ['raster-C', 'vector-C']);
+assert.equal(select().value, 'C');
+assert.deepEqual(notes(), []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_a_failure_with_nothing_drawn_selects_no_dataset():
+    _run(_page_module(), _FAILED_WHILE_HALF_BUILT)
+
+
+# The colour map of a switch given up arrives after the next dataset is drawn: it colours nothing.
+_GIVEN_UP_COLOUR_MAP = r"""
+const colourMap = (color, fallback) => ({ categories: { Markers: { color, genes: ['Alpha', 'Beta'] } },
+                                          default_color: fallback });
+datasets('A', 'B', 'C', 'D');
+serve('A');
+await openPage();
+
+// C has a colour map of its own.
+serve('B');
+let colourMapB = pending('/tiles2d/B/gene_colormap.json');
+serve('C');
+answers.set('/tiles2d/C/gene_colormap.json', async () => found(colourMap('#00ff00', '#0000ff')));
+choose('B');
+await settle();
+choose('C');
+await settle();
+assert.deepEqual(ids(), ['raster-C', 'vector-C']);
+assert.deepEqual(_deckViewer.env.colors.get('Alpha'), [0, 255, 0]);
+colourMapB.serve(colourMap('#ff0000', '#ffff00'));
+await settle();
+assert.equal(_deckViewer.metadata.name, 'Dataset C');
+assert.deepEqual(_deckViewer.env.colors.get('Alpha'), [0, 255, 0]);
+assert.deepEqual(_deckViewer.env.defaultRgb, [0, 0, 255]);
+
+// D has none.
+colourMapB = pending('/tiles2d/B/gene_colormap.json');
+serve('D');
+choose('B');
+await settle();
+choose('D');
+await settle();
+assert.deepEqual(ids(), ['raster-D', 'vector-D']);
+assert.equal(_deckViewer.env.colors, null);
+colourMapB.serve(colourMap('#ff0000', '#ffff00'));
+await settle();
+assert.equal(_deckViewer.metadata.name, 'Dataset D');
+assert.equal(_deckViewer.env.colors, null);
+assert.notDeepEqual(_deckViewer.env.defaultRgb, [255, 255, 0]);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_colour_map_of_a_switch_given_up_colours_nothing():
+    _run(_page_module(), _GIVEN_UP_COLOUR_MAP)
+
+
+_REDRAW_DURING_THE_WAIT = r"""
+datasets('A', 'B');
+serve('A');
+await openPage();
+const b = slow('B');
+choose('B');
+await settle();
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+assert.ok(vectorLayer().props.data.startsWith('/tiles2d/A/vectors/'));
+assert.deepEqual(await tileRequests(), ['/tiles2d/A/raster/0/0/0.png', '/tiles2d/A/vectors/0/0/0.pbf']);
+
+b.serve();
+await settle();
+assert.deepEqual(ids(), ['raster-B', 'vector-B']);
+assert.ok(vectorLayer().props.data.startsWith('/tiles2d/B/vectors/'));
+assert.deepEqual(await tileRequests(), ['/tiles2d/B/raster/0/0/0.png', '/tiles2d/B/vectors/0/0/0.pbf']);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_a_redraw_during_the_wait_draws_the_previous_dataset():
+    _run(_page_module(), _REDRAW_DURING_THE_WAIT)
+
+
+_ABANDONED_SWITCH = r"""
+datasets('A', 'B', 'C', 'D', 'E', 'F');
+serve('A');
+await openPage();
+
+// A -> B (slow) -> C (slow); C answers first, B after it: C is drawn, the selector says C.
+const b = slow('B'), c = slow('C');
+choose('B');
+choose('C');
+await settle();
+c.serve();
+await settle();
+b.serve();
+await settle();
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-C', 'vector-C']);
+assert.deepEqual(await tileRequests(), ['/tiles2d/C/raster/0/0/0.png', '/tiles2d/C/vectors/0/0/0.pbf']);
+assert.equal(select().value, 'C');
+assert.equal(_deckViewer.metadata.name, 'Dataset C');
+
+// C -> D (slow) -> E (slow); D answers while E still loads: C stays drawn, under its own ids.
+const d = slow('D'), e = slow('E');
+choose('D');
+choose('E');
+await settle();
+d.serve();
+await settle();
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-C', 'vector-C']);
+assert.deepEqual(await tileRequests(), ['/tiles2d/C/raster/0/0/0.png', '/tiles2d/C/vectors/0/0/0.pbf']);
+assert.equal(_deckViewer.metadata.name, 'Dataset C');
+e.serve();
+await settle();
+assert.deepEqual(ids(), ['raster-E', 'vector-E']);
+assert.equal(select().value, 'E');
+
+// E -> F (slow) -> A; F fails after A is drawn: that switch was given up, so it says and changes nothing.
+const f = slow('F');
+choose('F');
+choose('A');
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+f.fail('the server did not answer');
+await settle();
+assert.deepEqual(rejections, []);
+assert.deepEqual(notes(), []);
+assert.ok(!warnings.some((w) => w.includes('cannot be loaded')), warnings.join('\n'));
+assert.equal(select().value, 'A');
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+console.log('ok');
+"""
+
+
+def test_a_late_descriptor_of_an_abandoned_switch_changes_nothing():
+    _run(_page_module(), _ABANDONED_SWITCH)
+
+
+# Sequence (d): a switch fails while an earlier one still loads; the earlier one's answer then comes late.
+_FAILED_WHILE_ANOTHER_LOADS = r"""
+datasets('A', 'B', 'C', 'D');
+serve('A');
+await openPage();
+
+// A drawn, B asked (slow), C asked and failing: A is the dataset again, under every guard.
+let b = slow('B');
+fail('C', 'the server did not answer');
+choose('B');
+choose('C');
+await settle();
+const note = 'Dataset C cannot be loaded: the server did not answer';
+assert.deepEqual(notes(), [note]);
+assert.equal(select().value, 'A');
+
+// B's answer comes late: it is dropped, and A stays as it was.
+b.serve();
+await settle();
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+assert.deepEqual(await tileRequests(), ['/tiles2d/A/raster/0/0/0.png', '/tiles2d/A/vectors/0/0/0.pbf']);
+assert.equal(select().value, 'A');
+assert.equal(_deckViewer.metadata.name, 'Dataset A');
+assert.equal(byId('properties-panel').hidden, false);
+assert.match(byId('properties-content').textContent, /tissue of A/);
+assert.deepEqual(notes(), [note]);
+assert.deepEqual(requests.filter((u) => u.includes('/B/')), ['/tiles2d/B/tilejson.json', '/tiles2d/B/metadata.json']);
+assert.deepEqual(rejections, []);
+
+// Again, with a switch to D made after C's failure while B is still out: D's load has a number of its own,
+// so B's late answer is not taken for D's.
+b = slow('B');
+choose('B');
+choose('C');
+await settle();
+const d = slow('D');
+choose('D');
+await settle();
+b.serve();
+await settle();
+toggleCells();
+await settle();
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+assert.equal(_deckViewer.metadata.name, 'Dataset A');
+d.serve();
+await settle();
+assert.deepEqual(ids(), ['raster-D', 'vector-D']);
+assert.equal(select().value, 'D');
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_a_failed_switch_while_an_earlier_one_loads_goes_back_to_the_shown_dataset():
+    _run(_page_module(), _FAILED_WHILE_ANOTHER_LOADS)
+
+
+# A dataset with its image as tiles and as an OME-Zarr store: after a failed switch, its Pixels switch works.
+_PIXELS_AFTER_A_FAILURE = r"""
+const twoCarriers = (id) => Object.assign(descriptor(id), {
+  raster_carriers: ['tiles', 'store'],
+  store_rasters: [{ href: 'image.ome.zarr', channel_index: 0, name: 'Nuclei', image_size_px: [1024, 768],
+                    max_zoom: 2, tile_size: 256, is_default: true }],
+});
+const group = {
+  zarr_format: 3, node_type: 'group',
+  attributes: { ome: {
+    version: '0.5',
+    multiscales: [{
+      axes: [{ name: 'c', type: 'channel' }, { name: 'y', type: 'space' }, { name: 'x', type: 'space' }],
+      datasets: [{ path: '0', coordinateTransformations: [{ type: 'scale', scale: [1, 1, 1] }] }],
+    }],
+    omero: { channels: [{ label: 'Nuclei', color: 'FFFFFF', window: { start: 0, end: 255, min: 0, max: 255 } }] },
+  } },
+};
+const level = {
+  zarr_format: 3, node_type: 'array', shape: [1, 768, 1024], data_type: 'uint8',
+  chunk_grid: { name: 'regular', configuration: { chunk_shape: [1, 256, 256] } },
+  chunk_key_encoding: { name: 'default', configuration: { separator: '/' } },
+  codecs: [{ name: 'bytes', configuration: { endian: 'little' } }], fill_value: 0,
+};
+datasets('A', 'B');
+answers.set('/tiles2d/A/metadata.json', async () => found(twoCarriers('A')));
+answers.set('/tiles2d/A/image.ome.zarr/zarr.json', async () => found(group));
+answers.set('/tiles2d/A/image.ome.zarr/0/zarr.json', async () => found(level));
+fail('B', 'the server did not answer');
+await openPage();
+const pixels = (kind) => byId('layer-toggles').querySelectorAll('.raster-carrier button')
+  .find((button) => button.dataset.carrier === kind);
+assert.deepEqual(ids(), ['raster-A', 'vector-A']);
+assert.equal(pixels('tiles').getAttribute('aria-pressed'), 'true');
+
+choose('B');
+await settle();
+assert.equal(select().value, 'A');
+assert.deepEqual(notes(), ['Dataset B cannot be loaded: the server did not answer']);
+
+// `stored values`: A's raster is built again from its store.
+pixels('store').fire('click');
+await settle();
+assert.deepEqual(ids(), ['backdrop-A', 'ch-A-store-0-z000', 'vector-A']);
+assert.equal(pixels('store').getAttribute('aria-pressed'), 'true');
+assert.equal(pixels('tiles').getAttribute('aria-pressed'), 'false');
+const asked = await tileRequests();
+assert.ok(asked.some((u) => u.startsWith('/tiles2d/A/image.ome.zarr/0/')), asked.join());
+assert.ok(asked.every((u) => u.startsWith('/tiles2d/A/')), asked.join());
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_pixels_switch_works_after_a_failed_switch():
+    _run(_page_module(), _PIXELS_AFTER_A_FAILURE)
+
+
+_INFO_DECK = r"""
+datasets('A', 'B');
+serve('A');
+await openPage();
+const b = slow('B');
+vectorLayer().props.onClick(feature(7));
+assert.match(info(), /cell_id: 7/);
+assert.match(info(), /Click to unpin/);
+choose('B');                                  // before the wait for B's descriptor: the pin is let go
+assert.equal(info(), 'Hover over a feature');
+await settle();
+// A is drawn while B loads: a feature of A pinned now is let go once B is drawn.
+vectorLayer().props.onClick(feature(8));
+assert.match(info(), /cell_id: 8/);
+b.serve();
+await settle();
+assert.equal(info(), 'Hover over a feature');
+vectorLayer().props.onHover(feature(9));
+assert.match(info(), /cell_id: 9/);
+assert.doesNotMatch(info(), /Click to unpin/);
+console.log('ok');
+"""
+
+_INFO_LEAFLET = r"""
+const loadDataset = new Function('return ' + script)();
+const { PropertiesPanel } = await import(new URL('PropertiesPanel.js', jsUrl));
+Object.assign(globalThis, {
+  BASE_URL: '', currentDatasetId: 'one', datasetLoad: 1, InfoPanel, PropertiesPanel,
+  _resetLoading() {},
+  loadDescriptor: () => new Promise(() => {}),   // never answers: what runs is the part before the wait
+});
+InfoPanel.pin({ cell_id: 7 }, { name: 'Cells' });
+assert.match(info(), /cell_id: 7/);
+loadDataset('two');
+assert.equal(info(), 'Hover over a feature');
+InfoPanel.show({ cell_id: 9 }, { name: 'Cells' });
+assert.match(info(), /cell_id: 9/);
+assert.doesNotMatch(info(), /Click to unpin/);
+console.log('ok');
+"""
+
+
+@pytest.mark.parametrize("page", ["index.html", "leaflet.html"])
+def test_a_switch_releases_the_info_panel_on_both_pages(page):
+    script = _text(DECK / "main.js" if page == "index.html" else JS / "main.js")
+    body = _load_dataset(script)
+    guard = body.index("if (datasetId === currentDatasetId) return;")
+    unpin = body.index("InfoPanel.unpin();")
+    clear = body.index("PropertiesPanel.clear();")
+    assert guard < unpin < _first_await(body)
+    # beside the Properties panel's clear: on the line after it
+    assert body.count("\n", clear, unpin) == 1
+    # Again once the descriptor is in and the previous dataset's layers go, before the wait for the colour map: the
+    # previous dataset's layers stay clickable while the descriptor loads, and a pin made then must not stay.
+    descriptor_in = body.index("if (load !== datasetLoad) return;")
+    colour_map = body.index("await fetch(`${BASE_URL}/tiles2d/${datasetId}/gene_colormap.json`)")
+    again = body.index("InfoPanel.unpin();", unpin + 1)
+    assert descriptor_in < again < colour_map
+    assert "_dropStack();" in body[descriptor_in:colour_map]
+    if page == "index.html":
+        _run(_page_module(), _INFO_DECK)
+    else:
+        _run(_load_dataset(script), _INFO_LEAFLET, page)
+
+
+_READOUT = r"""
+datasets('A', 'B');
+serve('A');
+await openPage();
+const b = slow('B');
+const readout = () => byId('coord-readout').textContent;
+const map = byId('map');
+assert.equal(readout(), '—');
+map.fire('pointermove', { clientX: 40, clientY: 80 });
+assert.equal(readout(), '40, 80 px · 0.02, 0.04 mm');
+choose('B');                                  // before the wait for B's descriptor
+assert.equal(readout(), '—');
+await settle();
+map.fire('pointermove', { clientX: 40, clientY: 80 });   // A is drawn while B loads
+assert.equal(readout(), '40, 80 px · 0.02, 0.04 mm');
+b.serve();
+await settle();
+assert.equal(readout(), '—');                // once B is drawn, nothing of A
+console.log('ok');
+"""
+
+
+def test_a_switch_resets_the_cursor_readout():
+    body = _load_dataset(_text(DECK / "main.js"))
+    guard = body.index("if (datasetId === currentDatasetId) return;")
+    assert guard < body.index("_readoutEl.textContent = '—';") < _first_await(body)
+    _run(_page_module(), _READOUT)
+
+
+_ZOOM_PREAMBLE = r"""
+// A deep pyramid, so that the view has whole zoom levels on both sides of the first view.
+datasets('A');
+answers.set('/tiles2d/A/metadata.json', async () => {
+  const d = descriptor('A');
+  d.raster = { image_size_px: [16384, 12288], max_zoom: 6, tile_size: 256 };
+  d.vectors.layers[0].max_zoom = 6;
+  return found(d);
+});
+await openPage();
+const lim = { min: _deckViewer.view.minZoom, max: _deckViewer.view.maxZoom };
+assert.ok(lim.min < 2.4 && lim.max >= 5, JSON.stringify(lim));
+"""
+
+_ZOOM_BUTTONS_AFTER_DECK = (
+    _ZOOM_PREAMBLE
+    + r"""
+fromDeck(2.4);
+click('zoom-in');
+assert.equal(drawnZoom(), 3);
+fromDeck(3);                                  // deck reports the state it was given
+click('zoom-in');
+assert.equal(drawnZoom(), 4);
+fromDeck(4);
+click('zoom-out');
+assert.equal(drawnZoom(), 3);
+console.log('ok');
+"""
+)
+
+_ZOOM_BUTTON_STATE = (
+    _ZOOM_PREAMBLE
+    + r"""
+fromDeck(2.4);
+click('zoom-in');
+const s = handed();
+assert.equal(s.zoom, 3);
+assert.equal(s.zoomX, 3);
+assert.equal(s.zoomY, 3);
+assert.equal(s.transitionDuration, 200);
+assert.deepEqual(s.transitionInterpolator.keys, ['zoomX', 'zoomY']);
+console.log('ok');
+"""
+)
+
+_ZOOM_BUTTON_LIMITS = (
+    _ZOOM_PREAMBLE
+    + r"""
+fromDeck(2.2);
+for (let i = 0; i < 8; i++) { click('zoom-in'); assert.ok(drawnZoom() <= lim.max, drawnZoom()); fromDeck(drawnZoom()); }
+assert.equal(drawnZoom(), lim.max);
+for (let i = 0; i < 9; i++) { click('zoom-out'); assert.ok(drawnZoom() >= lim.min, drawnZoom()); fromDeck(drawnZoom()); }
+assert.equal(drawnZoom(), lim.min);
+console.log('ok');
+"""
+)
+
+_ZOOM_SET_VIEW = (
+    _ZOOM_PREAMBLE
+    + r"""
+fromDeck(2.4);
+_deckViewer.setView({ zoom: 3.5 });
+assert.equal(drawnZoom(), 3.5);
+assert.equal(handed().zoom, 3.5);
+console.log('ok');
+"""
+)
+
+_ZOOM_TARGET = (
+    _ZOOM_PREAMBLE
+    + r"""
+const [x, y] = _deckViewer.view.target;       // inside the pan limit
+fromDeck(2.4, [x, y]);
+assert.equal(handed().target.length, 2);
+assert.deepEqual(handed().target, [x, y]);
+fromDeck(2.4, [x, y, 0]);
+assert.equal(handed().target.length, 3);
+assert.deepEqual(handed().target, [x, y, 0]);
+console.log('ok');
+"""
+)
+
+_ZOOM_CLAMP = (
+    _ZOOM_PREAMBLE
+    + r"""
+for (const z of [lim.max + 3, lim.min - 3]) {
+  fromDeck(z);
+  const want = z > lim.max ? lim.max : lim.min;
+  assert.deepEqual([handed().zoom, handed().zoomX, handed().zoomY], [want, want, want]);
+}
+console.log('ok');
+"""
+)
+
+
+_ZOOM_STEP_KEEPS_TARGET = (
+    _ZOOM_PREAMBLE
+    + r"""
+// Far outside the pan limit.
+fromDeck(3, [1e6, -1e6], { inTransition: true });
+assert.deepEqual(handed().target, [1e6, -1e6]);
+console.log('ok');
+"""
+)
+
+_ZOOM_DRAG_STEP_LIMITED = (
+    _ZOOM_PREAMBLE
+    + r"""
+for (const state of [{}, { isDragging: true }, { isZooming: true }]) {
+  fromDeck(3, [1e6, -1e6], state);
+  assert.equal(handed().target.length, 2);
+  assert.ok(handed().target[0] < 1e5 && handed().target[1] > -1e5, JSON.stringify(handed().target));
+}
+console.log('ok');
+"""
+)
+
+_ZOOM_DECK_TRANSITION_START = (
+    _ZOOM_PREAMBLE
+    + r"""
+for (const state of [{ isZooming: true }, { inTransition: true }]) {
+  const own = new deck.LinearInterpolator(['target', 'zoom']);
+  fromDeck(lim.max + 3, [1e6, -1e6], state, {
+    transitionDuration: 300, transitionInterpolator: own, transitionEasing: () => 0.5,
+  });
+  const s = handed();
+  assert.equal(s.target.length, 2);
+  assert.ok(s.target[0] < 1e5 && s.target[1] > -1e5, JSON.stringify(s.target));
+  assert.deepEqual([s.zoom, s.zoomX, s.zoomY], [lim.max, lim.max, lim.max]);
+  assert.equal(s.transitionDuration, 300);
+  assert.equal(typeof s.transitionEasing, 'function');
+  assert.notEqual(s.transitionInterpolator, own);
+  assert.deepEqual(s.transitionInterpolator.keys, ['target', 'zoomX', 'zoomY']);
+}
+console.log('ok');
+"""
+)
+
+_ZOOM_FIRST_VIEW_TARGET = r"""
+const stack = (id) => ({
+  name: 'Dataset ' + id, um_per_px: 0.5, depth: { slice_count: 5 },
+  rasters: [
+    { id: '405', name: 'Nuclei', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+      tile_size: 256, is_default: true },
+    { id: '488', name: 'Membrane', path: 'raster/488/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+      tile_size: 256 },
+  ],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: [{ id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 2 }] },
+});
+datasets('A', 'S');
+serve('A');
+answers.set('/tiles2d/S/metadata.json', async () => found(stack('S')));
+await openPage();
+assert.equal(_deckViewer.view.target.length, 2);
+assert.equal(handed().target.length, 2);
+choose('S');
+await settle();
+assert.equal(_deckViewer.metadata.name, 'Dataset S');
+assert.equal(_deckViewer.view.target.length, 2);
+assert.equal(handed().target.length, 2);
+console.log('ok');
+"""
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _ZOOM_STEP_KEEPS_TARGET,
+        _ZOOM_DRAG_STEP_LIMITED,
+        _ZOOM_DECK_TRANSITION_START,
+        _ZOOM_FIRST_VIEW_TARGET,
+    ],
+    ids=["step-keeps-target", "drag-step-limited", "deck-transition-start", "first-view-target"],
+)
+def test_the_pan_limit_leaves_a_running_transition_alone(scenario):
+    _run(_page_module(), scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _ZOOM_BUTTONS_AFTER_DECK,
+        _ZOOM_BUTTON_STATE,
+        _ZOOM_BUTTON_LIMITS,
+        _ZOOM_SET_VIEW,
+        _ZOOM_TARGET,
+        _ZOOM_CLAMP,
+    ],
+    ids=[
+        "buttons-after-deck",
+        "button-state",
+        "button-limits",
+        "set-view",
+        "target-length",
+        "clamp",
+    ],
+)
+def test_the_zoom_controls_follow_what_deck_reads(scenario):
+    _run(_page_module(), scenario)

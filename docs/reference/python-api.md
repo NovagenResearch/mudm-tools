@@ -65,10 +65,12 @@ StreamingTileGenerator2D(min_zoom=0, max_zoom=4, buffer=0.0, temp_dir=None)
 | `add_geojson_files` | `add_geojson_files(paths, bounds) -> list[int]` (parallel; no point decimation) |
 | `add_feature` | `add_feature(feat) -> int` (feature must be pre-normalized to `[0, 1]²`) |
 | `add_parquet_points` | `add_parquet_points(path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0) -> int` |
-| `add_parquet_polygons` | `add_parquet_polygons(path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0) -> int` |
-| `generate_pbf` | `generate_pbf(output_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer") -> int` |
-| `generate_parquet_native` | `generate_parquet_native(output_dir, world_bounds, simplify=True, compression="zstd") -> int` (writes a **partitioned directory**) |
-| `generate_all` | `generate_all(pbf_dir, parquet_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", compression="zstd")` |
+| `add_parquet_polygons` | `add_parquet_polygons(path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0, ring_col=None) -> int` (rows of one polygon must be consecutive; `ring_col` splits an id into rings) |
+| `attach_tags_by_id` | `attach_tags_by_id(id_key, attrs) -> int` (polygon and GeoJSON features only; raises `ValueError` on point layers) |
+| `generate_pbf` | `generate_pbf(output_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", max_batch_bytes=2_000_000_000) -> int` (memory-bounded; see [Memory](../guides/2d-tiling.md#memory)) |
+| `generate_parquet_native` | `generate_parquet_native(output_dir, world_bounds, simplify=True, compression="zstd") -> int` (writes a **partitioned directory**; reads the whole layer at once) |
+| `generate_parquet_native_partitioned` | `generate_parquet_native_partitioned(output_dir, world_bounds, simplify=True, compression="zstd", max_batch_bytes=2_000_000_000) -> int` (same output as `generate_parquet_native`, read in chunks of shard files whose estimate is at most a third of `max_batch_bytes`; see [Memory](../guides/2d-tiling.md#parquet)) |
+| `generate_all` | `generate_all(pbf_dir, parquet_dir, world_bounds, extent=4096, simplify=True, layer_name="geojsonLayer", compression="zstd")` (reads the whole layer at once) |
 
 !!! note "`buffer` is in normalized space"
     `buffer` is a fraction of the full `[0, 1]` extent, not a per-tile pixel
@@ -156,6 +158,20 @@ utilities. Documented in the **[2D Tiling guide](../guides/2d-tiling.md)**.
     **includes** a `zoom` column; the partitioned / native paths emit an
     8-column table where zoom is the Hive partition directory instead. `read_pbf`
     results have **no** `indices` key; `read_parquet` results do.
+
+### OME-Zarr images (2D)
+
+`from mudm_tools.tiling2d import write_ome_zarr_image, open_zarr_image, open_ome_tiff, describe_ome_zarr_image, link_ome_zarr_image, read_ome_zarr_region`
+
+| Function | Purpose |
+| --- | --- |
+| `write_ome_zarr_image` | Write named channels as an OME-Zarr 0.5 image store with a mean pyramid; returns one asset per channel. |
+| `open_zarr_image`, `open_ome_tiff` | Open an OME-Zarr image or OME-TIFF files as lazily read channels, for the writer. |
+| `describe_ome_zarr_image` | Read a store's plain JSON and return the descriptor parts (assets, size, pixel size, bounds). |
+| `link_ome_zarr_image` | List a store's assets in a dataset's `tilejson.json`. |
+| `read_ome_zarr_region` | Read the stored values of one channel for a region of one level. |
+
+Writing and region reading need the `zarr` extra (`pip install "mudm-tools[zarr]"`); `open_ome_tiff` also needs `tifffile`. Documented in the **[OME-Zarr images](../guides/2d-tiling.md#ome-zarr-images)** section of the 2D Tiling guide.
 
 ## Converters
 

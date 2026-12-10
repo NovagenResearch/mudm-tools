@@ -295,6 +295,8 @@ def generate_vector_tiles(
     )
 
     fids = gen.add_geojson(geojson_str, bounds)
+    # Features given an id that reach no tile are not stored (see the 2D tiling guide).
+    dropped = gen.last_dropped_count()
 
     tile_count = generate_pbf(
         gen,
@@ -311,7 +313,11 @@ def generate_vector_tiles(
         simplify=True,
     )
 
-    return {"feature_count": len(fids), "tile_count": tile_count}
+    return {
+        "feature_count": len(fids) - dropped,
+        **({"dropped_count": dropped} if dropped else {}),
+        "tile_count": tile_count,
+    }
 
 
 def generate_combined_tiles(
@@ -342,6 +348,7 @@ def generate_combined_tiles(
 
     # Generate each layer into a separate temp directory, then merge
     layer_counts = {}
+    layer_dropped = {}  # only layers with features in no tile
     layer_tmp_dirs = []
     layer_fields = {}  # layer_name → {field: type}
 
@@ -362,7 +369,10 @@ def generate_combined_tiles(
             temp_dir=temp_dir,
         )
         fids = gen.add_geojson(json.dumps(fc), bounds)
-        layer_counts[layer_name] = len(fids)
+        dropped = gen.last_dropped_count()
+        layer_counts[layer_name] = len(fids) - dropped
+        if dropped:
+            layer_dropped[layer_name] = dropped
 
         # Generate PBF into a temp directory with the layer's name
         tmp_dir = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"mvt_{layer_name}_"))
@@ -427,13 +437,22 @@ def generate_combined_tiles(
                 "minzoom": min_zoom,
                 "maxzoom": max_zoom,
                 "feature_count": layer_counts[layer_name],
+                **_dropped_entry(layer_dropped, layer_name),
             }
             for layer_name, fields in layer_fields.items()
         ],
     }
     (mvt_dir / "metadata.json").write_text(json.dumps(tj, indent=2))
 
-    return {"layer_counts": layer_counts, "tile_count": len(tile_files)}
+    result = {"layer_counts": layer_counts, "tile_count": len(tile_files)}
+    if layer_dropped:
+        result["dropped_counts"] = layer_dropped
+    return result
+
+
+def _dropped_entry(layer_dropped: dict[str, int], name: str) -> dict[str, int]:
+    """``{"dropped_count": n}`` for a layer with ``n`` features in no tile, else nothing."""
+    return {"dropped_count": layer_dropped[name]} if name in layer_dropped else {}
 
 
 def write_metadata(
@@ -458,6 +477,7 @@ def write_metadata(
             "min_zoom": info.get("min_zoom", 0),
             "max_zoom": max_zoom,
             "feature_count": info["feature_count"],
+            **({"dropped_count": info["dropped_count"]} if info.get("dropped_count") else {}),
         })
 
     metadata = {
@@ -585,6 +605,7 @@ def convert_xenium(
     ]
 
     layer_counts = {}
+    layer_dropped = {}  # only layers with features in no tile
     layer_types = {}
     layer_fields = {}
     layer_min_zooms = {}
@@ -631,8 +652,18 @@ def convert_xenium(
             )
             layer_fields[layer_name] = {"cell_id": "String"}
 
-        layer_counts[layer_name] = count
-        print(f"{count:,} features ({time.time() - t0:.1f}s)", flush=True)
+        # Features given an id that reach no tile are not stored: declare the stored count.
+        dropped = gen.last_dropped_count()
+        layer_counts[layer_name] = count - dropped
+        if dropped:
+            layer_dropped[layer_name] = dropped
+        print(f"{count - dropped:,} features ({time.time() - t0:.1f}s)", flush=True)
+        if dropped:
+            print(
+                f"  {dropped:,} of {count:,} features are in no tile at the deepest zoom "
+                "and are not stored",
+                flush=True,
+            )
 
         # Encode PBF then Parquet (sequential — both read same fragments)
         mvt_tmp = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"mvt_{layer_name}_"))
@@ -699,7 +730,7 @@ def convert_xenium(
         "vector_layers": [
             {"id": name, "fields": fields,
              "minzoom": layer_min_zooms.get(name, 0), "maxzoom": vector_max_zoom,
-             "feature_count": layer_counts[name]}
+             "feature_count": layer_counts[name], **_dropped_entry(layer_dropped, name)}
             for name, fields in layer_fields.items()
         ],
     }
@@ -710,6 +741,7 @@ def convert_xenium(
     for name, count in layer_counts.items():
         vector_infos[name] = {
             "feature_count": count,
+            **_dropped_entry(layer_dropped, name),
             "tile_count": len(tile_files),
             "type": layer_types[name],
             "min_zoom": layer_min_zooms.get(name, 0),

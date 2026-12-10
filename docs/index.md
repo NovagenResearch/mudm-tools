@@ -91,7 +91,7 @@ tiles/
 !!! warning "Coordinate and default gotchas"
     - The `StreamingTileGenerator2D` constructor defaults are `min_zoom=0, max_zoom=4, buffer=0.0, temp_dir=None`. The `max_zoom=7` above is just an example, **not** the API default.
     - `buffer` is a fraction of the **full extent in normalized `[0,1]` space**, not a per-tile pixel value.
-    - After any `generate_*` call the generator's writer is consumed — further `add_*` calls raise `RuntimeError`. Build one generator per output run.
+    - After any `generate_*` call the generator's writer is consumed — further `add_*` calls raise `RuntimeError`. Add everything first; several `generate_*` calls on one generator are fine.
 
 Read tiles back, or emit tiled Parquet instead:
 

@@ -23,6 +23,7 @@ import csv
 import gzip
 import json
 import math
+import re
 import shutil
 import tempfile
 import time
@@ -53,6 +54,112 @@ def _find_morphology_image(data_dir: Path) -> Path | None:
     return next((p for p in candidates if p.exists()), None)
 
 
+# Mean points per tile a point layer may have at its lowest zoom (config key ``point_tile_budget``).
+DEFAULT_POINT_TILE_BUDGET = 30_000
+
+
+def _point_floor_zoom(
+    n_points: int,
+    bounds_px: tuple[float, float, float, float],
+    grid_size: float,
+    vector_max_zoom: int,
+    budget: int | None,
+) -> int:
+    """The lowest zoom at which a point layer's mean points per tile is within ``budget``.
+
+    The tiler keeps one point in ``2^(vector_max_zoom - z)`` at zoom ``z`` while a tile covers four
+    times the area per level down, so points per tile double per level down. The mean at a zoom is the
+    points kept there over the tiles its bounding box (``bounds_px``, in grid pixels) touches. The top
+    zoom is returned when even it is over the budget: nothing is thinned there. ``0`` when there is no
+    budget or no points.
+    """
+    if not budget or n_points <= 0:
+        return 0
+    x0, y0, x1, y1 = bounds_px
+
+    def mean(z: int) -> float:
+        side = grid_size / (2**z)
+        tiles = (math.floor(x1 / side) - math.floor(x0 / side) + 1) * (
+            math.floor(y1 / side) - math.floor(y0 / side) + 1
+        )
+        return n_points / (2 ** (vector_max_zoom - z)) / max(tiles, 1)
+
+    z = vector_max_zoom
+    while z > 0 and mean(z - 1) <= budget:
+        z -= 1
+    return z
+
+
+def _grid_zoom(width_px: float, height_px: float) -> int:
+    """The lowest zoom whose grid of 256-pixel tiles holds ``width_px`` x ``height_px`` (0 for no extent)."""
+    side = max(width_px, height_px)
+    if not math.isfinite(side) or side <= 256:
+        return 0
+    return math.ceil(math.log2(side / 256))
+
+
+def _dropped_entry(layer_dropped: dict[str, int], name: str) -> dict[str, int]:
+    """``{"dropped_count": n}`` for a layer with ``n`` features in no tile, else nothing."""
+    return {"dropped_count": layer_dropped[name]} if name in layer_dropped else {}
+
+
+# Pixels rescaled at a time by the raster step: its float temporaries are this many pixels, not a plane.
+_RASTER_BAND_PIXELS = 1_000_000
+
+
+def _histogram_percentiles(raw: np.ndarray, q: tuple[int, ...]) -> list:
+    """The percentiles ``np.percentile(raw.astype(np.float32), q)`` gives, for an 8- or 16-bit image.
+
+    They are taken from a histogram, so the plane is neither copied nor sorted. A percentile lies
+    between two order statistics of the image; those come from the cumulative counts, and they are
+    interpolated as numpy does it (float32 values, a float64 weight), so the result is the same number.
+    """
+    n = raw.size
+    counts = np.zeros(np.iinfo(raw.dtype).max + 1, dtype=np.int64)
+    rows = max(1, _RASTER_BAND_PIXELS // max(1, raw.shape[1]))
+    for y in range(0, raw.shape[0], rows):
+        counts += np.bincount(raw[y : y + rows].ravel(), minlength=counts.size)
+    cumulative = np.cumsum(counts)
+
+    def order_statistic(k: int):
+        return np.float32(np.searchsorted(cumulative, k, side="right"))
+
+    out = []
+    for quantile in np.true_divide(np.asanyarray(q), 100):
+        virtual = (n - 1) * quantile
+        previous = int(np.floor(virtual))
+        a = order_statistic(previous)
+        b = order_statistic(min(previous + 1, n - 1))
+        t = virtual - previous
+        d = b - a
+        out.append(a + d * t if t < 0.5 else b - d * (1 - t))
+    return out
+
+
+def _rescale_to_uint8(raw: np.ndarray) -> np.ndarray:
+    """Map a 2D image to 8 bits between its 1st and 99th percentile.
+
+    For 8- and 16-bit images the percentiles come from a histogram and the rescale runs in bands of
+    rows, so the memory used is the 8-bit result plus one band's temporaries, with the same pixels as
+    the whole-array computation. Other data types are rescaled on the whole plane.
+    """
+
+    def scale(block, lo, hi):
+        return (np.clip((block - lo) / (hi - lo + 1e-6), 0, 1) * 255).astype(np.uint8)
+
+    if raw.dtype not in (np.uint8, np.uint16) or raw.size == 0:
+        whole = raw.astype(np.float32)
+        p_lo, p_hi = np.percentile(whole, [1, 99])
+        return scale(whole, p_lo, p_hi)
+
+    p_lo, p_hi = _histogram_percentiles(raw, (1, 99))
+    out = np.empty(raw.shape, dtype=np.uint8)
+    rows = max(1, _RASTER_BAND_PIXELS // max(1, raw.shape[1]))
+    for y in range(0, raw.shape[0], rows):
+        out[y : y + rows] = scale(raw[y : y + rows].astype(np.float32), p_lo, p_hi)
+    return out
+
+
 @register("xenium")
 class XeniumConverter:
     """Convert 10x Genomics Xenium data to muDM tiled format."""
@@ -74,11 +181,19 @@ class XeniumConverter:
 
         Config keys:
             temp_dir (str): Temp directory for fragments. Default: system temp.
-            max_zoom (int): Override max zoom level. Default: derived from image.
+            max_zoom (int): Override the tile grid's zoom. Default: derived from the image, or
+                from the extent of the data when the bundle has no image.
             point_zoom_offset (int): Transcripts start at max_zoom - offset. Default: 3.
+            point_tile_budget (int): A point layer starts at the lowest zoom whose mean
+                points per tile is within this, never below what point_zoom_offset
+                allows. Default: 30000; 0 or None turns the rule off.
             id_column (str): Boundary ID column name. Default: "cell_id".
             skip_raster (bool): Skip raster tile generation. Default: False.
+            max_batch_bytes (int): Byte budget of the vector-tile and Parquet
+                encoding of each layer. Default: 8 GiB.
         """
+        import pyarrow.parquet as pq
+
         from mudm_tools._rs import StreamingTileGenerator2D
         from mudm_tools.tiling2d import generate_pbf
 
@@ -89,8 +204,13 @@ class XeniumConverter:
         temp_dir = config.get("temp_dir", tempfile.gettempdir())
         max_zoom_override = config.get("max_zoom")
         point_zoom_offset = config.get("point_zoom_offset", 3)
+        point_tile_budget = config.get("point_tile_budget", DEFAULT_POINT_TILE_BUDGET)
         id_column = config.get("id_column", "cell_id")
         skip_raster = config.get("skip_raster", False)
+        # One budget for both encoding steps of a layer. Vector tiles: a layer
+        # is read whole when twice its estimate fits, else in buckets of whole
+        # tiles. Parquet: a chunk of shard files holds a third of it in estimate.
+        max_batch_bytes = config.get("max_batch_bytes", 8 * 1024**3)
 
         # Path B (expression_lod): per-cell expression as muDM feature properties
         # on the cells layer — emitted to BOTH the PBF (MVT props) and the
@@ -120,33 +240,43 @@ class XeniumConverter:
         um_per_px = self._read_um_per_px(experiment_path)
         print(f"Pixel size: {um_per_px} µm/px", flush=True)
 
-        # Raster tiles
-        raster_info, max_zoom = self._generate_raster(
-            data_dir, out_dir, skip_raster, max_zoom_override
-        )
-        timings["raster"] = time.time() - t_start
-
-        # Tile grid alignment
-        vector_max_zoom = max_zoom + 1
-        grid_size = 256.0 * (2**max_zoom)
-        coord_scale = 1.0 / um_per_px
-        tile_bounds = (0.0, 0.0, grid_size, grid_size)
-        point_min_zoom = max(0, vector_max_zoom - point_zoom_offset)
-
-        print(
-            f"Tile grid: {int(grid_size)}×{int(grid_size)} px, "
-            f"vector zoom 0-{vector_max_zoom} (raster 0-{max_zoom})",
-            flush=True,
-        )
-
         # Define layers
         layers = [
             ("cells", data_dir / "cell_boundaries.parquet", "polygon", id_column),
             ("nuclei", data_dir / "nucleus_boundaries.parquet", "polygon", id_column),
             ("transcripts", data_dir / "transcripts.parquet", "point", None),
         ]
+        bounds_um = self._compute_bounds_um(data_dir, layers)
+        coord_scale = 1.0 / um_per_px
+
+        # Raster tiles
+        raster_info, max_zoom = self._generate_raster(
+            data_dir, out_dir, skip_raster, max_zoom_override
+        )
+        timings["raster"] = time.time() - t_start
+
+        # Tile grid alignment. With an image the grid is the image's and the vector tiles go one
+        # zoom deeper. Without one the grid comes from the extent of the data, and the deepest
+        # vector zoom is the grid's own: a reader places a dataset that has no raster there.
+        if raster_info is not None:
+            vector_max_zoom = max_zoom + 1
+        else:
+            max_zoom = max_zoom_override
+            if max_zoom is None:
+                max_zoom = _grid_zoom(bounds_um[2] * coord_scale, bounds_um[3] * coord_scale)
+            vector_max_zoom = max_zoom
+        grid_size = 256.0 * (2**max_zoom)
+        tile_bounds = (0.0, 0.0, grid_size, grid_size)
+        point_min_zoom = max(0, vector_max_zoom - point_zoom_offset)
+
+        print(
+            f"Tile grid: {int(grid_size)}×{int(grid_size)} px, vector zoom 0-{vector_max_zoom} "
+            + (f"(raster 0-{max_zoom})" if raster_info is not None else "(no image)"),
+            flush=True,
+        )
 
         layer_counts = {}
+        layer_dropped = {}  # only layers with features in no tile
         layer_fields = {}
         layer_min_zooms = {}
         layer_tmp_dirs = []
@@ -157,6 +287,26 @@ class XeniumConverter:
                 continue
 
             layer_min = point_min_zoom if geom_type == "point" else 0
+            if geom_type == "point":
+                # A dense layer gets no coarse levels: start where a tile's mean fits the budget.
+                import pyarrow.parquet as pq
+
+                raw_bounds = _bounds_of(parquet_path)
+                if raw_bounds is not None:
+                    density_floor = _point_floor_zoom(
+                        pq.read_metadata(parquet_path).num_rows,
+                        tuple(v * coord_scale for v in raw_bounds),
+                        grid_size,
+                        vector_max_zoom,
+                        point_tile_budget,
+                    )
+                    if density_floor > layer_min:
+                        print(
+                            f"{layer_name}: dense, lowest zoom raised from {layer_min} to "
+                            f"{density_floor} (point_tile_budget={point_tile_budget})",
+                            flush=True,
+                        )
+                        layer_min = density_floor
             layer_min_zooms[layer_name] = layer_min
 
             gen = StreamingTileGenerator2D(
@@ -186,6 +336,9 @@ class XeniumConverter:
                 )
                 layer_fields[layer_name] = {"gene_name": "String"}
             else:
+                # A `label_id` column numbers the rings of an id: one feature per ring.
+                # Only the schema is read here, not the data.
+                has_rings = "label_id" in pq.read_schema(parquet_path).names
                 count = gen.add_parquet_polygons(
                     str(parquet_path),
                     id_col,
@@ -194,12 +347,29 @@ class XeniumConverter:
                     layer_name,
                     tile_bounds,
                     coord_scale,
+                    ring_col="label_id" if has_rings else None,
                 )
                 layer_fields[layer_name] = {"cell_id": "String"}
 
-            layer_counts[layer_name] = count
+            # A feature that is given an id but has no fragment at the deepest zoom is dropped
+            # and not stored. With a deepest zoom above 0, a feature outside the tile grid by
+            # more than the tile buffer at that zoom is dropped, and so is a point with a
+            # coordinate that is not finite; a polygon with such a coordinate can be dropped
+            # or stored. A polygon layer starts at zoom 0, which is not clipped, so a dropped
+            # polygon still has a row at zoom 0 of the Parquet output. The layer declares the
+            # stored count, and the dropped one beside it when there is one.
+            dropped = gen.last_dropped_count()
+            layer_counts[layer_name] = count - dropped
+            if dropped:
+                layer_dropped[layer_name] = dropped
             t_ingest = time.time() - t0
-            print(f"{count:,} features ({t_ingest:.1f}s)", flush=True)
+            print(f"{count - dropped:,} features ({t_ingest:.1f}s)", flush=True)
+            if dropped:
+                print(
+                    f"  {dropped:,} of {count:,} features are in no tile at the deepest zoom "
+                    "and are not stored",
+                    flush=True,
+                )
 
             # Path B: per-cell expression as muDM feature properties (tags) on
             # the cells layer — attached AFTER ingest by matching the existing
@@ -240,7 +410,7 @@ class XeniumConverter:
                 mtx_dir = data_dir / "cell_feature_matrix"
                 if mtx_dir.is_dir():
                     print(
-                        "  Emitting facet store (expression.parquet + categorical.parquet)"
+                        "  Emitting facet store (facets/expression.parquet)"
                         + (" + expression.zarr" if facets_cfg.get("emit_zarr") else "")
                         + "...",
                         end=" ",
@@ -266,7 +436,10 @@ class XeniumConverter:
             print("  Encoding PBF...", end=" ", flush=True)
             t0 = time.time()
             mvt_tmp = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"mvt_{layer_name}_"))
-            generate_pbf(gen, str(mvt_tmp), tile_bounds, simplify=True, layer_name=layer_name)
+            generate_pbf(
+                gen, str(mvt_tmp), tile_bounds, simplify=True, layer_name=layer_name,
+                max_batch_bytes=max_batch_bytes,
+            )
             t_pbf = time.time() - t0
             print(f"done ({t_pbf:.1f}s)", flush=True)
 
@@ -276,10 +449,13 @@ class XeniumConverter:
             pq_tmp = Path(tempfile.mkdtemp(dir=temp_dir, prefix=f"pq_{layer_name}_"))
             # G1 (streaming_review.md §G): bounded path (was unbounded
             # generate_parquet_native). Peak scales with max_batch_bytes
-            # (default 2 GB), not the transcript/cell corpus size.
+            # (the config key above), not the transcript/cell corpus size.
             pq_rows = gen.generate_parquet_native_partitioned(
-                str(pq_tmp), tile_bounds, simplify=True
+                str(pq_tmp), tile_bounds, simplify=True, max_batch_bytes=max_batch_bytes
             )
+            # Release the generator: its fragment folder goes now, not when the
+            # name is next bound (for the last layer, after the merges below).
+            del gen
             t_pq = time.time() - t0
             print(f"{pq_rows:,} rows ({t_pq:.1f}s)", flush=True)
 
@@ -291,16 +467,8 @@ class XeniumConverter:
         t0 = time.time()
         mvt_dir = out_dir / "vectors"
         mvt_dir.mkdir(parents=True, exist_ok=True)
-        tile_files: dict[str, list[bytes]] = {}
-        for layer_name, mvt_tmp, _ in layer_tmp_dirs:
-            for pbf_path in mvt_tmp.rglob("*.pbf"):
-                key = str(pbf_path.relative_to(mvt_tmp))
-                tile_files.setdefault(key, []).append(pbf_path.read_bytes())
-        for rel_path, chunks in tile_files.items():
-            merged_path = mvt_dir / rel_path
-            merged_path.parent.mkdir(parents=True, exist_ok=True)
-            merged_path.write_bytes(b"".join(chunks))
-        print(f"{len(tile_files)} tiles ({time.time() - t0:.1f}s)", flush=True)
+        n_tiles = _merge_tile_trees([mvt_tmp for _, mvt_tmp, _ in layer_tmp_dirs], mvt_dir)
+        print(f"{n_tiles} tiles ({time.time() - t0:.1f}s)", flush=True)
 
         # Merge Parquet
         print("Merging Parquet partitions...", end=" ", flush=True)
@@ -331,7 +499,7 @@ class XeniumConverter:
             "minzoom": 0,
             "maxzoom": vector_max_zoom,
             "bounds": list(tile_bounds),
-            "tile_count": len(tile_files),
+            "tile_count": n_tiles,
             "vector_layers": [
                 {
                     "id": name,
@@ -339,6 +507,7 @@ class XeniumConverter:
                     "minzoom": layer_min_zooms.get(name, 0),
                     "maxzoom": vector_max_zoom,
                     "feature_count": layer_counts[name],
+                    **_dropped_entry(layer_dropped, name),
                 }
                 for name, fields in layer_fields.items()
             ],
@@ -346,11 +515,6 @@ class XeniumConverter:
         (mvt_dir / "metadata.json").write_text(json.dumps(tj, indent=2))
 
         # Write metadata.json
-        # Compute bounds_um from parquet files
-        import polars as pl
-
-        bounds_um = self._compute_bounds_um(data_dir, layers)
-
         vector_layers = []
         for name, fields in layer_fields.items():
             vector_layers.append(
@@ -362,6 +526,7 @@ class XeniumConverter:
                     "min_zoom": layer_min_zooms.get(name, 0),
                     "max_zoom": vector_max_zoom,
                     "feature_count": layer_counts[name],
+                    **_dropped_entry(layer_dropped, name),
                 }
             )
 
@@ -370,16 +535,17 @@ class XeniumConverter:
             "platform": "xenium",
             "um_per_px": um_per_px,
             "bounds_um": list(bounds_um),
-            "raster": {
+            "vectors": {"path": "vectors/{z}/{x}/{y}.pbf", "layers": vector_layers},
+            "parquet": {"path": "features.parquet", "partitioned": True},
+        }
+        if raster_info is not None:  # no image, no picture tiles: the entry is left out
+            metadata["raster"] = {
                 "path": "raster/{z}/{x}/{y}.png",
                 "min_zoom": 0,
                 "max_zoom": raster_info["max_zoom"],
                 "tile_size": 256,
                 "image_size_px": raster_info["image_size_px"],
-            },
-            "vectors": {"path": "vectors/{z}/{x}/{y}.pbf", "layers": vector_layers},
-            "parquet": {"path": "features.parquet", "partitioned": True},
-        }
+            }
         if expr_enabled:
             # Hint the viewer: cells carry total_counts at all zooms (overview
             # signal) + a sparse {gene:count} `expression` JSON from expr_min_zoom up.
@@ -399,29 +565,29 @@ class XeniumConverter:
         # Write gene_list.json for the viewer gene filter
         transcripts_path = data_dir / "transcripts.parquet"
         if transcripts_path.exists():
-            df = pl.read_parquet(transcripts_path, columns=["feature_name"])
-            if df.schema["feature_name"] == pl.Binary:
-                df = df.with_columns(pl.col("feature_name").cast(pl.Utf8))
-            genes = sorted(df["feature_name"].unique().to_list())
+            genes = _distinct_names(transcripts_path)
             (out_dir / "gene_list.json").write_text(json.dumps(genes))
             print(f"Wrote gene_list.json ({len(genes)} genes)", flush=True)
 
         total_time = time.time() - t_start
         print(f"Done. Output: {out_dir} ({total_time:.0f}s)", flush=True)
 
-        return {
+        result = {
             "total_time": total_time,
             "timings": timings,
             "layer_counts": layer_counts,
-            "tile_count": len(tile_files),
+            "tile_count": n_tiles,
         }
+        if layer_dropped:
+            result["dropped_counts"] = layer_dropped
+        return result
 
     def _read_um_per_px(self, experiment_path: Path) -> float:
         with open(experiment_path) as f:
             return float(json.load(f)["pixel_size"])
 
     def _generate_raster(self, data_dir, out_dir, skip_raster, max_zoom_override):
-        """Generate raster tile pyramid from DAPI image."""
+        """Generate raster tile pyramid from DAPI image; ``(None, None)`` when the bundle has none."""
         import tifffile
         from PIL import Image
 
@@ -429,16 +595,15 @@ class XeniumConverter:
 
         raster_dir = out_dir / "raster"
         if morph_path is None:
-            max_zoom = max_zoom_override or 7
-            return {"max_zoom": max_zoom, "image_size_px": [0, 0]}, max_zoom
+            return None, None
 
         if skip_raster and raster_dir.exists():
             # Infer max_zoom from existing tiles
             zooms = [int(d.name) for d in raster_dir.iterdir() if d.is_dir() and d.name.isdigit()]
             max_zoom = max(zooms) if zooms else 7
             with tifffile.TiffFile(str(morph_path)) as tf:
-                raw = np.squeeze(tf.pages[0].asarray())
-            h, w = raw.shape[:2]
+                # the size from the page's header: no pixels are read
+                h, w = [d for d in tf.pages[0].shape if d != 1][:2]
             print(f"Raster tiles exist, skipping (max_zoom={max_zoom})", flush=True)
             return {"max_zoom": max_zoom, "image_size_px": [w, h]}, max_zoom
 
@@ -450,10 +615,8 @@ class XeniumConverter:
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D image, got shape {raw.shape}")
 
-        raw = raw.astype(np.float32)
-        p_lo, p_hi = np.percentile(raw, [1, 99])
-        img_uint8 = np.clip((raw - p_lo) / (p_hi - p_lo + 1e-6), 0, 1)
-        img_uint8 = (img_uint8 * 255).astype(np.uint8)
+        img_uint8 = _rescale_to_uint8(raw)
+        del raw  # the source plane is not needed for tiling
 
         h, w = img_uint8.shape
         max_zoom = max_zoom_override or max(0, math.ceil(math.log2(max(h, w) / 256)))
@@ -484,25 +647,103 @@ class XeniumConverter:
         return {"max_zoom": max_zoom, "image_size_px": [w, h]}, max_zoom
 
     def _compute_bounds_um(self, data_dir, layers):
-        import polars as pl
-
         xmin, ymin = float("inf"), float("inf")
         xmax, ymax = float("-inf"), float("-inf")
         for _, path, _, _ in layers:
             if not path.exists():
                 continue
-            df = pl.read_parquet(path)
-            if "vertex_x" in df.columns:
-                xmin = min(xmin, df["vertex_x"].min())
-                xmax = max(xmax, df["vertex_x"].max())
-                ymin = min(ymin, df["vertex_y"].min())
-                ymax = max(ymax, df["vertex_y"].max())
-            elif "x_location" in df.columns:
-                xmin = min(xmin, df["x_location"].min())
-                xmax = max(xmax, df["x_location"].max())
-                ymin = min(ymin, df["y_location"].min())
-                ymax = max(ymax, df["y_location"].max())
+            b = _bounds_of(path)
+            if b is None:
+                continue
+            xmin = min(xmin, b[0])
+            ymin = min(ymin, b[1])
+            xmax = max(xmax, b[2])
+            ymax = max(ymax, b[3])
         return (xmin, ymin, xmax, ymax)
+
+
+# ---------------------------------------------------------------------------
+# Bounded-memory helpers: memory scales with a batch or one tile, not the input
+# ---------------------------------------------------------------------------
+
+
+# Rows per batch of the table scans below (a batch of two float64 columns is about 1 MiB), and how the
+# file is opened for them: no read-ahead of the column chunks (the default buffers every selected chunk
+# of the file at once) and a small buffer per column instead of a whole chunk.
+_SCAN_BATCH_ROWS = 1 << 16
+_SCAN_OPEN = {"pre_buffer": False, "buffer_size": 1 << 20}
+
+
+def _bounds_of(path: Path) -> tuple[float, float, float, float] | None:
+    """Raw ``(xmin, ymin, xmax, ymax)`` of a vertex or location table, else None.
+
+    Only the two coordinate columns are read, in batches of ``_SCAN_BATCH_ROWS`` rows on one
+    thread and without read-ahead, so memory is a few MiB whatever the table's size and its row
+    groups (a scan that decodes row groups on every core at once peaks at several GB on large
+    ones). Nulls are left out and NaN counts only when a column holds nothing else, as a
+    whole-table minimum and maximum give; a column without values gives None. Row-group
+    statistics are not used: they can disagree with that on NaN.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path, **_SCAN_OPEN)
+    cols = pf.schema_arrow.names
+    if "vertex_x" in cols:
+        xc, yc = "vertex_x", "vertex_y"
+    elif "x_location" in cols:
+        xc, yc = "x_location", "y_location"
+    else:
+        return None
+    # per column: [minimum, maximum] over the batches so far, and whether a NaN was the only thing seen
+    best: list[list[float | None]] = [[None, None], [None, None]]
+    only_nan = [False, False]
+    for batch in pf.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=[xc, yc], use_threads=False):
+        for i, name in enumerate((xc, yc)):
+            found = pc.min_max(batch.column(name)).as_py()
+            lo, hi = found["min"], found["max"]
+            if lo is None:
+                continue  # a batch of nulls
+            if lo != lo:  # a batch whose values are all NaN
+                only_nan[i] = best[i][0] is None
+                continue
+            only_nan[i] = False
+            best[i][0] = lo if best[i][0] is None else min(best[i][0], lo)
+            best[i][1] = hi if best[i][1] is None else max(best[i][1], hi)
+    for i in range(2):
+        if only_nan[i]:
+            best[i] = [float("nan"), float("nan")]
+    return (best[0][0], best[1][0], best[0][1], best[1][1])
+
+
+def _distinct_names(path: Path, column: str = "feature_name") -> list[str]:
+    """Sorted distinct values of ``column``; binary values are read as UTF-8 text, nulls left out.
+
+    The column is read in batches of ``_SCAN_BATCH_ROWS`` rows on one thread, without read-ahead,
+    and kept dictionary-encoded, so memory is a few MiB plus the names themselves.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path, read_dictionary=[column], **_SCAN_OPEN)
+    names: set = set()
+    for batch in pf.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=[column], use_threads=False):
+        names.update(pc.unique(batch.column(column)).to_pylist())
+    names.discard(None)
+    return sorted(n.decode() if isinstance(n, bytes) else n for n in names)
+
+
+def _merge_tile_trees(layer_dirs: list[Path], out_dir: Path) -> int:
+    """Write each tile as the concatenation of the layers' tiles; return the tile count."""
+    rels = sorted({str(p.relative_to(d)) for d in layer_dirs for p in d.rglob("*.pbf")})
+    for rel in rels:
+        merged = b"".join(
+            (d / rel).read_bytes() for d in layer_dirs if (d / rel).is_file()
+        )
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(merged)
+    return len(rels)
 
 
 # ---------------------------------------------------------------------------
@@ -726,32 +967,9 @@ def _load_xenium_expression_mtx(
 
     Matrix is stored in MatrixMarket convention (features × cells), 1-based
     row/column indices. Barcodes correspond to integer ``cell_id`` values.
+    Only the gene rows are returned (see :func:`_split_rows`); protein rows are left out.
     """
-    import scipy.io as sio
-
-    mtx_path = matrix_dir / "matrix.mtx.gz"
-    bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
-        if not p.exists():
-            raise FileNotFoundError(f"missing {p}")
-
-    with gzip.open(bc_path, "rt") as f:
-        barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
-
-    with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
-    # Defensive: if shape happens to be transposed (cells × features), re-orient.
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
-        m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
-        raise ValueError(
-            f"matrix shape {m.shape} doesn't match "
-            f"({len(gene_panel)} features × {len(barcodes)} cells)"
-        )
+    m, barcodes, gene_panel = _read_gene_matrix(matrix_dir)
 
     # Map barcode (string) to its column index. Xenium barcodes are integer
     # strings ("1", "2", …) that correspond directly to ``cell_id``.
@@ -783,31 +1001,10 @@ def _load_cell_expression_sparse(
         ``{cell_id (barcode str): (expression_json, total_counts_str)}`` where
         ``expression_json`` is a compact ``{gene: count}`` JSON string of the
         non-zero entries (top-``topn`` by count when ``topn`` is set) and
-        ``total_counts_str`` is the per-cell total over ALL genes.
+        ``total_counts_str`` is the per-cell total over ALL genes. Only the gene
+        rows count (see :func:`_split_rows`); protein rows are left out.
     """
-    import scipy.io as sio
-
-    mtx_path = matrix_dir / "matrix.mtx.gz"
-    bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
-        if not p.exists():
-            raise FileNotFoundError(f"missing {p}")
-
-    with gzip.open(bc_path, "rt") as f:
-        barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
-
-    with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
-        m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
-        raise ValueError(
-            f"matrix shape {m.shape} != ({len(gene_panel)} genes × {len(barcodes)} cells)"
-        )
+    m, barcodes, gene_panel = _read_gene_matrix(matrix_dir)
 
     indptr, indices, data = m.indptr, m.indices, m.data
     out: dict[str, tuple[str, str]] = {}
@@ -827,119 +1024,276 @@ def _load_cell_expression_sparse(
     return out
 
 
+PROTEIN_TYPE = "Protein Expression"
+DEFAULT_FEATURE_TYPE = "Gene Expression"
+ENSEMBL_NAMESPACE = "https://identifiers.org/ensembl:"
+# A gene vocabulary is copied into the metadata block only for panels up to this many names; larger
+# panels keep their URIs in the per-name table alone, so the block stays small enough to read whole.
+INLINE_VOCABULARY_MAX = 2000
+_ENSEMBL_GENE_ID = re.compile(r"ENS[A-Z]*G\d+(\.\d+)?")
+
+
+def _read_features(matrix_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """Read ``features.tsv.gz`` (``id<TAB>name[<TAB>type]``) as ``(ids, names, types)`` in matrix-row order.
+
+    Each value is the source text with surrounding white space removed. A row without a type column is
+    ``"Gene Expression"``, which is what a two-column file means.
+    """
+    path = matrix_dir / "features.tsv.gz"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"missing {path}: the feature ids, names and types are read from it. A bundle without it "
+            "keeps them in cell_feature_matrix.h5 (matrix/features), which this converter does not read."
+        )
+    ids: list[str] = []
+    names: list[str] = []
+    types: list[str] = []
+    with gzip.open(path, "rt") as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            cols = [c.strip() for c in line.rstrip("\r\n").split("\t")]
+            if len(cols) < 2:
+                raise ValueError(
+                    f"{path}, line {number}: expected id<TAB>name[<TAB>type], got {line!r}"
+                )
+            ids.append(cols[0])
+            names.append(cols[1])
+            types.append(cols[2] if len(cols) > 2 and cols[2] else DEFAULT_FEATURE_TYPE)
+    return ids, names, types
+
+
+def _split_rows(
+    ids: list[str], names: list[str], types: list[str], source: Path
+) -> tuple[list[int], list[int]]:
+    """Split the matrix rows into ``(gene_rows, protein_rows)``, as row indices in matrix order.
+
+    A protein row is one whose type is ``"Protein Expression"``; every other row (genes, control probes,
+    codewords) is a gene row. A protein run has a gene row and a protein row of one name, so the two
+    classes are never merged. Within one class a name must be unique, since each store lists its names
+    once: a repeat raises ``ValueError``.
+    """
+    gene_rows: list[int] = []
+    protein_rows: list[int] = []
+    for i, feature_type in enumerate(types):
+        (protein_rows if feature_type == PROTEIN_TYPE else gene_rows).append(i)
+    for label, rows in (("gene", gene_rows), ("protein", protein_rows)):
+        first: dict[str, int] = {}
+        for i in rows:
+            j = first.setdefault(names[i], i)
+            if j != i:
+                raise ValueError(
+                    f"{source}: the name {names[i]!r} occurs twice among the {label} rows "
+                    f"(ids {ids[j]!r} and {ids[i]!r}); a store lists each name once"
+                )
+    return gene_rows, protein_rows
+
+
 def _read_cell_feature_matrix(matrix_dir: Path):
     """Read a Xenium ``cell_feature_matrix/`` MEX triplet ONCE.
 
-    Mirrors the read + shape-orientation guard in
-    :func:`_load_cell_expression_sparse`, returning the raw pieces so callers
-    (the facet store) can build several outputs from a single matrix read.
-
     Returns:
-        ``(m, barcodes, gene_panel)`` where ``m`` is a scipy CSC matrix in
+        ``(m, barcodes, ids, names, types)`` where ``m`` is a scipy CSC matrix in
         MatrixMarket convention (features × cells), ``barcodes`` is the list of
-        integer-string cell ids (matrix column order) and ``gene_panel`` is the
-        ordered list of gene names (matrix row order, from ``features.tsv.gz``).
+        integer-string cell ids (matrix column order) and ``ids``, ``names`` and
+        ``types`` describe the matrix rows in order (see :func:`_read_features`).
     """
     import scipy.io as sio
 
     mtx_path = matrix_dir / "matrix.mtx.gz"
     bc_path = matrix_dir / "barcodes.tsv.gz"
-    feat_path = matrix_dir / "features.tsv.gz"
-    for p in (mtx_path, bc_path, feat_path):
+    for p in (mtx_path, bc_path):
         if not p.exists():
             raise FileNotFoundError(f"missing {p}")
+    ids, names, types = _read_features(matrix_dir)
 
     with gzip.open(bc_path, "rt") as f:
         barcodes = [line.strip() for line in f if line.strip()]
-    with gzip.open(feat_path, "rt") as f:
-        # 10x features.tsv.gz: id\tname\ttype
-        gene_panel = [line.split("\t")[1].strip() for line in f if line.strip()]
 
     with gzip.open(mtx_path, "rb") as f:
-        m = sio.mmread(f).tocsc()  # (features × cells)
-    if m.shape[0] == len(barcodes) and m.shape[1] == len(gene_panel):
+        m = sio.mmread(f).tocsc()  # (features × cells), efficient column slicing
+    # Defensive: if shape happens to be transposed (cells × features), re-orient.
+    if m.shape[0] == len(barcodes) and m.shape[1] == len(names):
         m = m.T.tocsc()
-    if m.shape != (len(gene_panel), len(barcodes)):
+    if m.shape != (len(names), len(barcodes)):
         raise ValueError(
-            f"matrix shape {m.shape} != ({len(gene_panel)} genes × {len(barcodes)} cells)"
+            f"matrix shape {m.shape} != ({len(names)} features × {len(barcodes)} cells)"
         )
-    return m, barcodes, gene_panel
+    return m, barcodes, ids, names, types
 
 
-def _emit_facet_store(matrix_dir: Path, out_dir: Path, cfg: dict[str, Any]) -> dict:
-    """Emit the joined facet store from a Xenium cell×gene matrix.
+def _read_gene_matrix(matrix_dir: Path):
+    """The gene rows of the matrix: ``(m, barcodes, gene_panel)``, ``m`` CSC (gene rows × cells)."""
+    m, barcodes, ids, names, types = _read_cell_feature_matrix(matrix_dir)
+    gene_rows, _ = _split_rows(ids, names, types, matrix_dir / "features.tsv.gz")
+    if len(gene_rows) != len(names):
+        m = m.tocsr()[gene_rows].tocsc()
+    return m, barcodes, [names[i] for i in gene_rows]
 
-    Reads the MEX triplet ONCE and writes, under ``<out_dir>/facets/``:
 
-      * ``expression.parquet`` — the numeric-vector facet in LONG form
-        (``cell_id:str, gene:str(sorted ASC), count:int32``), one row per
-        non-zero, zstd-compressed with 64k row groups. The plain-string,
-        gene-sorted layout lets a range-reader skip row groups via per-group
-        string min/max stats.
-      * ``categorical.parquet`` — a demo categorical facet
-        (``cell_id:str, expr_tier:dict<int8,str>``), one row per cell, the tier
-        derived from per-cell ``total_counts`` tertiles.
-      * ``expression.zarr`` (only when ``cfg['emit_zarr']``) — the SAME matrix
-        as a CSC Zarr store (Task 1b), lazily importing ``zarr``.
+def _long_table(sub, barcodes, names, ids, types, facet: str, value: str):
+    """One store's long table from ``sub`` (its rows × cells): one row per stored value, sorted by name.
 
-    Returns ``{"facets": <metadata block>, "total_counts": {barcode: int}}``.
-    The caller attaches ONLY ``total_counts`` to the cells tiles and writes the
-    facets block into ``metadata.json``; ``expression`` never enters a tile.
+    Columns: ``cell_id``, ``<facet>``, ``<facet>_id``, ``feature_type`` (only when ``types`` is given)
+    and ``<value>`` (int32). Sorted by the NAME (the key a reader filters on), not the matrix row: the
+    row order is not alphabetical, and an unsorted name column would defeat skipping row groups by their
+    min/max for ``WHERE <facet> = ...``. Within a name the rows keep cell order.
     """
     import pyarrow as pa
 
-    m, barcodes, gene_panel = _read_cell_feature_matrix(matrix_dir)
+    coo = sub.tocoo()
+    rank = {name: i for i, name in enumerate(sorted(names))}
+    rank_by_row = np.array([rank[name] for name in names], dtype=np.int64)
+    order = np.argsort(rank_by_row[coo.row], kind="stable")
+    rows = coo.row[order]
 
-    # Per-cell total expression (cheap scalar, rides the tiles inline).
-    total = np.asarray(m.sum(axis=0)).ravel().astype(np.int64)
+    def per_value(values):
+        return pa.array(np.asarray(values, dtype=object)[rows].tolist(), pa.string())
 
-    facets_dir = out_dir / "facets"
-    facets_dir.mkdir(parents=True, exist_ok=True)
+    columns = {
+        "cell_id": pa.array(
+            np.asarray(barcodes, dtype=object)[coo.col[order]].tolist(), pa.string()
+        ),
+        facet: per_value(names),
+        f"{facet}_id": per_value(ids),
+    }
+    if types is not None:
+        columns["feature_type"] = per_value(types)
+    columns[value] = pa.array(coo.data[order].astype(np.int32), pa.int32())
+    return pa.table(columns)
 
-    # --- Long-form numeric-vector facet, sorted by gene NAME --------------
-    # Sort by the gene NAME (the queryable key), NOT the matrix row index: a panel's row order is not
-    # alphabetical, so index-sorting would leave the `gene` string column unsorted and defeat per-row-group
-    # min/max skipping for `WHERE gene=...`. Map each gene to its lexicographic rank (only ~hundreds of
-    # distinct genes) and stable-sort the non-zeros by that rank — fast, and groups each gene contiguously.
-    coo = m.tocoo()
-    genes_obj = np.asarray(gene_panel, dtype=object)
-    rank_of = {g: i for i, g in enumerate(sorted(set(gene_panel)))}
-    gene_rank_by_row = np.array([rank_of[g] for g in gene_panel], dtype=np.int64)
-    order = np.argsort(gene_rank_by_row[coo.row], kind="stable")
-    counts = coo.data[order].astype(np.int32)
-    gene_names = genes_obj[coo.row[order]]
-    cell_ids_long = np.asarray(barcodes, dtype=object)[coo.col[order]]
 
-    expr_table = pa.table(
-        {
-            "cell_id": pa.array([str(c) for c in cell_ids_long], pa.string()),
-            "gene": pa.array([str(g) for g in gene_names], pa.string()),
-            "count": pa.array(counts, pa.int32()),
-        }
-    )
-    # Delegate the parquet write + assets + metadata block to the shared,
-    # format-agnostic facet helper (long form). Snappy keeps per-row-group
-    # min/max stats intact so the gene-sorted row-group skipping still works
-    # and hyparquet/DuckDB read it identically; the codec is set on the policy.
+def _emit_facet_store(matrix_dir: Path, out_dir: Path, cfg: dict[str, Any]) -> dict:
+    """Emit the joined facet stores from a Xenium cell×feature matrix.
+
+    Reads the MEX triplet ONCE and writes, under ``<out_dir>/facets/``:
+
+      * ``expression.parquet`` — the gene store in LONG form, one row per non-zero
+        of a gene row: ``cell_id, gene (sorted ASC), gene_id, feature_type, count:int32``.
+        ``gene_id`` and ``feature_type`` are the source's id and type as written.
+        "Gene row" means every row that is not a protein row, so control probes and
+        codewords are here too, told apart by ``feature_type``.
+      * ``protein.parquet`` — only when the matrix has protein rows: ``cell_id,
+        protein (sorted ASC), protein_id, intensity:int32``, the stored integers.
+        ``cfg['protein']`` may give ``value_metric`` and ``value_scale``, which say
+        what those integers are; they are copied onto the store's asset.
+      * ``expression_terms.parquet`` / ``protein_terms.parquet`` — one row per name
+        in matrix order (the order of ``fieldenums``): the name, its source id and
+        type, and for genes a ``uri`` where the id is an Ensembl gene id.
+      * ``expression.zarr`` (only when ``cfg['emit_zarr']``) — the gene rows as a CSC
+        Zarr store, lazily importing ``zarr``.
+
+    Returns ``{"facets": <metadata block>, "total_counts": {barcode: int}}``, the
+    totals summed over the gene rows only. The caller attaches ONLY ``total_counts``
+    to the cells tiles and writes the facets block into ``metadata.json``; no store
+    value enters a tile.
+    """
+    import pyarrow as pa
+
     from mudm_tools.facets import FacetPolicy, emit_facet_store
 
+    m, barcodes, ids, names, types = _read_cell_feature_matrix(matrix_dir)
+    gene_rows, protein_rows = _split_rows(ids, names, types, matrix_dir / "features.tsv.gz")
+    by_row = m.tocsr()
+    layer = cfg.get("layer", "cells")
+
+    def pick(values, rows):
+        return [values[i] for i in rows]
+
+    # Snappy keeps per-row-group min/max stats intact, so skipping row groups by name works and
+    # hyparquet/DuckDB read the stores identically.
     pol = FacetPolicy.from_config(
         {"key": "cell_id", "layout": "long", "encoding": {"codec": "snappy"}}
     )
-    facets_block = emit_facet_store(out_dir, None, {}, pol, long_table=expr_table)
-    facets_block["fieldenums"] = {"gene": list(gene_panel)}  # Xenium keeps the panel vocabulary
 
-    # --- Task 1b: optional Zarr CSC companion (lazy zarr import) ----------
+    # --- Gene store --------------------------------------------------------
+    genes = by_row[gene_rows].tocsc()
+    gene_names, gene_ids, gene_types = (pick(v, gene_rows) for v in (names, ids, types))
+    # Per-cell total expression (cheap scalar, rides the tiles inline): gene rows only.
+    total = np.asarray(genes.sum(axis=0)).ravel().astype(np.int64)
+    uris = [
+        ENSEMBL_NAMESPACE + gene_id if _ENSEMBL_GENE_ID.fullmatch(gene_id) else None
+        for gene_id in gene_ids
+    ]
+    gene_terms = pa.table(
+        {
+            "gene": pa.array(gene_names, pa.string()),
+            "gene_id": pa.array(gene_ids, pa.string()),
+            "feature_type": pa.array(gene_types, pa.string()),
+            "uri": pa.array(uris, pa.string()),
+        }
+    )
+    facets_block = emit_facet_store(
+        out_dir,
+        None,
+        {},
+        pol,
+        long_table=_long_table(genes, barcodes, gene_names, gene_ids, gene_types, "gene", "count"),
+        terms=gene_terms,
+        layer=layer,
+    )
+    facets_block["fieldenums"] = {"gene": gene_names}  # the panel, in matrix order
+    vocabulary = {
+        name: {"uri": uri, "label": name} for name, uri in zip(gene_names, uris) if uri is not None
+    }
+    if vocabulary and len(gene_names) <= INLINE_VOCABULARY_MAX:
+        facets_block["vocabularies"] = {
+            "gene": {"namespace": ENSEMBL_NAMESPACE, "terms": vocabulary}
+        }
+
+    # --- Protein store (after the gene store: a reader may take the first as its default) ---
+    if protein_rows:
+        protein_names, protein_ids, protein_types = (
+            pick(v, protein_rows) for v in (names, ids, types)
+        )
+        protein_terms = pa.table(
+            {
+                "protein": pa.array(protein_names, pa.string()),
+                "protein_id": pa.array(protein_ids, pa.string()),
+                "feature_type": pa.array(protein_types, pa.string()),
+            }
+        )
+        protein_block = emit_facet_store(
+            out_dir,
+            None,
+            {},
+            pol,
+            long_table=_long_table(
+                by_row[protein_rows].tocsc(),
+                barcodes,
+                protein_names,
+                protein_ids,
+                None,
+                "protein",
+                "intensity",
+            ),
+            facet="protein",
+            stem="protein",
+            value="intensity",
+            terms=protein_terms,
+            layer=layer,
+        )
+        protein_asset = protein_block["assets"][0]
+        for key in ("value_metric", "value_scale"):
+            if (cfg.get("protein") or {}).get(key) is not None:
+                protein_asset[key] = cfg["protein"][key]
+        facets_block["assets"].append(protein_asset)
+        facets_block["fields"].update(protein_block["fields"])
+        facets_block["fieldenums"]["protein"] = protein_names
+
+    # --- Optional Zarr CSC companion of the gene rows (lazy zarr import) ----
     if cfg.get("emit_zarr"):
-        _emit_facet_zarr(m, gene_panel, barcodes, facets_dir)
+        _emit_facet_zarr(genes, gene_names, barcodes, out_dir / "facets")
         facets_block["assets"].append(
             {
                 "role": "facets",
+                "name": "expression_zarr",
                 "href": "facets/expression.zarr",
                 "media_type": "application/zarr",
                 "facet": "gene",
                 "layout": "csc",
                 "key": "cell_id",
+                "layer": layer,
             }
         )
 

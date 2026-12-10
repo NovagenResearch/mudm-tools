@@ -184,6 +184,45 @@ def test_generate_transcript_vector_tiles(tmp_transcript_parquet, tmp_path):
     assert info["tile_count"] > 0
 
 
+def test_vector_tiles_declare_the_stored_count(tmp_transcript_parquet, tmp_path):
+    # bounds that leave the transcript at (55, 65) outside, beyond the tile buffer
+    kwargs = dict(layer_name="transcripts", min_zoom=0, max_zoom=1, temp_dir=str(tmp_path / "t"))
+    geojson_str = transcripts_to_geojson(tmp_transcript_parquet)
+    info = generate_vector_tiles(geojson_str, tmp_path / "a", (0.0, 0.0, 50.0, 50.0), **kwargs)
+    assert info["feature_count"] == 2
+    assert info["dropped_count"] == 1
+    info = generate_vector_tiles(geojson_str, tmp_path / "b", (0.0, 0.0, 100.0, 100.0), **kwargs)
+    assert info["feature_count"] == 3
+    assert "dropped_count" not in info
+
+
+def test_write_metadata_records_a_dropped_count_beside_the_stored_one(tmp_path):
+    write_metadata(
+        output_dir=tmp_path,
+        name="test_dataset",
+        um_per_px=0.2125,
+        bounds_um=(0.0, 0.0, 100.0, 80.0),
+        raster_info={"max_zoom": 3, "image_size_px": [512, 410]},
+        vector_infos={
+            "cells": {"feature_count": 10, "tile_count": 5, "type": "polygon"},
+            "transcripts": {
+                "feature_count": 97,
+                "dropped_count": 3,
+                "tile_count": 8,
+                "type": "point",
+            },
+        },
+        max_zoom=3,
+    )
+    layers = {
+        layer["id"]: layer
+        for layer in json.loads((tmp_path / "metadata.json").read_text())["vectors"]["layers"]
+    }
+    assert layers["transcripts"]["feature_count"] == 97
+    assert layers["transcripts"]["dropped_count"] == 3
+    assert "dropped_count" not in layers["cells"]
+
+
 def test_write_metadata(tmp_path):
     metadata_path = tmp_path / "metadata.json"
     write_metadata(

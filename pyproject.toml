@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mudm-tools"
-version = "0.6.5"
+version = "0.6.6"
 description = "Processing pipelines, tiling engines, and format converters for muDM spatial data."
 readme = "README.md"
 authors = [
@@ -21,6 +21,7 @@ classifiers = [
 keywords = ["microscopy", "mudm", "tiling", "spatial-data", "vector-tiles"]
 dependencies = [
     "mudm>=0.6.0",
+    "pmtiles>=3.0",
     "pydantic>=2.3.0",
     "geojson-pydantic>=1.2.0",
     "geojson2vt>=1.0.1",
@@ -64,6 +65,7 @@ harness = [
 
 [project.scripts]
 mudm-serve = "mudm_tools.serve:main"
+mudm-pack = "mudm_tools.pack:main"
 mudm-render-overview = "mudm_tools.viewers.overview:main"
 
 [project.urls]
@@ -82,7 +84,7 @@ features = ["pyo3/extension-module"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"mudm_tools.viewers" = ["**/*.html", "**/*.js", "**/*.mjs", "**/*.css"]
+"mudm_tools.viewers" = ["**/*.html", "**/*.js", "**/*.mjs", "**/*.css", "**/*.wasm", "**/*.json", "**/LICENSE", "**/*.LICENSE", "**/THIRD_PARTY.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/"]

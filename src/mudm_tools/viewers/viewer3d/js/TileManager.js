@@ -14,6 +14,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { ogcBoxToBox3, computeSSE } from './BoundingVolume.js';
+import { OME_ZARR_MEDIA_TYPE } from './ZarrVolume.js';
 
 const MAX_CONCURRENT_LOADS = 6;
 const DEFAULT_GPU_MB = 1024;
@@ -21,6 +22,17 @@ const SSE_THRESHOLD = 300;
 const HYSTERESIS_FRAMES = 10;  // ~0.17s at 60fps
 const STALE_FRAMES = 120;      // ~2s for stale cleanup
 const SELECTION_WARN_THRESHOLD = 5000;  // warn above this many selected w/o spatial filter
+/** The media type of a 3D raster asset whose voxels are muDM bricks (read by VolumeLayer). */
+const BRICKS_MEDIA_TYPE = 'application/vnd.mudm.volume-bricks';
+/** The media type of a 3D raster asset stored as one shard file per channel and level (read by byte ranges). */
+const SHARD_MEDIA_TYPE = 'application/vnd.mudm.volume-shard';
+/**
+ * The render order of a batch or mesh drawn half-transparent: between the volume set's two box meshes (10 and 30,
+ * VolumeSet.js), so it is drawn over the part of the volume behind it and under the part in front of it (the set
+ * splits its march at the nearest mesh surface). Opaque, it keeps the default 0: the volume's depth pre-pass sees it
+ * and ends its rays at the surface.
+ */
+const TRANSPARENT_RENDER_ORDER = 20;
 
 const _batchColor = new THREE.Color();        // scratch for setColorAt
 const _white = new THREE.Color(0xffffff);     // scratch brighten-target for hover highlight
@@ -68,16 +80,32 @@ class TileNode {
 }
 
 export class TileManager {
-    constructor(scene, baseUrl) {
+    constructor(scene, baseUrl, { smooth = false } = {}) {
         this.scene = scene;
+        /** Opt-in smooth shading (`?smooth=1`): compute vertex normals, no flat shading. */
+        this._smooth = !!smooth;
         this.baseUrl = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
         /** Parsed muDM TileModel descriptor (tilejson.json / tilejson3d.json), or null until init() loads it. */
         this.descriptor = null;
+        /**
+         * Every volume bricks, shard or OME-Zarr asset of the descriptor (`role: "raster"` with the media type
+         * BRICKS_MEDIA_TYPE, SHARD_MEDIA_TYPE or OME_ZARR_MEDIA_TYPE), in its order (the asset objects; drawn by
+         * VolumeSet in main.js). An href starting with '/' is a server path; any other is relative to baseUrl.
+         * Raster assets of other media types are left to other readers.
+         */
+        this.volumeAssets = [];
+        /** href template of the first bricks asset, or null (kept for callers that know one volume only). */
+        this.volumeAsset = null;
+        /**
+         * True when the descriptor lists a `role: "volume"` asset, the flat volume sidecar this
+         * viewer no longer reads; VolumeSet refuses it with a message naming the fix.
+         */
+        this.volumeLegacy = false;
         this.loader = new GLTFLoader();
 
         // Configure Draco decoder for KHR_draco_mesh_compression GLBs
         const dracoLoader = new DRACOLoader();
-        dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+        dracoLoader.setDecoderPath('./js/vendor/draco/');
         dracoLoader.setDecoderConfig({ type: 'wasm' });
         this.loader.setDRACOLoader(dracoLoader);
 
@@ -174,33 +202,60 @@ export class TileManager {
      * @param {object|null} featuresData - already-parsed features.json document.
      *   When provided, it is reused instead of re-fetching/re-parsing (the same
      *   payload is also consumed by FeatureSelector — see main.js loadPyramid).
+     * @param {string|null} descriptorName - the pyramid entry's own descriptor file name
+     *   (its `tilejson` field); tried before the two standard names.
      */
-    async init(featuresData = null) {
+    async init(featuresData = null, descriptorName = null) {
         this.descriptor = null;   // reset per-pyramid (switchPyramid calls init); set below only when a
                                   // descriptor loads, else stays null → FeatureSelector features.json fallback
-        const tilesetResp = await fetch(this.baseUrl + 'tileset.json');
-        const tileset = await tilesetResp.json();
-        this.root = new TileNode(tileset.root, 0, null);
-        this._indexNodes(this.root);
-        this._precomputeGeoErrors();
+        this.volumeAssets = [];
+        this.volumeAsset = null;
+        this.volumeLegacy = false;
 
-        // Load the muDM TileModel (tilejson.json) for pyramid metadata; fall back to the legacy
-        // tilejson3d.json (a transition alias with identical schema) for datasets not yet regenerated.
-        // Both are the same muDM TileModel — maxzoom/meters_per_unit/id_fields/encodings ride the same keys.
-        try {
-            let tjResp = await fetch(this.baseUrl + 'tilejson.json');
-            if (!tjResp.ok) tjResp = await fetch(this.baseUrl + 'tilejson3d.json');
-            if (tjResp.ok) {
+        // Load the muDM TileModel for pyramid metadata: the name the pyramid entry gives (when it
+        // gives one), then tilejson.json, then the legacy tilejson3d.json (a transition alias with
+        // identical schema) for datasets not yet regenerated. All are the same muDM TileModel —
+        // maxzoom/meters_per_unit/id_fields/encodings/assets ride the same keys. The first that loads wins.
+        const tried = new Set();
+        for (const name of [descriptorName, 'tilejson.json', 'tilejson3d.json']) {
+            if (!name || tried.has(name)) continue;
+            tried.add(name);
+            try {
+                const tjResp = await fetch(this.baseUrl + name);
+                if (!tjResp.ok) continue;
                 const tjData = await tjResp.json();
                 this.maxZoom = tjData.maxzoom ?? this.maxZoom;
                 this.metersPerUnit = tjData.meters_per_unit ?? this.metersPerUnit;
                 this.idFields = new Set(tjData.id_fields ?? []);
                 this._encodings = tjData.encodings ?? null;
                 this.descriptor = tjData;
+                break;
+            } catch (_) {
+                // unreadable descriptor — try the next name, else fall back to features.json metadata
             }
-        } catch (_) {
-            // neither descriptor available — fall back to features.json metadata
         }
+        // The volumes declared by the descriptor (drawn by VolumeSet in main.js): its bricks, shard and
+        // OME-Zarr assets, and whether it still lists the flat sidecar.
+        const assets = this.descriptor?.assets ?? [];
+        this.volumeAssets = assets.filter(a => a.role === 'raster' && (a.media_type === BRICKS_MEDIA_TYPE || a.media_type === SHARD_MEDIA_TYPE || a.media_type === OME_ZARR_MEDIA_TYPE));
+        this.volumeAsset = this.volumeAssets[0]?.href ?? null;
+        this.volumeLegacy = assets.some(a => a.role === 'volume');
+
+        const tilesetResp = await fetch(this.baseUrl + 'tileset.json');
+        if (!tilesetResp.ok && (this.volumeAssets.length > 0 || this.volumeLegacy)) {
+            // A volume-only dataset: no mesh tiles and no features to index.
+            this.root = null;
+            this.featureIndex = {};
+            this._recalcStats();
+            this.visibleCount = 0;
+            this.zoomDistribution = '';
+            console.log('[TileManager] init: volume-only dataset, no tiles');
+            return;
+        }
+        const tileset = await tilesetResp.json();
+        this.root = new TileNode(tileset.root, 0, null);
+        this._indexNodes(this.root);
+        this._precomputeGeoErrors();
 
         let data = featuresData;
         if (!data) {
@@ -245,8 +300,9 @@ export class TileManager {
      * Switch to a different pyramid. Unloads everything and re-inits.
      * @param {string} newBaseUrl - new base URL for tiles (e.g. '/tiles/2020-11-26/3dtiles/')
      * @param {object|null} featuresData - already-parsed features.json to reuse (optional)
+     * @param {string|null} descriptorName - the pyramid entry's descriptor file name (optional)
      */
-    async switchPyramid(newBaseUrl, featuresData = null) {
+    async switchPyramid(newBaseUrl, featuresData = null, descriptorName = null) {
         // Unload all tiles
         for (const node of this._allNodes) {
             if (node.loadState === LOADED) {
@@ -278,7 +334,7 @@ export class TileManager {
 
         // Set new URL and re-init
         this.baseUrl = newBaseUrl.endsWith('/') ? newBaseUrl : newBaseUrl + '/';
-        await this.init(featuresData);
+        await this.init(featuresData, descriptorName);
     }
 
     _indexNodes(node) {
@@ -328,18 +384,22 @@ export class TileManager {
 
     /**
      * Set main-view neuron opacity (0..1). Applies to all loaded meshes and is
-     * remembered for tiles loaded later (see _loadTile). 1 = solid/opaque.
+     * remembered for tiles loaded later (see _loadTile). 1 = solid/opaque. Below 1 a mesh writes no
+     * depth and is drawn between the two parts of the volumes' march (TRANSPARENT_RENDER_ORDER).
      */
     setOpacity(o) {
         this._opacity = o;
         const transparent = o < 1;
+        const order = transparent ? TRANSPARENT_RENDER_ORDER : 0;
         for (const node of this._allNodes) {
             for (const batch of node.batched) {
                 const m = batch.material;
                 m.transparent = transparent; m.opacity = o; m.depthWrite = !transparent; m.needsUpdate = true;
+                batch.renderOrder = order;
             }
             node.object3D?.traverse(c => { if (c.isMesh && c.material) {
-                c.material.transparent = transparent; c.material.opacity = o; c.material.depthWrite = !transparent; c.material.needsUpdate = true; } });
+                c.material.transparent = transparent; c.material.opacity = o; c.material.depthWrite = !transparent; c.material.needsUpdate = true;
+                c.renderOrder = order; } });
         }
         this._dirty = true;
     }
@@ -1038,6 +1098,8 @@ export class TileManager {
         const m = sampleMaterial ? sampleMaterial.clone() : new THREE.MeshStandardMaterial();
         m.color.set('#ffffff');           // white base; instance color multiplies in
         m.vertexColors = false;           // BatchedMesh injects per-instance color itself
+        // GLTFLoader set flatShading because the GLBs carry no normals; smooth mode adds them.
+        if (this._smooth) { m.flatShading = false; m.needsUpdate = true; }
         if (this._opacity < 1) { m.transparent = true; m.opacity = this._opacity; m.depthWrite = false; }
         return m;
     }
@@ -1059,7 +1121,9 @@ export class TileManager {
         const pos = g.attributes.position;
         const m = child.matrixWorld;
         if (_isIdentityMatrix(m) && pos.array instanceof Float32Array && !pos.normalized) {
-            return g;   // already absolute f32 (raw / meshopt) — no work
+            // Smooth mode: every batched geometry must carry normals (BatchedMesh rejects mixed sets).
+            if (this._smooth && !g.attributes.normal) g.computeVertexNormals();
+            return g;   // already absolute f32 (raw / meshopt) — no copy
         }
         const n = pos.count;
         const arr = new Float32Array(n * 3);
@@ -1070,6 +1134,7 @@ export class TileManager {
         const baked = new THREE.BufferGeometry();
         baked.setAttribute('position', new THREE.BufferAttribute(arr, 3));
         if (g.index) baked.setIndex(g.index.clone());
+        if (this._smooth) baked.computeVertexNormals();
         return baked;
     }
 
@@ -1163,6 +1228,7 @@ export class TileManager {
         node.gpuBytes += gpuBytesAdded;
         node.instanceCount += triFeats.length;
         batch.visible = false;
+        batch.renderOrder = this._opacity < 1 ? TRANSPARENT_RENDER_ORDER : 0;   // as setOpacity sets it
         this.scene.add(batch);
         node.batched.push(batch);
     }

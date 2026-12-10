@@ -273,7 +273,7 @@ The only installed console script is **`mudm-serve`**, which serves the bundled
 3D and 2D tile viewers over HTTP:
 
 ```bash
-# 3D viewer (default); the 2D Leaflet viewer is auto-mounted at /2d/
+# 3D viewer (default); the 2D viewer is auto-mounted at /2d/
 mudm-serve --tiles-base output/ --port 8080
 
 # Serve the 2D viewer at /

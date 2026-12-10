@@ -5,9 +5,11 @@
 /// shard files (one per rayon thread) for full write parallelism.
 /// During tile encoding, fragments from all shards are read back and merged.
 ///
-/// Fragment binary format v2 (MJF2) — little-endian, ZSTD-compressed stream:
-///   [4 bytes] magic: b"MJF2"  (inside the compressed stream)
-///   [4 bytes] feature_id: u32
+/// Fragment binary format v3 (MJF3) — little-endian, ZSTD-compressed stream:
+///   [4 bytes] magic: b"MJF3"  (inside the compressed stream; b"MJF2" was the
+///             layout with a 4-byte feature_id, and a record of it is refused
+///             as bad magic, not misread)
+///   [8 bytes] feature_id: u64 (`FeatureId`)
 ///   [4 bytes] tile_z: u32
 ///   [4 bytes] tile_x: u32
 ///   [4 bytes] tile_y: u32
@@ -25,7 +27,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
-const MAGIC: &[u8; 4] = b"MJF2";
+use crate::feature_id::FeatureId;
+
+const MAGIC: &[u8; 4] = b"MJF3";
 const END_MAGIC: &[u8; 4] = b"FEND";
 // S1 (streaming_review.md): end-of-shard trailer = [TRAILER_MAGIC][count u64 LE]
 // [TRAILER_END], written INSIDE the zstd stream immediately before finish().
@@ -48,7 +52,7 @@ pub(crate) fn write_shard_trailer<W: io::Write>(w: &mut W, count: u64) -> io::Re
 /// A single tile fragment — the clipped portion of one feature in one tile.
 #[derive(Debug, Clone)]
 pub struct Fragment3D {
-    pub feature_id: u32,
+    pub feature_id: FeatureId,
     pub tile_z: u32,
     pub tile_x: u32,
     pub tile_y: u32,
@@ -65,8 +69,8 @@ impl Fragment3D {
     /// Used by `_next_parquet_batch` to enforce a byte budget so that
     /// batches with a few giant fragments don't blow up memory.
     pub fn estimate_bytes(&self) -> usize {
-        // 5×u32 + 1×u8 + 3 Vec headers (ptr+len+cap = 24 bytes each)
-        const FIXED: usize = 5 * 4 + 1 + 3 * 24;
+        // the id + 4×u32 + 1×u8 + 3 Vec headers (ptr+len+cap = 24 bytes each)
+        const FIXED: usize = 8 + 4 * 4 + 1 + 3 * 24;
         FIXED + self.xy.len() * 4 + self.z.len() * 4 + self.ring_lengths.len() * 4
     }
 }
@@ -151,7 +155,7 @@ impl Fragment3DWriter {
         let n_verts = frag.z.len() as u32;
 
         w.write_all(MAGIC)?;
-        w.write_u32::<LittleEndian>(frag.feature_id)?;
+        w.write_u64::<LittleEndian>(frag.feature_id)?;
         w.write_u32::<LittleEndian>(frag.tile_z)?;
         w.write_u32::<LittleEndian>(frag.tile_x)?;
         w.write_u32::<LittleEndian>(frag.tile_y)?;
@@ -279,7 +283,7 @@ impl ShardReader3D {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad fragment magic"));
         }
 
-        let feature_id = self.reader.read_u32::<LittleEndian>()?;
+        let feature_id = self.reader.read_u64::<LittleEndian>()?;
         let tile_z = self.reader.read_u32::<LittleEndian>()?;
         let tile_x = self.reader.read_u32::<LittleEndian>()?;
         let tile_y = self.reader.read_u32::<LittleEndian>()?;
@@ -483,10 +487,10 @@ impl Fragment3DReader {
     ///
     /// Used by `generate_neuroglancer()` which needs segment-centric grouping
     /// (one mesh per feature) rather than tile-centric grouping.
-    pub fn read_all_grouped_by_feature(&mut self) -> io::Result<ahash::AHashMap<u32, Vec<Fragment3D>>> {
+    pub fn read_all_grouped_by_feature(&mut self) -> io::Result<ahash::AHashMap<FeatureId, Vec<Fragment3D>>> {
         use ahash::AHashMap;
         self.reset()?;
-        let mut groups: AHashMap<u32, Vec<Fragment3D>> = AHashMap::new();
+        let mut groups: AHashMap<FeatureId, Vec<Fragment3D>> = AHashMap::new();
         while let Some(frag) = self.read_next()? {
             groups.entry(frag.feature_id).or_default().push(frag);
         }
@@ -593,14 +597,14 @@ impl Fragment3DReader {
         &self,
         io_threads: usize,
         fadvise: bool,
-    ) -> io::Result<ahash::AHashMap<u32, Vec<Fragment3D>>> {
+    ) -> io::Result<ahash::AHashMap<FeatureId, Vec<Fragment3D>>> {
         use ahash::AHashMap;
         use dashmap::DashMap;
         use std::sync::Mutex;
         if self.paths.is_empty() {
             return Ok(AHashMap::new());
         }
-        let groups: DashMap<u32, Vec<Fragment3D>> = DashMap::new();
+        let groups: DashMap<FeatureId, Vec<Fragment3D>> = DashMap::new();
         let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let run = || {
             use rayon::prelude::*;
@@ -618,7 +622,7 @@ impl Fragment3DReader {
                         return;
                     }
                 };
-                let mut local: AHashMap<u32, Vec<Fragment3D>> = AHashMap::new();
+                let mut local: AHashMap<FeatureId, Vec<Fragment3D>> = AHashMap::new();
                 loop {
                     match reader.read_next() {
                         Ok(Some(frag)) => {
@@ -663,7 +667,7 @@ impl Fragment3DReader {
         }
         // Canonicalize each feature's fragment order — the DashMap merge above is
         // nondeterministic, and the NG multilod consumer is order-sensitive.
-        let mut grouped: AHashMap<u32, Vec<Fragment3D>> = groups.into_iter().collect();
+        let mut grouped: AHashMap<FeatureId, Vec<Fragment3D>> = groups.into_iter().collect();
         for v in grouped.values_mut() {
             v.sort_by(frag_cmp);
         }
@@ -689,8 +693,9 @@ impl Fragment3DReader {
     /// map. Thus per-bucket resident bytes ≈ corpus / k instead of the whole
     /// corpus materialized then filtered. The hash MUST match the NG caller's
     /// partition: `std::collections::hash_map::DefaultHasher`, `fid.hash(&mut
-    /// h)`, `(h.finish() as usize) % k == b`. `bucket_count <= 1` is a no-filter
-    /// sentinel (keep all) so non-bucketing callers are unaffected.
+    /// h)` over the whole 64-bit id, `(h.finish() as usize) % k == b`.
+    /// `bucket_count <= 1` is a no-filter sentinel (keep all) so non-bucketing
+    /// callers are unaffected.
     ///
     /// Returns `(groups, errors)` where `errors` is `"<path>: <msg>"` strings,
     /// one per failed shard (in nondeterministic order). The returned map is a
@@ -702,7 +707,7 @@ impl Fragment3DReader {
         fadvise: bool,
         bucket_index: usize,
         bucket_count: usize,
-    ) -> io::Result<(ahash::AHashMap<u32, Vec<Fragment3D>>, Vec<String>)> {
+    ) -> io::Result<(ahash::AHashMap<FeatureId, Vec<Fragment3D>>, Vec<String>)> {
         use ahash::AHashMap;
         use dashmap::DashMap;
         use std::collections::hash_map::DefaultHasher;
@@ -713,7 +718,7 @@ impl Fragment3DReader {
         }
         // `bucket_count <= 1` => keep everything (whole-corpus-equivalent).
         let filtering = bucket_count > 1;
-        let groups: DashMap<u32, Vec<Fragment3D>> = DashMap::new();
+        let groups: DashMap<FeatureId, Vec<Fragment3D>> = DashMap::new();
         let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let run = || {
             use rayon::prelude::*;
@@ -731,7 +736,7 @@ impl Fragment3DReader {
                         return;
                     }
                 };
-                let mut local: AHashMap<u32, Vec<Fragment3D>> = AHashMap::new();
+                let mut local: AHashMap<FeatureId, Vec<Fragment3D>> = AHashMap::new();
                 loop {
                     match reader.read_next() {
                         Ok(Some(frag)) => {
@@ -780,7 +785,7 @@ impl Fragment3DReader {
         let errs = errors.into_inner().unwrap();
         // Canonicalize each feature's fragment order (see frag_cmp) so the
         // order-sensitive NG multilod consumer is run-to-run deterministic.
-        let mut grouped: AHashMap<u32, Vec<Fragment3D>> = groups.into_iter().collect();
+        let mut grouped: AHashMap<FeatureId, Vec<Fragment3D>> = groups.into_iter().collect();
         for v in grouped.values_mut() {
             v.sort_by(frag_cmp);
         }
@@ -804,7 +809,7 @@ mod tests {
         let full = dir.join("full.mjf");
         let frags: Vec<Fragment3D> = (0..3u32)
             .map(|i| Fragment3D {
-                feature_id: i, tile_z: 1, tile_x: i, tile_y: 0, tile_d: 0, geom_type: 4,
+                feature_id: FeatureId::from(i), tile_z: 1, tile_x: i, tile_y: 0, tile_d: 0, geom_type: 4,
                 xy: vec![0.0, 0.0, 1.0, 0.0, 0.5, 1.0], z: vec![0.0, 1.0, 2.0],
                 ring_lengths: vec![3],
             })
@@ -995,11 +1000,11 @@ mod tests {
     /// the parallel path is non-deterministic by design, so we sort.
     fn canonical_grouped(
         m: &ahash::AHashMap<(u32, u32, u32, u32), Vec<Fragment3D>>,
-    ) -> std::collections::BTreeMap<(u32, u32, u32, u32), Vec<u32>> {
-        let mut out: std::collections::BTreeMap<(u32, u32, u32, u32), Vec<u32>> =
+    ) -> std::collections::BTreeMap<(u32, u32, u32, u32), Vec<FeatureId>> {
+        let mut out: std::collections::BTreeMap<(u32, u32, u32, u32), Vec<FeatureId>> =
             std::collections::BTreeMap::new();
         for (k, v) in m {
-            let mut fids: Vec<u32> = v.iter().map(|f| f.feature_id).collect();
+            let mut fids: Vec<FeatureId> = v.iter().map(|f| f.feature_id).collect();
             fids.sort_unstable();
             out.insert(*k, fids);
         }
@@ -1013,7 +1018,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
 
         // Helper to build a fragment with a given feature/tile.
-        let mk = |feature_id: u32, tz: u32, tx: u32, ty: u32, td: u32| Fragment3D {
+        let mk = |feature_id: FeatureId, tz: u32, tx: u32, ty: u32, td: u32| Fragment3D {
             feature_id,
             tile_z: tz,
             tile_x: tx,
@@ -1070,8 +1075,8 @@ mod tests {
         let parallel_feat = par_feat_reader
             .read_all_grouped_by_feature_parallel(0, false)
             .unwrap();
-        let canon_feat = |m: &ahash::AHashMap<u32, Vec<Fragment3D>>| {
-            let mut out: std::collections::BTreeMap<u32, usize> =
+        let canon_feat = |m: &ahash::AHashMap<FeatureId, Vec<Fragment3D>>| {
+            let mut out: std::collections::BTreeMap<FeatureId, usize> =
                 std::collections::BTreeMap::new();
             for (k, v) in m {
                 out.insert(*k, v.len());
@@ -1254,8 +1259,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
+        // Distinct feature_ids, small ones and ones on both sides of 2^32.
+        let ids: Vec<FeatureId> = (0..10).chain((1 << 32) - 5..(1 << 32) + 5).collect();
+
         // Several distinct feature_ids spread across two shards.
-        let mk = |fid: u32| Fragment3D {
+        let mk = |fid: FeatureId| Fragment3D {
             feature_id: fid,
             tile_z: 0,
             tile_x: 0,
@@ -1269,7 +1277,7 @@ mod tests {
         {
             let mut w0 = Fragment3DWriter::new(&dir.join("s0.mjf")).unwrap();
             let mut w1 = Fragment3DWriter::new(&dir.join("s1.mjf")).unwrap();
-            for fid in 0u32..20 {
+            for &fid in &ids {
                 // Two fragments per feature, split across the two shards, so the
                 // per-feature count is shard-independent (tests cross-shard merge
                 // under filtering).
@@ -1288,21 +1296,26 @@ mod tests {
         assert!(base_errs.is_empty());
         // 20 features, 2 fragments each.
         assert_eq!(base.len(), 20);
-        for fid in 0u32..20 {
-            assert_eq!(base[&fid].len(), 2);
+        for fid in &ids {
+            assert_eq!(base[fid].len(), 2);
         }
 
         let k = 4usize;
-        let mut union: std::collections::BTreeMap<u32, usize> =
+        let mut union: std::collections::BTreeMap<FeatureId, usize> =
             std::collections::BTreeMap::new();
+        let mut non_empty_buckets = 0;
         for b in 0..k {
             let reader = Fragment3DReader::open_dir(&dir).unwrap();
             let (bucket, errs) = reader
                 .read_all_grouped_by_feature_parallel_collect_errors(2, false, b, k)
                 .unwrap();
             assert!(errs.is_empty());
+            if !bucket.is_empty() {
+                non_empty_buckets += 1;
+            }
             for (fid, frags) in &bucket {
-                // Every retained feature MUST belong to this bucket.
+                // Every retained feature MUST belong to this bucket. The hash
+                // is the production one over the whole 64-bit id.
                 let mut h = DefaultHasher::new();
                 fid.hash(&mut h);
                 assert_eq!(
@@ -1318,17 +1331,164 @@ mod tests {
         }
         // Disjoint union over buckets == full no-filter read.
         assert_eq!(union.len(), base.len());
-        for fid in 0u32..20 {
-            assert_eq!(union[&fid], 2, "feature {} lost fragments under bucketing", fid);
+        for fid in &ids {
+            assert_eq!(union[fid], 2, "feature {} lost fragments under bucketing", fid);
         }
+        // the filter split the corpus (more than one bucket holds features)
+        assert!(non_empty_buckets > 1, "all features fell into one bucket");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn feature_ids_past_32_bits_round_trip() {
+        use crate::feature_id::MAX_FEATURE_ID;
+        let dir = std::env::temp_dir().join(format!("test_frag3d_wide_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard_wide.mjf");
+
+        let ids: [FeatureId; 5] = [0, 4_294_967_295, 1 << 32, (1 << 32) + 1, MAX_FEATURE_ID];
+        let frags: Vec<Fragment3D> = ids.iter().enumerate()
+            .map(|(i, &fid)| Fragment3D {
+                feature_id: fid,
+                tile_z: 3, tile_x: i as u32, tile_y: 5, tile_d: 7,
+                geom_type: 5,
+                xy: vec![0.125 * i as f32, 0.5, 0.25, 0.75, 0.5, 0.5],
+                z: vec![0.1, 0.2, 0.3 + i as f32],
+                ring_lengths: vec![3],
+            })
+            .collect();
+        {
+            let mut w = Fragment3DWriter::new(&path).unwrap();
+            for f in &frags {
+                w.write(f).unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let mut reader = Fragment3DReader::new(&path).unwrap();
+        for want in &frags {
+            let got = reader.read_next().unwrap().unwrap();
+            // the id comes back whole, and the fields after it are where they were
+            assert_eq!(
+                (got.feature_id, got.tile_z, got.tile_x, got.tile_y, got.tile_d, got.geom_type),
+                (want.feature_id, want.tile_z, want.tile_x, want.tile_y, want.tile_d, want.geom_type)
+            );
+            assert_eq!(got.xy, want.xy);
+            assert_eq!(got.z, want.z);
+            assert_eq!(got.ring_lengths, want.ring_lengths);
+        }
+        assert!(reader.read_next().unwrap().is_none());
+
+        // grouped by feature, ids on both sides of 2^32 stay apart
+        let by_feat = Fragment3DReader::new(&path).unwrap().read_all_grouped_by_feature().unwrap();
+        let mut keys: Vec<FeatureId> = by_feat.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ids.to_vec());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frag_cmp_orders_ids_across_2_to_the_32() {
+        use std::cmp::Ordering;
+        let mk = |fid: FeatureId| Fragment3D {
+            feature_id: fid,
+            tile_z: 1, tile_x: 1, tile_y: 1, tile_d: 1,
+            geom_type: 5,
+            xy: vec![0.5, 0.5],
+            z: vec![0.5],
+            ring_lengths: vec![1],
+        };
+        let (a, b, c) = (mk(4_294_967_295), mk(4_294_967_296), mk(4_294_967_297));
+        assert_eq!(frag_cmp(&a, &b), Ordering::Less);
+        assert_eq!(frag_cmp(&b, &c), Ordering::Less);
+        assert_eq!(frag_cmp(&a, &c), Ordering::Less);
+        // a sort puts them in numeric order, whatever order they come in; an id
+        // whose low 32 bits are small does not sort before a smaller id
+        let d = mk(1);
+        let mut v = vec![c.clone(), a.clone(), d.clone(), b.clone()];
+        v.sort_by(frag_cmp);
+        let order: Vec<FeatureId> = v.iter().map(|f| f.feature_id).collect();
+        assert_eq!(order, vec![1, 4_294_967_295, 4_294_967_296, 4_294_967_297]);
+    }
+
+    #[test]
+    fn a_record_of_the_32_bit_layout_is_refused_as_bad_magic() {
+        let dir = std::env::temp_dir().join(format!("test_frag3d_old_magic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard_000.mjf");
+
+        // one complete record as the layout with a 4-byte id wrote it (magic
+        // MJF2), with its count trailer: a whole, valid shard of that version,
+        // as a temp folder left by an earlier version would hold it
+        {
+            let mut w = zstd::stream::write::Encoder::new(File::create(&path).unwrap(), 3).unwrap();
+            w.write_all(b"MJF2").unwrap();
+            w.write_u32::<LittleEndian>(42).unwrap(); // feature_id
+            for v in [2u32, 1, 3, 0] {
+                w.write_u32::<LittleEndian>(v).unwrap(); // z, x, y, d
+            }
+            w.write_u8(5).unwrap(); // a TIN
+            w.write_u32::<LittleEndian>(3).unwrap(); // three vertices
+            for v in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6] {
+                w.write_f32::<LittleEndian>(v).unwrap(); // xy
+            }
+            for v in [0.7f32, 0.8, 0.9] {
+                w.write_f32::<LittleEndian>(v).unwrap(); // z
+            }
+            w.write_u32::<LittleEndian>(1).unwrap(); // one ring
+            w.write_u32::<LittleEndian>(3).unwrap();
+            w.write_all(b"FEND").unwrap();
+            write_shard_trailer(&mut w, 1).unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut reader = Fragment3DReader::new(&path).unwrap();
+        match reader.read_next() {
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(e.to_string(), "Bad fragment magic");
+            }
+            Ok(got) => panic!("a record of the old layout was read: {:?}", got),
+        }
+
+        // the parallel readers refuse it too: the tile-keyed one fails, and the
+        // feature-keyed one used by Neuroglancer reports the shard and keeps
+        // nothing of it
+        let paths = vec![path.clone()];
+        assert!(Fragment3DReader::from_paths(paths.clone()).read_all_grouped_parallel(1, false).is_err());
+        let (groups, errs) = Fragment3DReader::from_paths(paths)
+            .read_all_grouped_by_feature_parallel_collect_errors(1, false, 0, 0)
+            .unwrap();
+        assert!(groups.is_empty(), "a record of the old layout was kept: {:?}", groups.keys());
+        assert_eq!(errs.len(), 1, "{:?}", errs);
+        assert!(errs[0].contains("Bad fragment magic"), "{:?}", errs);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estimate_bytes_counts_an_8_byte_id() {
+        let mk = |xy: Vec<f32>, z: Vec<f32>, ring_lengths: Vec<u32>| Fragment3D {
+            feature_id: 1,
+            tile_z: 1, tile_x: 0, tile_y: 0, tile_d: 0,
+            geom_type: 5,
+            xy, z, ring_lengths,
+        };
+        // the id (8), four u32 (16), a u8 (1) and three Vec headers (72) ...
+        assert_eq!(mk(vec![], vec![], vec![]).estimate_bytes(), 97);
+        // ... then 4 bytes per coordinate and per ring length
+        let tri = mk(vec![0.0; 6], vec![0.0; 3], vec![3]);
+        assert_eq!(tri.estimate_bytes(), 97 + 6 * 4 + 3 * 4 + 4);
+    }
+
+    #[test]
     fn frag_cmp_is_deterministic_total_order() {
         use std::cmp::Ordering;
-        let mk = |fid: u32, gt: u8, xy: Vec<f32>, z: Vec<f32>, rl: Vec<u32>| Fragment3D {
+        let mk = |fid: FeatureId, gt: u8, xy: Vec<f32>, z: Vec<f32>, rl: Vec<u32>| Fragment3D {
             feature_id: fid,
             tile_z: 1,
             tile_x: 1,

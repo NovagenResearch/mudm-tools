@@ -1,0 +1,32 @@
+{
+  "points": {
+    "n_rows": 40805,
+    "n_tiles": 341,
+    "rows": "ef6e5240ad738445f1a34720edac9cfc864211c9cee4eeaf81e9904a2dd046ba",
+    "tiles": "b9892af34ab591c5980d985cee35196a18643b4a7b1456493b89a7da2f67ffdf"
+  },
+  "points_no_prop": {
+    "n_rows": 40805,
+    "n_tiles": 341,
+    "rows": "84eeab0ae2d4b1d6d4046d73cc5b6d1ef1176da6dd80dbbf76bea6e6b7d30c1a",
+    "tiles": "354e96da0cd9bbbca0226e6ed0aa15c9bc1dea6b0826de01f3c896c69a59b1fb"
+  },
+  "polygons": {
+    "n_rows": 2352,
+    "n_tiles": 341,
+    "rows": "92a5a0badf813012077dece4af2f70a2f53057c90d7dd8cf6805c423c8e8ffc1",
+    "tiles": "4a47e924982dfa07bd74fcceae9b949f45a8b519e62d0b0a0c57dd6f522101f1"
+  },
+  "polygons_gated": {
+    "n_rows": 2352,
+    "n_tiles": 341,
+    "rows": "a5d5ecb667bdea3bcacddc54e56ae4afae4529c7eac68cfdf2c5b433d004c2a0",
+    "tiles": "c9ae5cba34e0168ab273e16b0f00b21d451a95ebf5694f175d766749fca05419"
+  },
+  "two_point_files": {
+    "n_rows": 24478,
+    "n_tiles": 341,
+    "rows": "8bdc5c47934d2614286473afb2994a696befde3d7cef909ecd2c9cba9dff586d",
+    "tiles": "cd2ffabe47d982844aed5347151d80867ac5cfb72c7df1bb46f3ff43afa5cc9d"
+  }
+}

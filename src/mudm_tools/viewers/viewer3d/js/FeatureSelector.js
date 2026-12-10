@@ -11,7 +11,9 @@
  * listener on the list container handles all checkboxes (no per-row listeners).
  */
 
-const ROW_H = 26;          // px; fixed row height (enforced inline) so windowing math is exact
+import { fieldLabel } from './fieldLabels.js';
+
+const ROW_H = 26;         // px; fixed row height (enforced inline) so windowing math is exact
 const OVERSCAN = 6;        // extra rows rendered above/below the viewport to hide scroll seams
 const SEARCH_DEBOUNCE_MS = 150;
 
@@ -296,7 +298,7 @@ export class FeatureSelector {
             const fields = this._schema.fields || {}, enums = this._schema.fieldenums || {}, ranges = this._schema.fieldranges || {};
             const out = [];
             for (const [key, type] of Object.entries(fields)) {
-                const label = key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+                const label = fieldLabel(key);
                 if (type === 'number' && ranges[key]) out.push({ key, label, type: 'numeric', values: ranges[key] });   // [min,max]
                 else if (enums[key]) out.push({ key, label, type: 'categorical', values: enums[key] });
             }
@@ -325,7 +327,7 @@ export class FeatureSelector {
         const result = [];
         for (const [key, meta] of Object.entries(attrMeta)) {
             if (meta.values.size < 2) continue;
-            const label = key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+            const label = fieldLabel(key);
             // Classify: numeric if all values are numbers
             const type = meta.allNumeric ? 'numeric' : 'categorical';
             const values = [...meta.values].map(v => type === 'numeric' ? v : String(v));
@@ -601,6 +603,11 @@ export class FeatureSelector {
 
     /** Select every feature currently passing search + filter (the "visible" set). */
     _selectAllVisible() {
+        this.selectAllVisible();
+    }
+
+    /** Public: select every feature currently passing search + filter. */
+    selectAllVisible() {
         for (const entry of this._filtered) {
             this.selected.add(entry.name);
         }

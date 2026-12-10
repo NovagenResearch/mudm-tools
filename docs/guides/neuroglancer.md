@@ -504,17 +504,21 @@ With `sharded=True`, per-segment (manifest, fragment bytes) pairs are accumulate
 
 ## Serving for an external Neuroglancer client
 
-Neuroglancer runs in the browser and fetches data over HTTP, so the server **must** send CORS headers (`Access-Control-Allow-Origin: *`). You have two options.
+Neuroglancer runs in the browser on its own origin and fetches data over HTTP, so the server **must** send a CORS header (`Access-Control-Allow-Origin`) that admits the Neuroglancer origin. You have two options.
 
 ### Option A: `mudm-serve` (`/neuroglancer/` route)
 
 The installed console script `mudm-serve` (`mudm_tools.serve:main`) serves precomputed files under a `/neuroglancer/` route. A request to `/neuroglancer/{pyramid_id}/...` maps to `{tiles_base}/{pyramid_id}/neuroglancer/...` on disk, where `tiles_base` is the tiles directory you serve.
 
+`mudm-serve` sends no CORS header unless you pass `--cors`. Name the origin of the Neuroglancer instance you use:
+
 ```bash
-uv run mudm-serve
+uv run mudm-serve --tiles-base out/ --cors https://neuroglancer-demo.appspot.com
 ```
 
-This is intended for an **external** Neuroglancer client — point a `precomputed://` source at the served URL. See the [CLI reference](../reference/cli.md) for the full `mudm-serve` options.
+Bare `--cors` sends `Access-Control-Allow-Origin: *`, which lets any web page open in your browser read every served file; prefer the exact origin. Point the `precomputed://` source at `http://127.0.0.1:8080/neuroglancer/...` (or `localhost`): other host names are refused with `421` unless you add them with `--allow-host`.
+
+This is intended for an **external** Neuroglancer client — point a `precomputed://` source at the served URL. See the [CLI reference](../reference/cli.md#access-control) for the full `mudm-serve` options.
 
 !!! warning "External viewer only"
     `mudm-serve` does not render Neuroglancer. Open the served `precomputed://` source in a real Neuroglancer instance.

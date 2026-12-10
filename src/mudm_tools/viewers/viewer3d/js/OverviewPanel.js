@@ -181,7 +181,7 @@ export class OverviewPanel {
         // GLTFLoader with Draco + Meshopt decoders
         this._loader = new GLTFLoader();
         const dracoLoader = new DRACOLoader();
-        dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+        dracoLoader.setDecoderPath('./js/vendor/draco/');
         dracoLoader.setDecoderConfig({ type: 'wasm' });
         this._loader.setDRACOLoader(dracoLoader);
         this._loader.setMeshoptDecoder(MeshoptDecoder);

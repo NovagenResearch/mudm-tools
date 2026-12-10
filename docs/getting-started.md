@@ -119,11 +119,11 @@ generate_parquet(gen, "features.parquet", bounds, simplify=True)
 
 | Helper | Signature (keyword-only after `world_bounds`) | Output |
 | --- | --- | --- |
-| `generate_pbf` | `generate_pbf(generator, output_path, world_bounds, *, extent=4096, simplify=True, layer_name="geojsonLayer")` | `{z}/{x}/{y}.pbf` tree + `metadata.json` |
+| `generate_pbf` | `generate_pbf(generator, output_path, world_bounds, *, extent=4096, simplify=True, layer_name="geojsonLayer", max_batch_bytes=None)` | `{z}/{x}/{y}.pbf` tree + `metadata.json` |
 | `generate_parquet` | `generate_parquet(generator, output_path, world_bounds, *, compression="zstd", batch_size=50_000, partitioned=False, simplify=True, ...)` | Single `.parquet` file, or a `zoom={z}/part_NNN.parquet` dir when `partitioned=True` |
 
-!!! danger "One generator, one output pass"
-    Calling any `generate_*` method **consumes** the generator's fragment writer. After that, `add_geojson` / `add_feature` raise a `RuntimeError`. Build a fresh `StreamingTileGenerator2D` if you need to tile again.
+!!! danger "Add features before you generate"
+    Calling any `generate_*` method **consumes** the generator's fragment writer. After that, `add_geojson` / `add_feature` raise a `RuntimeError`. Further `generate_*` calls on the same generator are fine (vector tiles, then Parquet); build a fresh `StreamingTileGenerator2D` to tile other input.
 
 Want the full story — point decimation, Parquet schemas, partitioning, priming for fast reads, reading tiles back? See the **[2D Tiling guide](guides/2d-tiling.md)**.
 
@@ -297,21 +297,21 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 
     ```bash
     mudm-serve --tiles-base out/
-    # Viewer:  http://localhost:8080 (3d)
+    # Viewer:      http://127.0.0.1:8080 (3d)
     ```
 
-    The 3D viewer (Three.js) decodes both Draco and Meshopt GLBs, with level-of-detail streaming, a feature selector, color-by-attribute, slice planes, and a scale bar. When running `--viewer 3d` (the default), the 2D Leaflet viewer is also auto-mounted at `/2d/` if present.
+    The 3D viewer (Three.js) decodes both Draco and Meshopt GLBs, with level-of-detail streaming, a feature selector, color-by-attribute, slice planes, and a scale bar. When running `--viewer 3d` (the default), the 2D viewer is also auto-mounted at `/2d/` if present.
 
 === "2D viewer"
 
-    Point `--tiles2d-base` at a directory of 2D datasets (each a subdir with `metadata.json`):
+    Point `--tiles2d-base` at a directory of 2D datasets (each a subdir with `tilejson.json` or `metadata.json`):
 
     ```bash
-    mudm-serve --tiles2d-base tiles/ --viewer 2d
-    # Viewer:  http://localhost:8080 (2d)
+    mudm-serve --tiles-base out/ --tiles2d-base tiles/ --viewer 2d
+    # Viewer:      http://127.0.0.1:8080 (2d)
     ```
 
-    The 2D viewer (Leaflet) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar.
+    The 2D viewer (deck.gl) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar. It needs a browser with WebGL2. A Leaflet page of the same viewer is served as `leaflet.html` (at `/leaflet.html` with `--viewer 2d`, at `/2d/leaflet.html` otherwise).
 
 ### `mudm-serve` flags
 
@@ -321,10 +321,13 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 | `--tiles2d-base` | `""` | Directory of 2D datasets; empty disables 2D serving. |
 | `--viewer` | `3d` | Which bundled viewer to serve at `/` (`3d` or `2d`). |
 | `--viewer-dir` | `None` | Custom viewer directory; overrides `--viewer`. |
+| `--host` | `127.0.0.1` | Bind address (use `0.0.0.0` to expose the server on the network, plus `--allow-host` with the name or address that clients use). |
 | `--port` | `8080` | TCP port to bind. |
+| `--cors [ORIGIN]` | off | Send `Access-Control-Allow-Origin` (bare: `*`; or one exact origin) so a client on another origin, such as an external Neuroglancer, can read the files. The bundled viewers do not need it. |
+| `--allow-host NAME` | none | Also accept this name in the `Host` header (repeatable). Names other than `localhost`, `127.0.0.1`, `[::1]` and the `--host` address get `421`. |
 
 !!! note "Compression and offline use"
-    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). Both bundled viewers load their JS engines (Three.js / Leaflet) from CDNs at runtime, so they need internet access on first load.
+    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). The 3D viewer ships its JS engines (Three.js, Draco, meshopt) vendored and works offline; the 2D viewer loads nothing from outside its server, and so works offline, apart from the Leaflet page (`leaflet.html`), which loads Leaflet from a CDN and needs internet access on first load.
 
 More on routes, the directory layouts each viewer expects, and Neuroglancer passthrough is in the **[Neuroglancer guide](guides/neuroglancer.md)** and the **[CLI reference](reference/cli.md)**.
 
