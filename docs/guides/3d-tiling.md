@@ -86,7 +86,7 @@ gen = StreamingTileGenerator(
     max_zoom=4,        # maximum (finest) octree zoom level
     extent=4096,       # XY tile extent in integer tile-local coords
     extent_z=4096,     # Z tile extent in integer coords
-    buffer=0.0,        # tile buffer as a fraction of tile size (normalized)
+    buffer=0.0,        # tile buffer as a fraction of a tile's size, at each zoom
     base_cells=10,     # grid resolution at zoom 0 (vertex clustering / QEM target)
     temp_dir=None,     # base dir for fragment files; None -> system temp dir
     num_buckets=256,   # bucket count for redistribution
@@ -99,7 +99,7 @@ gen = StreamingTileGenerator(
 | `max_zoom` | `int` | `4` | Maximum (finest) octree zoom level. |
 | `extent` | `int` | `4096` | XY tile extent in integer tile-local coordinates (used by the PBF3 encoders). |
 | `extent_z` | `int` | `4096` | Z tile extent in integer coordinates. |
-| `buffer` | `float` | `0.0` | Tile buffer as a fraction of tile size in normalized space. |
+| `buffer` | `float` | `0.0` | Tile buffer as a fraction of a tile's size, at each zoom: every tile from zoom 1 down is clipped to its own box widened on each side by `buffer` times its size along that axis (the root tile at zoom 0 is not clipped). Its size in world units at `max_zoom` is in [Features in no tile](#features-in-no-tile). |
 | `base_cells` | `int` | `10` | Grid resolution at zoom 0 for vertex clustering / the QEM simplify target. Use `10` for solid regions, `50`–`200` for thin branching structures (neurons). A passed value of `0` is silently replaced by the internal default. |
 | `temp_dir` | `str \| None` | `None` | Base dir for intermediate fragment files; defaults to the system temp dir. Fragments live in `{temp_dir}/microjson_frags_{pid}_{genid}/`. Use a large volume for big datasets. |
 | `num_buckets` | `int` | `256` | Bucket count for redistribution; a passed `0` is replaced by `256`. |
@@ -158,10 +158,14 @@ The `add_obj_*` methods parse OBJ files entirely in Rust and normalize them to `
 | `add_obj_file` | `add_obj_file(path, bounds, tags)` | `int` — assigned feature ID |
 | `add_obj_files` | `add_obj_files(paths, bounds, tags_list, ingest_threads=0)` | `list[int]` — feature IDs of the files that ingested successfully (ascending, deterministic) |
 
+A mesh that lies outside the bounds by more than the tile buffer gets its id and is in what both methods return; when `max_zoom` is above 0 it is not stored (see [Features in no tile](#features-in-no-tile)). `add_obj_file` then prints nothing and `last_dropped_count()` is 1.
+
 !!! note "Batch ingestion details"
     - `tags_list` must be the same length as `paths` (otherwise `ValueError`). Supported tag value types: `bool`, `str`, `float`, `int` — `None` values are skipped.
+    - `add_obj_files` may be called several times on one generator; each call's features are kept.
     - Files are size-sorted (largest first) for load balancing; large meshes (≥ 500k triangles) use a cascaded pre-simplify for coarse zooms.
-    - A file that fails to parse is skipped non-fatally; only the genuinely successful feature IDs are returned. A fatal write error raises `IOError`.
+    - A file that fails to parse is skipped non-fatally, with a record in `errors.jsonl` only when the generator has a run folder (see [Features in no tile](#features-in-no-tile)); only the genuinely successful feature IDs are returned. Every file takes an id before any file is read, so a skipped file leaves its id unused; `last_dropped_count()` does not count it. A fatal write error raises `IOError`.
+    - A call that raises (ids exhausted, a tag that cannot be read, a fatal write error) adds nothing: the fragment files it wrote are removed, and its ids and tags are not kept, so the next call takes the same ids.
 
 `scan_obj_bounds` is exactly how the bundled OBJ converter derives bounds before ingestion — see [Converters](converters.md) and `src/mudm_tools/converters/obj.py`, the best end-to-end usage example for this subsystem.
 
@@ -191,16 +195,61 @@ count = gen.add_parquet_meshes(
 | `layer_type` | `"meshes"` | Value written under the literal tag key `layer_type` on **every** feature. |
 | `bounds` | `(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)` | World bbox for normalization. |
 
-Returns the number of features ingested. A `('layer_type', layer_type)` tag pair is always added to each feature; if `prop_col` is set, a `(prop_name or 'name', value)` pair is added too.
+Returns the number of features ingested. A `('layer_type', layer_type)` tag pair is always added to each feature; if `prop_col` is set, a `(prop_name or 'name', value)` pair is added too. A mesh wholly outside the bounds by more than the tile buffer is counted here; when `max_zoom` is above 0 it is not stored (see [Features in no tile](#features-in-no-tile)).
 
 A column of another type raises `ValueError` naming the file, the column and its type, before any row is read. A record batch that cannot be read raises `OSError`. In both cases the call adds nothing: the generator holds what it held before the call, also when the failure comes after part of the file was read.
+
+### Features in no tile
+
+A feature is stored when it has a fragment with coordinates at `max_zoom`. A feature that is given an id but has no such fragment is in no tile, and it is dropped. It keeps its id and its place in what the ingest call returns, and the features after it keep their ids. Nothing is moved into the bounds. The 2D tiler counts and reports these features in the same way (see [Features in no tile](2d-tiling.md#features-in-no-tile) in the 2D guide).
+
+With `max_zoom` above 0 and `min_zoom` at most `max_zoom`, a feature is dropped when it lies outside the bounds by more than the tile buffer, when it is a point with a coordinate that is NaN or infinite, or when it has no coordinates at all (an OBJ file with vertices and no faces, say). A mesh with some coordinates that are not finite among finite ones can be dropped or stored.
+
+The tile buffer here is that of a tile at `max_zoom`: `buffer` times the size of such a tile along each axis. In world units that is `buffer * (xmax - xmin) / 2^max_zoom` along x, and likewise along y and z; in the `[0,1]` coordinates that `add_feature` takes, it is `buffer / 2^max_zoom`. For example, with bounds `(0, 0, 0, 1000, 1000, 500)`, `max_zoom` 3 and `buffer=0.1`, a tile at zoom 3 is 125 × 125 × 62.5 units, and the tile buffer is 12.5 units along x and y and 6.25 along z: a mesh that lies between x = −12.4 and x = −12.1 (and inside the bounds along y and z) is stored, and one between x = −12.9 and x = −12.6 is dropped.
+
+With those settings, these are not dropped:
+
+- A mesh simplified away at coarser zooms. Meshes are simplified only below `max_zoom`, so every mesh inside the bounds has a fragment there.
+- A mesh or point exactly on the far face of the bounds (`x == xmax`, `y == ymax` or `z == zmax`), or outside them by less than the tile buffer.
+- A mesh that crosses a face of the bounds. Its triangles that reach inside are stored.
+
+```python
+def dropped_count(self) -> int
+def last_dropped_count(self) -> int
+```
+
+`last_dropped_count()` returns the number of features of the latest ingest call that were dropped; after `add_feature` and `add_obj_file` it is 0 or 1. `dropped_count()` returns the sum over every ingest call of the generator. A call that raises adds nothing to `dropped_count()` and leaves `last_dropped_count()` at 0.
+
+The features a call stored are its returned count, or the length of its returned list, minus `last_dropped_count()` read right after the call. `add_obj_files` gives every file an id before it reads any; a file that cannot be read is skipped: it is not in the returned list and is not counted here. The call writes a record of it to `errors.jsonl` only when the generator has a run folder (an existing folder given to `_set_run_dir`); without one, nothing about the file is written or printed.
+
+A batch call (`add_obj_files`, `add_parquet_meshes`) that dropped at least one feature prints one line to stderr when its work is done. `add_parquet_meshes` names the layer (its `layer_type`):
+
+```text
+[ingest] WARNING: layer 'meshes': 1 of 3 features are in no tile at zoom 2 (outside the bounds by more than the tile buffer, a coordinate that is not finite, or no coordinates); they keep their ids and are not stored
+```
+
+`add_obj_files` prints the same line without the `layer 'meshes': ` part. The second number is the number of ids the call returned: the length of the list for `add_obj_files`, the returned count for `add_parquet_meshes`. `add_feature` and `add_obj_file` print nothing, because a loop over them would print a line per feature; read `last_dropped_count()` instead. A call that dropped nothing prints nothing.
+
+Which features are dropped depends only on their fragments at `max_zoom`, so it is the same for every `min_zoom` up to `max_zoom`. A fragment at a coarser zoom does not count. A dropped feature can still have such fragments, and with them tiles and Parquet rows at coarser zooms; they do not count as stored:
+
+- With `min_zoom` 0 the root tile 0/0/0/0 is not clipped, so it can hold a copy of a dropped feature. `add_feature` writes a dropped feature that has coordinates there unclipped, so it is in the root tile and in the zoom-0 rows of the Parquet output. `add_obj_file`, `add_obj_files` and `add_parquet_meshes` write there, unclipped, the mesh as they keep it for zoom 0: simplified, except by `add_obj_files` called with `simplify=False` for a file of fewer than 500,000 triangles. When that simplification leaves no triangle, a dropped mesh has no copy there.
+- A tile at a coarser zoom is larger, and so is its buffer. A feature just beyond the tile buffer at `max_zoom` can still be within it at a coarser zoom, and then it can be in that zoom's tiles and rows when that zoom is `min_zoom` or deeper.
+- A feature without coordinates (an OBJ file with vertices and no faces, say) is in no tile and has no Parquet row at any zoom.
+
+So the distinct feature ids over all zooms of the Parquet output can number more than the stored features, by at most `dropped_count()`; with `min_zoom` 0 and a zoom-0 copy of every dropped feature, by exactly that. The stored features are the feature ids of the Parquet rows at `max_zoom`.
+
+With `max_zoom` 0 the root tile is the tile at `max_zoom`, and it is not clipped: a feature outside the bounds or with a coordinate that is not finite is stored there, and only a feature without coordinates is dropped. With `min_zoom` above `max_zoom` every feature is dropped, because none has a fragment, except a file of 500,000 triangles or more read by `add_obj_files`: such a file is clipped at `max_zoom` whatever `min_zoom` is.
+
+The `obj` converter declares the stored count as its `feature_count`, returns the dropped one beside it as `dropped_count` when it is above 0, and then prints a second line saying how many of how many are not stored (see [Converters](converters.md)).
 
 ### Feature ids
 
 Feature ids are unsigned 64-bit integers and start at `0`. They name the files of the feature-centric outputs (`{feature_id}.pbf3`, the Neuroglancer segments) and fill the `feature_id` column of the tiled Parquet. One generator holds at most 9,007,199,254,740,991 features (2^53 − 1), counted over all its ingest calls together, the same limit as in the 2D tiler (see [Feature ids](2d-tiling.md#feature-ids)). Every ingest method checks that the ids it is about to assign stay below the limit, and raises `ValueError` if not, with the message `feature ids exhausted: <next id> + <ids to assign> exceeds 9007199254740991`. `add_feature`, `add_obj_file` and `add_obj_files` raise before they write anything. `add_parquet_meshes` raises when a row finds no id left, and the call then adds nothing, as for its other errors. Versions with 32-bit ids did not check: past 4,294,967,295 features the ids started again at `0`. A generator now raises at the limit instead.
 
+A feature that is in no tile keeps its id, and the ids of the features after it do not move (see [Features in no tile](#features-in-no-tile)). Its id is then not in the tiles or the Parquet rows of `max_zoom`.
+
 !!! warning "No more adds after a generate"
-    Calling any `generate_*` method takes the fragment writer. Adding features afterward raises `RuntimeError`. Add everything first, then emit.
+    The ingest methods may be called in any order before the first `generate_*` call: `add_obj_files` and `add_parquet_meshes` close the single-feature writer, and the next `add_feature` or `add_obj_file` opens a new one on a new shard file. Calling any `generate_*` method closes the single-feature writer for good: `add_feature` and `add_obj_file` then raise `RuntimeError: Cannot add features after generate`, before they take an id. Add everything first, then emit.
 
 ## Output formats
 
@@ -399,7 +448,7 @@ tiled Parquet sidecar.
     `mudm_tools.examples.tiling_rust`.
 
 !!! note "Status helpers"
-    `gen.tile_count()` returns the number of tiles/segments written by the last `generate_*` call; `gen.feature_count_val()` returns the number of features added so far.
+    `gen.tile_count()` returns the number of tiles/segments written by the last `generate_*` call; `gen.feature_count_val()` returns the number of features added so far. `gen.last_dropped_count()` and `gen.dropped_count()` count the features that are in no tile (see [Features in no tile](#features-in-no-tile)).
 
 ## Pure-Python alternative: TileGenerator3D
 
@@ -558,7 +607,7 @@ mudm-serve --tiles-base out/ --port 8080
 # Open http://localhost:8080/
 ```
 
-`--tiles-base` is the only required flag. When you run with the default `--viewer 3d`, the 2D Leaflet viewer is **also** auto-mounted (best-effort) at `/2d/`. For the full flag reference and directory layout, see [CLI reference](../reference/cli.md#mudm-serve).
+`--tiles-base` is the only required flag. When you run with the default `--viewer 3d`, the 2D viewer is **also** auto-mounted (best-effort) at `/2d/`. For the full flag reference and directory layout, see [CLI reference](../reference/cli.md#mudm-serve).
 
 The server serves `.glb` tiles with on-the-fly Brotli (quality 5) or gzip (compresslevel 6) `Content-Encoding`, cached per (file, encoding) up to 512 MB total. It also passes through the Neuroglancer precomputed format under `/neuroglancer/<pyramid_id>/`.
 
@@ -734,7 +783,7 @@ The slice plane cuts the volume as well: the volume's shader skips the samples b
 - [Neuroglancer Export](neuroglancer.md) — full detail on `generate_neuroglancer` / `generate_neuroglancer_multilod`, sharding, and serving.
 - [GeoParquet & glTF](geoparquet-gltf.md) — more on the Parquet and GLB outputs.
 - [Converters](converters.md) — the high-level OBJ/SWC → tiles conversion paths.
-- [2D Tiling](2d-tiling.md) — the 2D vector tiling pipeline and Leaflet viewer.
+- [2D Tiling](2d-tiling.md) — the 2D vector tiling pipeline and viewer.
 - [CLI reference](../reference/cli.md) — `mudm-serve` flags.
 - [Python API reference](../reference/python-api.md) — every public symbol.
 - [TileJSON-3D reference](../reference/tilejson.md) — the `tilejson3d.json` schema.

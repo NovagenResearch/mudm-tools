@@ -1,6 +1,36 @@
-/* The deck.gl viewer (deck.html): the controls Leaflet drew for index.html. Everything else is style.css. */
+/* The default page of the 2D viewer (index.html, deck.gl): the controls Leaflet drew for leaflet.html. Everything else is style.css. */
 
 #map canvas { outline: none; }
+
+/* In the map area of a browser without WebGL2: why there is no map, and a link to the Leaflet page. */
+.no-webgl2 {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: max-content;
+    max-width: min(420px, calc(100vw - 24px));
+    background: rgba(26, 32, 44, 0.92);
+    border: 1px solid #4a5568;
+    border-radius: 8px;
+    padding: 14px 18px;
+    color: #e2e8f0;
+    font-size: 0.9rem;
+    line-height: 1.5;
+    text-align: center;
+    z-index: 1100;   /* above the panels (1000) */
+}
+.no-webgl2 a {
+    display: inline-block;
+    margin-top: 8px;
+    color: #63b3ed;
+}
+/* The page without WebGL2 (a class on body): its controls would do nothing, so only the message is shown. */
+body.without-webgl2 #dataset-selector,
+body.without-webgl2 #controls-topleft,
+body.without-webgl2 #controls-bottomright,
+body.without-webgl2 #layer-panel,
+body.without-webgl2 #info-panel { display: none; }
 
 /* Top left: zoom buttons, then the channel rows of a multichannel dataset. */
 #controls-topleft {

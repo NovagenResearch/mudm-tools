@@ -24,8 +24,8 @@ The fastest way to produce tiles is: construct a generator, add GeoJSON, then ca
     from mudm_tools.tiling2d import generate_pbf, read_pbf
 
     # max_zoom and buffer here are EXAMPLE values, not the API defaults
-    # (defaults are max_zoom=4, buffer=0.0). buffer is in normalized [0,1] space:
-    # 64 px at MVT extent 4096 => 64/4096.
+    # (defaults are max_zoom=4, buffer=0.0). buffer is a fraction of a tile's width
+    # at each zoom: 64 px of an MVT tile of extent 4096 => 64/4096.
     gen = StreamingTileGenerator2D(min_zoom=0, max_zoom=7, buffer=64 / 4096)
 
     geojson_str = open("data.json").read()
@@ -98,11 +98,11 @@ gen = StreamingTileGenerator2D(min_zoom=0, max_zoom=4, buffer=0.0, temp_dir=None
 |-----------|------|---------|-------------|
 | `min_zoom` | int | `0` | Minimum quadtree zoom level. |
 | `max_zoom` | int | `4` | Maximum / leaf zoom level. |
-| `buffer` | float | `0.0` | Tile buffer in **normalized `[0,1]` space** (a fraction of the full extent, *not* per-tile units). For PBF, examples pass `buffer=64/4096`. |
+| `buffer` | float | `0.0` | Tile buffer as a **fraction of a tile's width**, at each zoom: every tile from zoom 1 down is clipped to its own box widened on each side by `buffer` times its width (the root tile at zoom 0 is not clipped). For PBF, examples pass `buffer=64/4096`, 64 pixels of an MVT tile of extent 4096. Its size in world units at `max_zoom` is in [Features in no tile](#features-in-no-tile). |
 | `temp_dir` | str \| None | `None` | Base directory for fragment shard files; falls back to the OS temp dir. Each generator creates a new fragment folder in it, `<temp_dir>/microjson_frags2d_<pid>_<genid>_<nonce>`, and removes it when the generator object is deleted. Use a real disk with room for the layer; see [Temp folder](#temp-folder). |
 
 !!! danger "Add features before you generate"
-    Calling any `generate_*` (or the internal `_collect_parquet_data` / `_init_parquet_stream`) method **consumes the single-feature writer**. After that, `add_feature` / `add_geojson` raise `RuntimeError: Cannot add features after generate`. Add everything first, then generate.
+    Calling any `generate_*` (or the internal `_collect_parquet_data` / `_init_parquet_stream`) method **consumes the single-feature writer**. After that, `add_feature` / `add_geojson` raise `RuntimeError: Cannot add features after generate`, before they take an id. Add everything first, then generate.
 
 ### Geometry-type codes
 
@@ -120,7 +120,7 @@ A GeoJSON `MultiPolygon` is flattened into a single `POLYGON` feature carrying a
 
 ## Ingestion methods
 
-There are several ways to add features. All ingestion must happen **before** any `generate_*` call.
+There are several ways to add features. All ingestion must happen **before** any `generate_*` call. In this guide the batch methods are `add_geojson_files`, `add_parquet_points` and `add_parquet_polygons`: each call writes through shard files of its own and closes the single-feature writer. `add_feature` and `add_geojson` write through the single-feature writer, so `add_geojson` is not a batch method although one call can add many features. The ingest methods may be called in any order before the first `generate_*` call: after a batch call, the next `add_feature` or `add_geojson` opens a new single-feature writer on a new shard file.
 
 ### `add_geojson`
 
@@ -135,7 +135,7 @@ def add_geojson(self, json_str: str, bounds: tuple[float, float, float, float]) 
 | `json_str` | str | GeoJSON text. Supports `Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`. |
 | `bounds` | tuple | World bbox `(xmin, ymin, xmax, ymax)` used for normalization. A degenerate axis (`max == min`) uses span `1.0`. |
 
-**Returns:** `list[int]` — the assigned feature ids.
+**Returns:** `list[int]` — the assigned feature ids. A feature whose geometry produces nothing (see the geometry minimums below) gets no id. When `max_zoom` is above 0, a feature that lies outside the bounds by more than the tile buffer is in the list but is not stored (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
 ```python
 gen = StreamingTileGenerator2D(min_zoom=0, max_zoom=7)
@@ -163,7 +163,7 @@ def add_geojson_files(self, paths: list[str], bounds: tuple[float, float, float,
 | `paths` | list[str] | GeoJSON file paths. Unreadable or invalid-JSON files are **silently skipped** (yield no features). |
 | `bounds` | tuple | World bbox `(xmin, ymin, xmax, ymax)` for normalization. |
 
-**Returns:** `list[int]` — assigned feature ids, **sorted ascending**.
+**Returns:** `list[int]` — assigned feature ids, **sorted ascending**. When `max_zoom` is above 0, a feature that lies outside the bounds by more than the tile buffer is in the list but is not stored (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
 ```python
 fids = gen.add_geojson_files(
@@ -173,7 +173,7 @@ fids = gen.add_geojson_files(
 ```
 
 !!! warning "No point decimation here"
-    Unlike `add_geojson`, this bulk path does **not** apply point decimation — every point is kept at every zoom. Ids are deterministic for a given list of files: each file's ids start where the previous file's end, in the order of `paths`, and every feature in a file takes one id, in file order. The returned list is sorted and leaves a gap for a feature whose geometry produced nothing. Internally this closes the single-feature writer; each worker thread then writes its own series of shard files. If the ids would pass the limit on feature ids the call raises `ValueError` (see [Feature ids](#feature-ids)).
+    Unlike `add_geojson`, this bulk path does **not** apply point decimation — every point is kept at every zoom. Ids are deterministic for a given list of files: each file's ids start where the previous file's end, in the order of `paths`, and every feature in a file takes one id, in file order. The returned list is sorted and leaves a gap for a feature whose geometry produced nothing. Such a feature has no tags and is not counted by `last_dropped_count()`; a feature outside the bounds is not a gap. Internally this closes the single-feature writer (a later `add_feature` or `add_geojson` opens a new one); each worker thread then writes its own series of shard files. If the ids would pass the limit on feature ids the call raises `ValueError` (see [Feature ids](#feature-ids)).
 
 ### `add_feature`
 
@@ -193,7 +193,7 @@ The `feat` dict must contain:
 | `ring_lengths` | list[int] | *Optional* — for polygons; `None`/absent ⇒ `[]`. |
 | `tags` | dict | *Optional* — extracted into feature tags. |
 
-**Returns:** `int` — the assigned feature id (sequential, starting at `0`).
+**Returns:** `int` — the assigned feature id (sequential, starting at `0`). When `max_zoom` is above 0, a feature that lies outside the bounds by more than the tile buffer gets its id but is not stored; `last_dropped_count()` is then 1, and nothing is printed (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
 ```python
 from mudm_tools._rs import StreamingTileGenerator2D, CartesianProjector2D
@@ -232,7 +232,7 @@ def add_parquet_points(
 | `bounds` | tuple | — | World bbox `(xmin, ymin, xmax, ymax)` **after** scaling. |
 | `coord_scale` | float | `1.0` | Multiply raw coordinates by this before normalization (e.g. `1 / um_per_px`). |
 
-**Returns:** `int` — number of point features added.
+**Returns:** `int` — the number of ids assigned: one for each row whose x and y are not null. When `max_zoom` is above 0, a point outside the bounds by more than the tile buffer, or with a coordinate that is NaN or infinite, gets an id and is counted here but is not stored (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
 ```python
 count = gen.add_parquet_points(
@@ -272,7 +272,7 @@ def add_parquet_polygons(
 | `coord_scale` | float | `1.0` | Multiply raw coords before normalization. |
 | `ring_col` | str \| None | `None` | Column that numbers the rings of one id. With it, a run also ends where this value changes, so each ring becomes its own feature. See below. |
 
-**Returns:** `int` — number of polygons added (runs with ≥ 3 vertices).
+**Returns:** `int` — the number of polygons that got an id (runs with ≥ 3 vertices). When `max_zoom` is above 0, a polygon wholly outside the bounds by more than the tile buffer is counted here but is not stored (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
 ```python
 count = gen.add_parquet_polygons(
@@ -315,11 +315,55 @@ def feature_count_val(self) -> int
 
 Returns the number of features added so far, which is also the next feature id. It is up to date as soon as any ingest call returns.
 
+### Features in no tile
+
+A feature is stored when it has a fragment with coordinates at `max_zoom`. A feature that is given an id but has no such fragment is in no tile, and it is dropped. It keeps its id and its place in what the ingest call returns, and the features after it keep their ids. Nothing is moved into the bounds.
+
+With `max_zoom` above 0 and `min_zoom` at most `max_zoom`, a feature is dropped when it lies outside the bounds by more than the tile buffer, when it is a point with a coordinate that is NaN or infinite, or when it has no coordinates at all (a feature given to `add_feature` with an empty `xy`, say). A line or polygon with some coordinates that are not finite among finite ones can be dropped or stored.
+
+The tile buffer here is that of a tile at `max_zoom`: `buffer` times the width of such a tile. In world units that is `buffer * (xmax - xmin) / 2^max_zoom` along x and `buffer * (ymax - ymin) / 2^max_zoom` along y; in the `[0,1]` coordinates that `add_feature` takes, it is `buffer / 2^max_zoom`. For example, with bounds `(0, 0, 8192, 8192)`, `max_zoom` 5 and `buffer=64/4096`, a tile at zoom 5 is 256 units wide and the tile buffer is 4 units: a point at `(-3.9, 100)` is stored, and one at `(-4.1, 100)` is dropped.
+
+With those settings, these are not dropped:
+
+- A point thinned out at coarser zooms (see [Point decimation](#add_geojson)). Points are thinned only below `max_zoom`, so every point inside the bounds has a fragment there.
+- A point exactly on the far edge of the bounds (`x == xmax` or `y == ymax`), or outside them by less than the tile buffer.
+- A polygon or line that crosses the edge of the bounds. Its part inside is stored.
+
+```python
+def dropped_count(self) -> int
+def last_dropped_count(self) -> int
+```
+
+`last_dropped_count()` returns the number of features of the latest ingest call that were dropped; after `add_feature` it is 0 or 1. `dropped_count()` returns the sum over every ingest call of the generator. A call that raises adds nothing to `dropped_count()` and leaves `last_dropped_count()` at 0. The features a call stored are its returned count, or the length of its returned list, minus `last_dropped_count()` read right after the call.
+
+A call of `add_geojson` or of a batch method (`add_geojson_files`, `add_parquet_points`, `add_parquet_polygons`) that dropped at least one feature prints one line to stderr when its work is done. The two Parquet methods name the layer (their `layer_type`):
+
+```text
+[ingest] WARNING: layer 'pts': 8 of 10 features are in no tile at zoom 2 (outside the bounds by more than the tile buffer, a coordinate that is not finite, or no coordinates); they keep their ids and are not stored
+```
+
+The two GeoJSON methods print the same line without the `layer 'pts': ` part. The second number is the number of ids the call returned: the returned count for the Parquet methods, the length of the returned list for the GeoJSON methods. `add_feature` prints nothing, because a loop over it would print a line per feature; read `last_dropped_count()` instead. A call that dropped nothing prints nothing.
+
+Which features are dropped depends only on their fragments at `max_zoom`, so it is the same for every `min_zoom` up to `max_zoom`. A fragment at a coarser zoom does not count. A dropped feature can still have such fragments, and with them tiles and Parquet rows at coarser zooms; they do not count as stored:
+
+- With `min_zoom` 0 the root tile 0/0/0 is not clipped. A dropped line or polygon that has coordinates is written there unclipped, so it is in the root tile and in the zoom-0 rows of the Parquet output.
+- With `min_zoom` 0 a dropped point is there too, unless it is thinned at zoom 0. `add_geojson` and `add_parquet_points` thin points at the zooms below `max_zoom`, so from these two methods a dropped point is at zoom 0 only when its id is a multiple of `2^max_zoom`. `add_feature` and `add_geojson_files` keep every point at every zoom (`add_parquet_polygons` adds no points).
+- A tile at a coarser zoom is wider, and so is its buffer. A feature just beyond the tile buffer at `max_zoom` can still be within it at a coarser zoom, and then it is in that zoom's tiles and rows when that zoom is `min_zoom` or deeper (a point, unless it is thinned there).
+- A feature without coordinates is in no tile and has no Parquet row at any zoom.
+
+So with `min_zoom` 0, when every dropped feature is a line or polygon with coordinates, the distinct feature ids over all zooms of the Parquet output number the stored features plus the dropped ones (`dropped_count()`). The stored features are the feature ids of the Parquet rows at `max_zoom`.
+
+With `max_zoom` 0 the root tile is the tile at `max_zoom`, and it is not clipped: a feature outside the bounds or with a coordinate that is not finite is stored there, and only a feature without coordinates is dropped. With `min_zoom` above `max_zoom` no feature has a fragment, and every feature is dropped.
+
+The `xenium` and `geojson` converters declare the stored count and record the dropped one beside it as `dropped_count` when it is above 0 (see [Converters](converters.md)).
+
 ### Feature ids
 
 Feature ids are unsigned 64-bit integers and start at `0`. One generator holds at most 9,007,199,254,740,991 features (2^53 − 1), counted over all its ingest calls together. Every id is below that number, so it is exact in JSON and in a JavaScript number. Every ingest method checks, before it writes a batch, that the ids it is about to assign stay below the limit, and raises `ValueError` if not, with the message `feature ids exhausted: <next id> + <ids to assign> exceeds 9007199254740991`. If the error comes after the call has written fragments, the generator is unusable (see [When an ingest fails](#when-an-ingest-fails)).
 
 Ids are deterministic for a given input: the same file ingested into a fresh generator gets the same ids on every run. This matters because point decimation (see [`add_geojson`](#add_geojson)) keeps a point by its id.
+
+A feature that is in no tile keeps its id, and the ids of the features after it do not move (see [Features in no tile](#features-in-no-tile)). Its id is then not in the tiles or the Parquet rows of `max_zoom`.
 
 ### When an ingest fails
 
@@ -706,7 +750,7 @@ It prints `packed: <dir>`, `unpacked: <dir>` or `unchanged: <dir>` per dataset, 
 
 **Serving.** The server must honour single HTTP byte ranges (`Range: bytes=a-b` answered with `206`); `mudm-serve` does. The tiles are stored as they were (PNG, JPEG or raw vector tile bytes, tile compression `NONE`), so the file must be served as stored bytes, never with a `Content-Encoding`.
 
-**In the viewer.** The 2D viewer recognises an asset path ending in `.pmtiles` and reads it by byte ranges through a vendored copy of the `pmtiles` JavaScript reader (`js/vendor/pmtiles.js`, BSD-3-Clause): raster archives become the base or channel tile layers, a vector archive is served to the vector layer through a `pmtiles://` template that a small `fetch` wrapper answers from the archive. Tree layouts keep working unchanged. For archives the prefetch of neighbouring slices warms the archive's header and directory, not the tiles.
+**In the viewer.** The 2D viewer recognises an asset path ending in `.pmtiles` and reads it by byte ranges through a vendored copy of the `pmtiles` JavaScript reader (`js/vendor/pmtiles.js`, BSD-3-Clause): raster archives become the base or channel tile layers, and a vector archive is read tile by tile from the archive and given to the vector layer. Each asset is read in its own layout, tree or archive. For a z-stack drawn from its tiles, with up to four channels on, the tiles of the slice before and the slice after the one on show are read ahead. On the default page this holds for archives as for trees, and a step to a slice read ahead draws the tiles already read. On the Leaflet page (`leaflet.html`) the read-ahead of a tree fills the browser's cache; for an archive it loads the archive's header and directories, and the step asks for the tiles again.
 
 **Object storage.** An archive is one object: upload it as is, set a long `Cache-Control`, allow `Range` requests and expose `Content-Range`, `Content-Length` and `ETag` in the bucket's CORS rules for browser access.
 
@@ -970,7 +1014,7 @@ The 2D viewer draws a store as it draws a tile pyramid: as the dataset's image, 
 - **Channels.** Each channel of the store is a row of the channel control (top left), with its checkbox, colour and opacity, as for tile channels. Its colour is the asset's `mudm:color`, else the store's `omero` colour, else one of the palette's. The `is_default` channels open, else the first. At most six store channels are on at once: a seventh checkbox springs back, and the control says why.
 - **Windows.** Under a store channel that is on, two sliders set its window. They move over the store's `omero` `min` to `max`, else over the data type's range (for `float32` the `omero` window, else 0 to 1), widened to hold the starting window when a store's window lies outside its `omero` range. They step by 1 for integer types and by a thousandth of the range for `float32`, and they never cross. Beside them are the window's two ends, and `auto` returns to the starting window: the asset's `mudm:window` (not for `uint8`, where it is informative), else the store's `omero` window, else the type's range. A drag repaints the image from the chunks in memory; nothing is fetched. A channel keeps its window through slice steps and when it is unchecked and checked again.
 - **Values under the cursor.** With the store drawn, the cursor readout (bottom right) adds, after the millimetres, ` · <channel> <value>` for each channel that is on: the stored value at the level on show, an integer as stored and a float to four significant digits. Below full resolution the value is the stored value of that level (for a store this writer makes, the 2x2 mean of the finer one) and is marked `~`. Only chunks already in memory are read: a channel whose chunk under the cursor is not loaded is left out.
-- **Tiles and memory.** The store is drawn in tiles of 512 map pixels, painted from its chunks. Decoded chunks are kept in one cache for the page, 256 MiB by default; `?rasterCache=<MiB>` sets another size. A tile that leaves the view stops its requests.
+- **Tiles and memory.** The store is drawn in tiles of 512 map pixels, painted from its chunks. Decoded chunks are kept in one cache for the page, 256 MiB by default; `?rasterCache=<MiB>` sets another size. A tile that leaves the view stays in the layer's cache until the cache is over its limit. Its request is cancelled if it has not started, and aborted if it is in flight and more requests are in flight than the layer's limit of simultaneous requests (a default of the layer; the page sets none).
 - **Which stores.** The viewer reads OME-Zarr 0.5 on Zarr v3: axes `[t] [c] [z] y x` (a `t` axis of size 1), the data types `uint8`, `int8`, `uint16`, `int16` and `float32`, the codecs `bytes`, `gzip`, `zstd` and `blosc` (zstd, lz4 or lz4hc inside; byte shuffle or none), sharded or not, with chunks one channel and one slice wide. A coarser level it cannot use is skipped, with a line in the console. Any other store, for example OME-NGFF 0.4 on Zarr v2, another codec or data type, or a size or slice count other than the descriptor's, is not drawn: the viewer writes one line in the console naming the store and the reason, shows the same line under the image toggle, and draws the tile pyramid instead when the dataset lists one, else no image. The vector layers load either way. A chunk that cannot be read once the store is drawn (a failed request other than a 404 or 403, or a damaged frame) is drawn as the fill value; the viewer says so once per store (again after a carrier switch), in one console line and the same line under the image toggle, naming the first error. `open_zarr_image` and `write_ome_zarr_image` rewrite such a store in a form the viewer reads.
 
 ## Partition maintenance utilities
@@ -1086,7 +1130,7 @@ uv run python -m mudm_tools.examples.tiling_rust --max-zoom 6 --partitioned
 uv run python -m mudm_tools.examples.tiling_rust my_data.json --pbf
 ```
 
-The script accepts `--min-zoom`, `--max-zoom` (default `7`), `--output`, `--partitioned`, `--pbf`, `--no-simplify`, `--buffer` (pixels at extent 4096, default `64`), `--grid-size`, and `--cell-size`. It converts the pixel buffer to normalized space with `buffer = args.buffer / 4096.0` before constructing the generator.
+The script accepts `--min-zoom`, `--max-zoom` (default `7`), `--output`, `--partitioned`, `--pbf`, `--no-simplify`, `--buffer` (pixels at extent 4096, default `64`), `--grid-size`, and `--cell-size`. It converts the pixel buffer to a fraction of a tile's width with `buffer = args.buffer / 4096.0` before constructing the generator.
 
 !!! note "Run modules, not file paths"
     Run the example as a module: `python -m mudm_tools.examples.tiling_rust`. The script's own docstring shows a stale `src/mudm/examples/...` path — the real location is `src/mudm_tools/examples/tiling_rust.py`.

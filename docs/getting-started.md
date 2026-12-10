@@ -300,7 +300,7 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
     # Viewer:      http://127.0.0.1:8080 (3d)
     ```
 
-    The 3D viewer (Three.js) decodes both Draco and Meshopt GLBs, with level-of-detail streaming, a feature selector, color-by-attribute, slice planes, and a scale bar. When running `--viewer 3d` (the default), the 2D Leaflet viewer is also auto-mounted at `/2d/` if present.
+    The 3D viewer (Three.js) decodes both Draco and Meshopt GLBs, with level-of-detail streaming, a feature selector, color-by-attribute, slice planes, and a scale bar. When running `--viewer 3d` (the default), the 2D viewer is also auto-mounted at `/2d/` if present.
 
 === "2D viewer"
 
@@ -311,7 +311,7 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
     # Viewer:      http://127.0.0.1:8080 (2d)
     ```
 
-    The 2D viewer (Leaflet) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar.
+    The 2D viewer (deck.gl) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar. It needs a browser with WebGL2. A Leaflet page of the same viewer is served as `leaflet.html` (at `/leaflet.html` with `--viewer 2d`, at `/2d/leaflet.html` otherwise).
 
 ### `mudm-serve` flags
 
@@ -327,7 +327,7 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
 | `--allow-host NAME` | none | Also accept this name in the `Host` header (repeatable). Names other than `localhost`, `127.0.0.1`, `[::1]` and the `--host` address get `421`. |
 
 !!! note "Compression and offline use"
-    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). The 3D viewer ships its JS engines (Three.js, Draco, meshopt) vendored and works offline; the 2D viewer still loads Leaflet from a CDN and needs internet access on first load.
+    `mudm-serve` compresses `.glb` responses on the fly (Brotli if the optional `brotli` package is installed, otherwise gzip). The 3D viewer ships its JS engines (Three.js, Draco, meshopt) vendored and works offline; the 2D viewer loads nothing from outside its server, and so works offline, apart from the Leaflet page (`leaflet.html`), which loads Leaflet from a CDN and needs internet access on first load.
 
 More on routes, the directory layouts each viewer expects, and Neuroglancer passthrough is in the **[Neuroglancer guide](guides/neuroglancer.md)** and the **[CLI reference](reference/cli.md)**.
 

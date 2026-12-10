@@ -4,7 +4,7 @@
 Serves 3D Tiles (GLB) or 2D vector tiles (MVT/PBF) with on-the-fly
 Brotli/gzip compression, concurrently (one thread per connection) and over
 keep-alive HTTP/1.1 connections. Bundles both the Three.js 3D viewer and the
-Leaflet 2D viewer as package data.
+deck.gl 2D viewer (with its Leaflet page at `leaflet.html`) as package data.
 
 Usage:
     mudm-serve --tiles-base output/                    # 3D viewer (default)

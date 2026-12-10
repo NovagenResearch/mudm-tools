@@ -80,7 +80,7 @@ When you start `mudm-serve` it:
 1. Resolves `--tiles-base` (and `--tiles2d-base`, if set) to absolute paths.
 2. Resolves the viewer directory: `--viewer-dir` if given, otherwise the bundled
    viewer named by `--viewer` (via `mudm_tools.serve.get_viewer_dir`).
-3. Auto-mounts the bundled **2D Leaflet viewer at `/2d/`** whenever `--viewer`
+3. Auto-mounts the bundled **2D viewer at `/2d/`** whenever `--viewer`
    is `3d` (the default), also when a custom `--viewer-dir` is given —
    best-effort, silently skipped if the bundled 2D viewer directory is missing.
    With `--viewer 2d` nothing is mounted at `/2d/`.
@@ -228,19 +228,21 @@ output and wiring up a client.
 
 Viewer assets are packaged inside the wheel at
 `src/mudm_tools/viewers/viewer3d/` (Three.js) and
-`src/mudm_tools/viewers/viewer2d/` (Leaflet), and are resolved at runtime by
+`src/mudm_tools/viewers/viewer2d/` (deck.gl), and are resolved at runtime by
 `mudm_tools.serve.get_viewer_dir("3d" | "2d")`.
 
 | Viewer | Served at | Engine | Feature list |
 | --- | --- | --- | --- |
 | 3D Tiles | `/` when `--viewer 3d` (default) | Three.js 0.171.0 (Draco + meshopt) | [3D Tiling guide](../guides/3d-tiling.md) |
-| 2D MVT + raster | `/` when `--viewer 2d`; also `/2d/` when `--viewer 3d` | Leaflet 1.9.4 + VectorGrid | [2D Tiling guide](../guides/2d-tiling.md) |
+| 2D MVT + raster | `/` when `--viewer 2d`; also `/2d/` when `--viewer 3d` | deck.gl 9.4.2 (WebGL2); `leaflet.html`: Leaflet 1.9.4 + VectorGrid | [2D Tiling guide](../guides/2d-tiling.md) |
+
+In a browser without WebGL2 the 2D viewer draws no map: it says so and links to the Leaflet page (`leaflet.html`), keeping the page's query string, so the same `?dataset=` opens there.
 
 !!! note "2D viewer: raster-only datasets, z-stacks and over-zoom"
     A 2D dataset needs no vector layers. When the descriptor lists none (or only
     placeholder layers whose `minzoom` exceeds their `maxzoom`), the viewer shows
     the raster alone and lets the map zoom three levels past the raster's finest
-    tiles, which Leaflet upscales (`maxNativeZoom` stays at the native maximum),
+    tiles, which the viewer upscales (the tiles requested stay at the native maximum),
     so a small image can be enlarged. Datasets with vector layers keep their zoom
     limits. A z-stack or multichannel descriptor (`rasters` with a `z` axis)
     takes its image size, native maximum zoom and tile size from its default
@@ -251,9 +253,10 @@ Viewer assets are packaged inside the wheel at
     The 3D viewer is self-contained: three.js, the Draco decoder, the meshopt
     decoder and hyparquet are vendored in the package (see
     `viewers/viewer3d/js/vendor/THIRD_PARTY.md`), so it needs no internet
-    access. The 2D viewer is unchanged and still loads Leaflet from unpkg
-    (only `Leaflet.VectorGrid` is vendored locally), so it needs internet
-    access to boot.
+    access. The 2D viewer (deck.gl) is self-contained as well: it loads nothing
+    from outside its server. The Leaflet page (`leaflet.html`) loads Leaflet
+    from unpkg (only `Leaflet.VectorGrid` is vendored locally), so it needs
+    internet access to boot.
 
 ### Viewer URL options (3D viewer)
 
@@ -482,7 +485,7 @@ GeoJSON/Xenium dataset directories.
 
 - [Converters guide](../guides/converters.md) — full per-format config keys, output layouts, and the Python `convert()` / `list_formats()` API.
 - [3D Tiling guide](../guides/3d-tiling.md) — the Three.js viewer's full feature set.
-- [2D Tiling guide](../guides/2d-tiling.md) — the Leaflet viewer's full feature set.
+- [2D Tiling guide](../guides/2d-tiling.md) — the 2D viewer's full feature set.
 - [Neuroglancer guide](../guides/neuroglancer.md) — exporting and serving precomputed output.
 - [Python API reference](python-api.md) — `mudm_tools.serve` and `mudm_tools.converters` programmatic interfaces.
 

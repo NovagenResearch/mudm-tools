@@ -119,3 +119,63 @@ def test_data_that_ends_exactly_on_a_grid_edge_is_kept(tmp_path):
 def test_a_given_max_zoom_of_zero_is_taken(tmp_path):
     _, meta = _convert(tmp_path, max_zoom=0)
     assert {layer["max_zoom"] for layer in meta["vectors"]["layers"]} == {0}
+
+
+def _move_transcripts_outside(bundle: Path, n: int) -> None:
+    """Move transcripts 1..n to a negative x or y, beyond the tile buffer (row 0 is the far corner)."""
+    path = bundle / "transcripts.parquet"
+    df = pl.read_parquet(path)
+    x = df["x_location"].to_numpy().copy()
+    y = df["y_location"].to_numpy().copy()
+    for i in range(1, n + 1):
+        if i % 2:
+            x[i] = -100.0
+        else:
+            y[i] = -100.0
+    df.with_columns(pl.Series("x_location", x), pl.Series("y_location", y)).write_parquet(path)
+
+
+def _both_layer_lists(out: Path) -> list[dict[str, dict]]:
+    """The layers of ``metadata.json`` and of ``vectors/metadata.json``, by id."""
+    meta = json.loads((out / "metadata.json").read_text())
+    tilejson = json.loads((out / "vectors" / "metadata.json").read_text())
+    return [
+        {layer["id"]: layer for layer in meta["vectors"]["layers"]},
+        {layer["id"]: layer for layer in tilejson["vector_layers"]},
+    ]
+
+
+def test_transcripts_outside_the_grid_are_not_declared_as_stored(tmp_path, capsys):
+    bundle = _bundle(tmp_path)
+    _move_transcripts_outside(bundle, 7)
+    out = tmp_path / "out"
+    result = xen.XeniumConverter().convert(
+        str(bundle), str(out), {"temp_dir": str(tmp_path / "t"), "point_zoom_offset": 0}
+    )
+    layers = _both_layer_lists(out)
+    deepest = layers[0]["transcripts"]["max_zoom"]
+    stored = _features_at(out, "transcripts", deepest)
+    assert stored == N_POINTS - 7
+    for by_id in layers:
+        assert by_id["transcripts"]["feature_count"] == stored
+        assert by_id["transcripts"]["dropped_count"] == N_POINTS - stored
+        assert by_id["cells"]["feature_count"] == 2
+        assert "dropped_count" not in by_id["cells"]
+    assert result["layer_counts"] == {"cells": 2, "transcripts": stored}
+    assert result["dropped_counts"] == {"transcripts": 7}
+    out = capsys.readouterr().out
+    assert "\n  7 of 3,000 features are in no tile at the deepest zoom and are not stored\n" in out
+
+
+def test_a_bundle_with_every_transcript_inside_declares_no_dropped_count(tmp_path, capsys):
+    out = tmp_path / "out"
+    result = xen.XeniumConverter().convert(
+        str(_bundle(tmp_path)), str(out), {"temp_dir": str(tmp_path / "t"), "point_zoom_offset": 0}
+    )
+    for by_id in _both_layer_lists(out):
+        assert by_id["transcripts"]["feature_count"] == N_POINTS
+        assert by_id["cells"]["feature_count"] == 2
+        assert all("dropped_count" not in layer for layer in by_id.values())
+    assert result["layer_counts"] == {"cells": 2, "transcripts": N_POINTS}
+    assert "dropped_counts" not in result
+    assert "not stored" not in capsys.readouterr().out

@@ -104,8 +104,18 @@ class ObjConverter:
             all_tags,
             simplify=simplify,
         )
+        # A mesh that is given an id but reaches no tile (outside the bounds by more than
+        # the tile buffer) is not stored: the stored count is declared, the dropped one beside it.
+        dropped = gen.last_dropped_count()
+        stored = len(fids) - dropped
         t_ingest = time.time() - t0
-        print(f"{len(fids)} features ({t_ingest:.1f}s)", flush=True)
+        print(f"{stored} features ({t_ingest:.1f}s)", flush=True)
+        if dropped:
+            print(
+                f"  {dropped} of {len(fids)} features are in no tile at the deepest zoom "
+                "and are not stored",
+                flush=True,
+            )
 
         # Generate 3D Tiles
         print("Encoding 3D Tiles...", end=" ", flush=True)
@@ -139,6 +149,7 @@ class ObjConverter:
 
         return {
             "total_time": total_time,
-            "feature_count": len(fids),
+            "feature_count": stored,
+            **({"dropped_count": dropped} if dropped else {}),
             "timings": {"ingest": t_ingest, "tiles": t_tiles, "parquet": t_parquet},
         }

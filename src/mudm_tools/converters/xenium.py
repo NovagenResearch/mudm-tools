@@ -98,6 +98,11 @@ def _grid_zoom(width_px: float, height_px: float) -> int:
     return math.ceil(math.log2(side / 256))
 
 
+def _dropped_entry(layer_dropped: dict[str, int], name: str) -> dict[str, int]:
+    """``{"dropped_count": n}`` for a layer with ``n`` features in no tile, else nothing."""
+    return {"dropped_count": layer_dropped[name]} if name in layer_dropped else {}
+
+
 # Pixels rescaled at a time by the raster step: its float temporaries are this many pixels, not a plane.
 _RASTER_BAND_PIXELS = 1_000_000
 
@@ -271,6 +276,7 @@ class XeniumConverter:
         )
 
         layer_counts = {}
+        layer_dropped = {}  # only layers with features in no tile
         layer_fields = {}
         layer_min_zooms = {}
         layer_tmp_dirs = []
@@ -345,9 +351,25 @@ class XeniumConverter:
                 )
                 layer_fields[layer_name] = {"cell_id": "String"}
 
-            layer_counts[layer_name] = count
+            # A feature that is given an id but has no fragment at the deepest zoom is dropped
+            # and not stored. With a deepest zoom above 0, a feature outside the tile grid by
+            # more than the tile buffer at that zoom is dropped, and so is a point with a
+            # coordinate that is not finite; a polygon with such a coordinate can be dropped
+            # or stored. A polygon layer starts at zoom 0, which is not clipped, so a dropped
+            # polygon still has a row at zoom 0 of the Parquet output. The layer declares the
+            # stored count, and the dropped one beside it when there is one.
+            dropped = gen.last_dropped_count()
+            layer_counts[layer_name] = count - dropped
+            if dropped:
+                layer_dropped[layer_name] = dropped
             t_ingest = time.time() - t0
-            print(f"{count:,} features ({t_ingest:.1f}s)", flush=True)
+            print(f"{count - dropped:,} features ({t_ingest:.1f}s)", flush=True)
+            if dropped:
+                print(
+                    f"  {dropped:,} of {count:,} features are in no tile at the deepest zoom "
+                    "and are not stored",
+                    flush=True,
+                )
 
             # Path B: per-cell expression as muDM feature properties (tags) on
             # the cells layer — attached AFTER ingest by matching the existing
@@ -485,6 +507,7 @@ class XeniumConverter:
                     "minzoom": layer_min_zooms.get(name, 0),
                     "maxzoom": vector_max_zoom,
                     "feature_count": layer_counts[name],
+                    **_dropped_entry(layer_dropped, name),
                 }
                 for name, fields in layer_fields.items()
             ],
@@ -503,6 +526,7 @@ class XeniumConverter:
                     "min_zoom": layer_min_zooms.get(name, 0),
                     "max_zoom": vector_max_zoom,
                     "feature_count": layer_counts[name],
+                    **_dropped_entry(layer_dropped, name),
                 }
             )
 
@@ -548,12 +572,15 @@ class XeniumConverter:
         total_time = time.time() - t_start
         print(f"Done. Output: {out_dir} ({total_time:.0f}s)", flush=True)
 
-        return {
+        result = {
             "total_time": total_time,
             "timings": timings,
             "layer_counts": layer_counts,
             "tile_count": n_tiles,
         }
+        if layer_dropped:
+            result["dropped_counts"] = layer_dropped
+        return result
 
     def _read_um_per_px(self, experiment_path: Path) -> float:
         with open(experiment_path) as f:

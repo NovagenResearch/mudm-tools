@@ -121,8 +121,18 @@ class GeoJsonConverter:
             fids = gen.add_geojson(geojson_str, bounds)
         else:
             fids = gen.add_geojson_files([str(f) for f in geojson_files], bounds)
+        # A feature that is given an id but reaches no tile (outside the bounds by more than
+        # the tile buffer) is not stored: the stored count is declared, the dropped one beside it.
+        dropped = gen.last_dropped_count()
+        stored = len(fids) - dropped
         t_ingest = time.time() - t0
-        print(f"{len(fids)} features ({t_ingest:.1f}s)", flush=True)
+        print(f"{stored} features ({t_ingest:.1f}s)", flush=True)
+        if dropped:
+            print(
+                f"  {dropped} of {len(fids)} features are in no tile at the deepest zoom "
+                "and are not stored",
+                flush=True,
+            )
 
         # PBF
         print("Encoding PBF...", end=" ", flush=True)
@@ -167,7 +177,8 @@ class GeoJsonConverter:
 
         result = {
             "total_time": total_time,
-            "feature_count": len(fids),
+            "feature_count": stored,
+            **({"dropped_count": dropped} if dropped else {}),
             "timings": {"ingest": t_ingest, "pbf": t_pbf, "parquet": t_pq},
         }
         if facets_block is not None:

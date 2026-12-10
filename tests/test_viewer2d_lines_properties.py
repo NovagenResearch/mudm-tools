@@ -120,7 +120,7 @@ def test_panel_markup():
 
 
 def test_cache_buster_bumped():
-    html = _text(VIEWER / "index.html")
+    html = _text(VIEWER / "leaflet.html")
     m = re.search(r'src="js/main\.js\?v=(\d+)"', html)
     assert m and int(m.group(1)) > 25
     css = re.search(r'href="css/style\.css\?v=(\d+)"', html)  # the stylesheet too: its panel placement changed

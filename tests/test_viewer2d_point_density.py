@@ -94,7 +94,7 @@ def test_the_panel_shows_the_slider_only_with_a_point_layer():
 
 
 def test_the_script_version_follows_the_change():
-    html = (JS.parent / "index.html").read_text()
+    html = (JS.parent / "leaflet.html").read_text()
     script = re.search(r"js/main\.js\?v=(\d+)", html)
     sheet = re.search(r"css/style\.css\?v=(\d+)", html)
     assert script and int(script.group(1)) >= 34

@@ -31,6 +31,7 @@ import { TileFeaturesLayer } from './featureLayer.js';
 import { compactNumeric, numericOf, tileBytes } from './numericProps.mjs';
 import { facetLongMap, facetStoreNames, facetWideMap, facetPrefetchAll, withFacets } from './facets.js';
 import { STORE_TILE, loadStoreTile, storeShade, tileImage, storeValueAt } from './zarrTiles.js';
+import { hasWebGL2, noWebGL2Note } from './webgl.mjs';
 
 const D = globalThis.deck;
 const BASE_URL = '';
@@ -42,12 +43,15 @@ const MVT_WORKER = new URL('js/vendor/loaders.gl-mvt-worker.js', document.baseUR
 const mapEl = document.getElementById('map');
 
 let deckgl;
-let view = { target: [128, 128, 0], zoom: 0, minZoom: 0, maxZoom: 10 };
+let view = { target: [128, 128], zoom: 0, minZoom: 0, maxZoom: 10 };
 let panBox = null;             // the view stays inside it (the data and a margin)
+// Two ids. `frame.id` names the dataset drawn: layer ids and tile, store and facet addresses are made from it.
+// `currentDatasetId` names the dataset asked for: the selector's guard and the latest-only guards read it.
 let metadata = null;
-let currentDatasetId = null;
-let datasetLoad = 0;           // bumped by every loadDataset: a load that is no longer the latest drops its results
-let frame = null;              // the dataset's numbers, set by loadDataset
+let currentDatasetId = null;   // the dataset asked for last; after a failed load, the one drawn again
+let loads = 0;                 // numbers every loadDataset; no number is used twice
+let datasetLoad = 0;           // the load asked for last: a load that is no longer it drops its results
+let frame = null;              // the dataset drawn, set by loadDataset: its id, its load and its numbers
 const hiddenLayers = new Set();
 const hoverListeners = [];     // LayerPanel's fallback gene list listens to hovers
 
@@ -232,8 +236,8 @@ const _stores = new Map();     // store URL -> Promise of the opened store; an o
 function _storeUrl(id, href) {
     return href.charAt(0) === '/' ? BASE_URL + href : `${BASE_URL}/tiles2d/${id}/${href}`;
 }
-function _storeFor(href) {
-    const url = _storeUrl(currentDatasetId, href);
+function _storeFor(id, href) {
+    const url = _storeUrl(id, href);
     let opened = _stores.get(url);
     if (!opened) {
         const m = metadata;
@@ -251,11 +255,11 @@ function _storeFor(href) {
 // A store tile with a chunk that could not be read is painted with the fill value. Said once per store and
 // raster build, in the console and under the image toggle.
 const _chunkFailures = new Set();
-function _sayChunkFailure(href, error, build) {
+function _sayChunkFailure(datasetId, href, error, build) {
     if (build !== _rasterBuilds || _chunkFailures.has(href)) return;
     _chunkFailures.add(href);
     const first = (error && error.message) || String(error);
-    console.warn(`Dataset ${currentDatasetId}: the OME-Zarr store ${href}: some chunks could not be read and are drawn as the fill value (first: ${first})`);
+    console.warn(`Dataset ${datasetId}: the OME-Zarr store ${href}: some chunks could not be read and are drawn as the fill value (first: ${first})`);
     LayerPanel.rasterNote(`The OME-Zarr store ${href}: some chunks could not be read and are drawn as the fill value (first: ${first})`);
 }
 // The slice a channel draws: `z`, or 0 for a store without a slice axis and for a dataset without slices.
@@ -338,7 +342,7 @@ function _channelLayer(i, z, shown, ahead) {
         updateTriggers: { renderSubLayers: [tint.join(), c.shade] },
     };
     if (_carrier === 'store') {
-        const table = c.store.table, href = c.asset.href, build = _rasterBuilds;
+        const table = c.store.table, href = c.asset.href, build = _rasterBuilds, datasetId = _stack.id;
         const slice = _chSlice(c, z);
         return new D.TileLayer(Object.assign(common, {
             TilesetClass: _tileset({ tileSize: STORE_TILE, minZoom: 0, maxZoom: table.maxZoom,
@@ -346,7 +350,7 @@ function _channelLayer(i, z, shown, ahead) {
             tileSize: STORE_TILE, minZoom: 0, maxZoom: table.maxZoom,
             getTileData: ({ index, signal }) => _track(key, ahead,
                 loadStoreTile(c.store, c.asset.channel_index, slice, index, signal).then((content) => {
-                    if (content && content.failure) _sayChunkFailure(href, content.failure, build);
+                    if (content && content.failure) _sayChunkFailure(datasetId, href, content.failure, build);
                     return content;
                 })),
             renderSubLayers: (p) => p.data && new D.BitmapLayer({
@@ -368,10 +372,10 @@ function _channelLayer(i, z, shown, ahead) {
 
 function _rasterLayers() {
     const out = [];
-    if (_single && _rasterOpts) {
+    if (_single && _rasterOpts && frame) {
         const url = _single.url;
         out.push(new D.TileLayer({
-            id: `raster-${currentDatasetId}`,
+            id: `raster-${frame.id}`,
             visible: !_rasterHidden,
             TilesetClass: _tileset(_rasterOpts),
             tileSize: _rasterOpts.tileSize, minZoom: 0, maxZoom: _rasterOpts.maxZoom,
@@ -436,7 +440,7 @@ function _pickedProps(info) {
     return p;
 }
 function _facetSelection() {
-    return { metadata, datasetId: currentDatasetId, gene: _selGene, store: _selStore,
+    return { metadata, datasetId: frame.id, gene: _selGene, store: _selStore,
              values: env.expr ? env.expr.values : null, valuesOf: _valuesOf, debug: DEBUG };
 }
 function _setHoverLine(next) {
@@ -501,9 +505,9 @@ const _vectorTiles = new Set();   // the loaded vector tiles (the legacy inline 
 function _vectorLayer() {
     const v = frame && frame.vector;
     if (!v) return null;
-    const src = _vectorUrl(currentDatasetId, metadata);
+    const src = _vectorUrl(frame.id, metadata);
     return new D.MVTLayer({
-        id: `vector-${currentDatasetId}`,
+        id: `vector-${frame.id}`,
         // The address is only a name here (a new slice is a new name, so the tiles are loaded again): the
         // tiles are fetched by `fetch` below, from a template or an archive.
         data: src + '#{z}/{x}/{y}',
@@ -553,12 +557,22 @@ function restyle(what) {
 
 // ---------------------------------------------------------------------------------------------------------
 // The view.
-function _setView(next) {
+// `interaction` is deck.gl's interaction state, given only for a state deck.gl reported.
+function _setView(next, interaction) {
     const w = mapEl.clientWidth, h = mapEl.clientHeight;
     const zoom = Math.min(view.maxZoom, Math.max(view.minZoom, next.zoom));
-    let target = [next.target[0], next.target[1], 0];
-    if (panBox) { const c = limitCenter(target, zoom, w, h, panBox); target = [c[0], c[1], 0]; }
-    view = Object.assign({}, next, { target, zoom, minZoom: view.minZoom, maxZoom: view.maxZoom });
+    // deck.gl reads the per-axis zoom before `zoom`, so a stale `zoomX`/`zoomY` would hide a changed `zoom`:
+    // both always equal the zoom. deck.gl also compares the target it gets back with the one it gave, and a
+    // different length makes it drop its own transition (a double click's), so the length is kept as it came.
+    const target = next.target.slice();
+    // A transition deck.gl starts ends on the limited state, and is interpolated over the target and the
+    // zoom so that it does (its own interpolator may head elsewhere). Its steps lie between two allowed
+    // states; a step whose target the page changed would be taken for a new view and end the transition.
+    const starts = !!interaction && next.transitionDuration > 0;
+    const step = !!interaction && !!interaction.inTransition && !starts;
+    if (panBox && !step) { const c = limitCenter(target, zoom, w, h, panBox); target[0] = c[0]; target[1] = c[1]; }
+    view = Object.assign({}, next, { target, zoom, zoomX: zoom, zoomY: zoom, minZoom: view.minZoom, maxZoom: view.maxZoom });
+    if (starts) view.transitionInterpolator = new D.LinearInterpolator(['target', 'zoomX', 'zoomY']);
     deckgl.setProps({ viewState: view });
     _updateZoomUI();
     _updateScaleBar();
@@ -566,15 +580,16 @@ function _setView(next) {
 function _zoomBy(step) {
     _setView(Object.assign({}, view, {
         zoom: Math.round(view.zoom) + step, transitionDuration: 200,
-        transitionInterpolator: new D.LinearInterpolator(['zoom']),
+        transitionInterpolator: new D.LinearInterpolator(['zoomX', 'zoomY']),
     }));
 }
-// The first view of a dataset: the data fitted and centred, zoom-out floored at the fit, panning bound to the
-// data and a margin, and the zoom capped at the available tiles.
+// The first view of a dataset: the data fitted and centred, zoom-out floored at the fit (muDM-min-zoom: it
+// cannot reveal the empty margin of the square tile world), panning bound to the data and a margin, and the
+// zoom capped at the available tiles, plus over-zoom when raster-only (muDM-cap-maxzoom).
 function _firstView(dataBox, mapMaxZoom) {
     const fit = fitZoom(mapEl.clientWidth, mapEl.clientHeight, dataBox, mapMaxZoom);
     panBox = padBox(dataBox, 0.2);
-    view = { target: [(dataBox[0] + dataBox[2]) / 2, (dataBox[1] + dataBox[3]) / 2, 0], zoom: fit, minZoom: fit, maxZoom: mapMaxZoom };
+    view = { target: [(dataBox[0] + dataBox[2]) / 2, (dataBox[1] + dataBox[3]) / 2], zoom: fit, minZoom: fit, maxZoom: mapMaxZoom };
     _setView(view);
 }
 // A stack opens framed at a whole zoom on its middle slice, and may be zoomed out two levels.
@@ -826,7 +841,7 @@ async function _buildRaster(datasetId) {
         let stores = null;
         if (_carrier === 'store') {
             const hrefs = Array.from(new Set(channelsOf(m, 'store').map((r) => r.href)));
-            const opened = await Promise.allSettled(hrefs.map((href) => new Promise((resolve) => { resolve(_storeFor(href)); })));
+            const opened = await Promise.allSettled(hrefs.map((href) => new Promise((resolve) => { resolve(_storeFor(datasetId, href)); })));
             if (load !== datasetLoad || build !== _rasterBuilds) return;
             stores = new Map();
             opened.forEach((o, k) => {
@@ -858,14 +873,14 @@ async function _buildRaster(datasetId) {
 // The layer panel's `Pixels:` switch: the raster of the other carrier, built in place. The view, the slice, the
 // vector layers, the overlay and the layer toggles stay; the channel rows and windows start afresh.
 function _setCarrier(kind) {
-    if (!metadata || kind === _carrier || activeCarrier(metadata, kind) !== kind) return;
+    if (!frame || kind === _carrier || activeCarrier(metadata, kind) !== kind) return;
     const hidden = _rasterHidden, z = _curZ;
     _dropStack();
     _rasterHidden = hidden; _curZ = _shownZ = z;
     _carrier = kind;
     LayerPanel.markCarrier(kind);
     render();
-    _buildRaster(currentDatasetId);
+    _buildRaster(frame.id);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1045,20 +1060,50 @@ async function loadDatasets() {
     }
 }
 
+// A dataset whose descriptor cannot be loaded changes nothing of the one drawn: the selector, the guards and the
+// Properties panel are the drawn dataset's again, so the failed one can be chosen again. With nothing drawn the
+// selector shows no dataset, so that choosing any, the failed one included, is a change. Said in the layer panel
+// and the console.
+function _loadFailed(datasetId, error) {
+    const text = `Dataset ${datasetId} cannot be loaded: ${(error && error.message) || String(error)}`;
+    console.warn(text);
+    LayerPanel.rasterNote(text);
+    currentDatasetId = frame ? frame.id : null;
+    if (!frame) {
+        document.getElementById('dataset-select').selectedIndex = -1;
+        return;
+    }
+    datasetLoad = frame.load;
+    document.getElementById('dataset-select').value = frame.id;
+    if (metadata.properties) PropertiesPanel.show(metadata.properties);
+}
+
 async function loadDataset(datasetId) {
     if (datasetId === currentDatasetId) return;
     currentDatasetId = datasetId;
-    const load = ++datasetLoad;
+    const load = datasetLoad = ++loads;
+    // Nothing of the previous dataset stays in the panels while this one loads: its properties, a feature pinned
+    // or hovered in Feature Info, the cursor readout. Its layers stay drawn until this descriptor is in.
     PropertiesPanel.clear();
+    InfoPanel.unpin();
+    _readoutEl.textContent = '—';
     _resetLoading();
-    const vm = await loadDescriptor(BASE_URL, datasetId);
+    let vm;
+    try {
+        vm = await loadDescriptor(BASE_URL, datasetId);
+    } catch (e) {
+        if (load === datasetLoad) _loadFailed(datasetId, e);   // a switch given up since says nothing
+        return;
+    }
     if (load !== datasetLoad) return;   // the user switched again while the descriptor loaded
     metadata = vm.meta;
     _carrier = activeCarrier(metadata, _rasterAsked);
     if (metadata.properties) PropertiesPanel.show(metadata.properties);
 
-    // Nothing of the previous dataset stays.
+    // Nothing of the previous dataset stays, nor a feature pinned or a position read while this one loaded.
     frame = null;
+    InfoPanel.unpin();
+    _readoutEl.textContent = '—';
     _dropStack();
     _dropExpression();
     _rasterOpts = null;
@@ -1071,7 +1116,9 @@ async function loadDataset(datasetId) {
     render();
     _resetLoading();
 
-    // The colour map, if the dataset has one.
+    // The colour map, if the dataset has one. It is taken only by the load still wanted: the colour map of a switch
+    // given up must not colour the dataset drawn since.
+    let colorMap = null;
     try {
         const cmResp = await fetch(`${BASE_URL}/tiles2d/${datasetId}/gene_colormap.json`);
         if (cmResp.ok) {
@@ -1081,11 +1128,11 @@ async function loadDataset(datasetId) {
                 const c = S.rgb(catDef.color) || S.DEFAULT_RGB;
                 for (const gene of catDef.genes) colors.set(gene, c);
             }
-            env.colors = colors;
-            env.defaultRgb = S.rgb(cm.default_color || '#888888') || [136, 136, 136];
+            colorMap = { colors, defaultRgb: S.rgb(cm.default_color || '#888888') || [136, 136, 136] };
         }
     } catch (_) { /* no colour map */ }
     if (load !== datasetLoad) return;
+    if (colorMap) { env.colors = colorMap.colors; env.defaultRgb = colorMap.defaultRgb; }
 
     const umPerPx = metadata.um_per_px;
     const r0 = _rasterOf(metadata);
@@ -1112,6 +1159,7 @@ async function loadDataset(datasetId) {
     const vectorMaxZoom = rasterOnly ? rasterMaxZoom : Math.max(...realLayers.map((l) => l.max_zoom));
     const mapMaxZoom = rasterOnly ? rasterMaxZoom + OVERZOOM : Math.max(rasterMaxZoom, vectorMaxZoom);
     frame = {
+        id: datasetId, load,   // the dataset drawn and its load: a failed switch goes back to them
         byId, rasterMaxZoom, vectorMaxZoom, mapMaxZoom,
         // No vector tile is asked for below the earliest layer's first zoom: the heavy low-zoom tiles of a huge
         // dataset stay unread, and the image is the overview there.
@@ -1150,7 +1198,7 @@ function initMap() {
         pickingRadius: 2,
         // Tile buffers are large and built once: no spare room in them, and none kept after a tile goes.
         _typedArrayManagerProps: { overAlloc: 1, poolSize: 0 },
-        onViewStateChange: ({ viewState }) => { _setView(viewState); },
+        onViewStateChange: ({ viewState, interactionState }) => { _setView(viewState, interactionState || {}); },
         onInteractionStateChange: (s) => {
             _navigating = !!(s.isDragging || s.isPanning || s.isZooming || s.inTransition);
             _pushLoading();
@@ -1173,5 +1221,13 @@ function initMap() {
     };
 }
 
-initMap();
-loadDatasets();
+// deck.gl draws with WebGL2. Without it the page makes no map and loads no dataset: the map area says so and
+// links to the Leaflet page (webgl.mjs), and the controls, which would do nothing, are not shown (css/deck.css).
+// `onError` above stays a console line: it also fires for a single tile.
+if (hasWebGL2(document)) {
+    initMap();
+    loadDatasets();
+} else {
+    document.body.classList.add('without-webgl2');
+    mapEl.appendChild(noWebGL2Note(document, location.search));
+}

@@ -1143,6 +1143,7 @@ async function loadDataset(datasetId) {
     currentDatasetId = datasetId;
     const load = ++datasetLoad;
     PropertiesPanel.clear();  // hidden and emptied on every switch, before the next descriptor is awaited
+    InfoPanel.unpin();  // a feature pinned or hovered on the previous dataset goes with it
     _resetLoading();  // new dataset → drop any stale in-flight tallies
     // Consume the muDM TileModel (tilejson.json); metadata.json is a transition fallback. `vm.meta` is
     // the metadata-shaped view the raster/2.5D/facet machinery reads — one descriptor, one fetch.
@@ -1156,6 +1157,7 @@ async function loadDataset(datasetId) {
 
     if (rasterLayer) { map.removeLayer(rasterLayer); rasterLayer = null; }
     _dropStack();  // the previous stack's channel layers, loading or fading out included, must not stay
+    InfoPanel.unpin();  // a feature pinned or hovered while this descriptor loaded goes with the previous layers
     if (vectorGridLayer) { map.removeLayer(vectorGridLayer); }
     _dropExpressionOverlay();
     // Again after the removals: a layer removed mid-load (a pan, or a channel checked during the awaits above)

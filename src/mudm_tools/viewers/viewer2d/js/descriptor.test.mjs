@@ -169,6 +169,78 @@ test('a dataset with tiles and a store logs nothing', async () => {
   assert.deepEqual(calls, []);
 });
 
+// loadDescriptor's two addresses, with fetch stubbed: tilejson.json first, then metadata.json when tilejson.json is
+// not there or cannot be read. An address without an answer is missing: a 404 whose body is an HTML page.
+const TILEJSON = 'http://host/tiles2d/demo/tilejson.json';
+const METADATA = 'http://host/tiles2d/demo/metadata.json';
+const answered = (status, json) => ({ ok: status >= 200 && status < 300, status, json });
+const found = (content) => answered(200, async () => structuredClone(content));
+const page = (status) => answered(status, async () => JSON.parse('<!DOCTYPE html><title>Not Found</title>'));
+const parserMessage = (text) => { try { JSON.parse(text); } catch (e) { return e.message; } };
+
+async function loadFrom(answers) {
+  const realFetch = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => {
+    asked.push(url);
+    const answer = answers[url];
+    if (answer instanceof Error) throw answer;
+    return answer || page(404);
+  };
+  let vm, error;
+  try {
+    vm = await loadDescriptor('http://host', 'demo');
+  } catch (e) {
+    error = e;
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return { asked, vm, error };
+}
+
+test('a dataset with a descriptor at neither address fails with the HTTP status of the second', async () => {
+  const { asked, error } = await loadFrom({});
+  assert.deepEqual(asked, [TILEJSON, METADATA]);
+  assert.ok(error instanceof Error);
+  assert.equal(error.message, 'HTTP 404');
+  assert.equal((await loadFrom({ [TILEJSON]: page(500), [METADATA]: page(403) })).error.message, 'HTTP 403');
+});
+
+test('a dataset whose tilejson.json is missing loads from its metadata.json', async () => {
+  const { asked, vm, error } = await loadFrom({ [METADATA]: found({ name: 'demo', um_per_px: 0.5 }) });
+  assert.equal(error, undefined);
+  assert.deepEqual(asked, [TILEJSON, METADATA]);
+  assert.equal(vm.meta._source, 'metadata');
+  assert.equal(vm.meta.um_per_px, 0.5);
+});
+
+test('a tilejson.json that cannot be read or parsed falls back to metadata.json', async () => {
+  const meta = found({ name: 'demo', um_per_px: 0.5 });
+  for (const broken of [new Error('the server did not answer'), answered(200, async () => JSON.parse('{'))]) {
+    const { asked, vm, error } = await loadFrom({ [TILEJSON]: broken, [METADATA]: meta });
+    assert.equal(error, undefined);
+    assert.deepEqual(asked, [TILEJSON, METADATA]);
+    assert.equal(vm.meta._source, 'metadata');
+  }
+});
+
+test('a dataset with a tilejson.json is not asked for its metadata.json', async () => {
+  const { asked, vm } = await loadFrom({ [TILEJSON]: found(model([vector, tile('alpha', true)])) });
+  assert.deepEqual(asked, [TILEJSON]);
+  assert.equal(vm.meta._source, 'tilejson');
+});
+
+test('a metadata.json that is there but is not JSON fails with the parser\'s message', async () => {
+  const { error } = await loadFrom({ [METADATA]: answered(200, async () => JSON.parse('cells,area')) });
+  assert.ok(error instanceof SyntaxError);
+  assert.equal(error.message, parserMessage('cells,area'));
+});
+
+test('a request for metadata.json that fails passes its error on', async () => {
+  const { error } = await loadFrom({ [METADATA]: new Error('the server did not answer') });
+  assert.equal(error.message, 'the server did not answer');
+});
+
 // --- the single raster's label -------------------------------------------------------------------------
 
 const untitled = { role: 'raster', href: 'raster/{z}/{x}/{y}.png', media_type: 'image/png', channel: 'morphology',

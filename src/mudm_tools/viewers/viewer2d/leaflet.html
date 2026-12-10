@@ -3,27 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>muDM 2D Viewer (deck.gl)</title>
+    <title>muDM 2D Viewer (Leaflet)</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="css/style.css?v=29" />
-    <link rel="stylesheet" href="css/deck.css?v=1" />
 </head>
 <body>
     <div id="map"></div>
-
-    <!-- Zoom buttons, and under them the channel rows and slice slider of a multichannel dataset -->
-    <div id="controls-topleft">
-        <div class="zoom-ctrl">
-            <button type="button" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
-            <button type="button" id="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>
-        </div>
-        <div id="channel-control"></div>
-    </div>
-
-    <!-- Cursor readout and scale bar -->
-    <div id="controls-bottomright">
-        <div id="coord-readout" class="coord-readout">&mdash;</div>
-        <div id="scale-bar" class="micron-scale-bar"></div>
-    </div>
 
     <!-- Dataset selector -->
     <div id="dataset-selector">
@@ -62,8 +47,9 @@
         <span class="loading-pill__count">0 of 0 loaded</span>
     </div>
 
-    <script src="js/vendor/deck.gl.min.js"></script>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="js/Leaflet.VectorGrid.bundled.js"></script>
     <script src="js/vendor/pmtiles.js"></script>
-    <script type="module" src="js/deck/main.js?v=1"></script>
+    <script type="module" src="js/main.js?v=40"></script>
 </body>
 </html>

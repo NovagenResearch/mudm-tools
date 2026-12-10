@@ -17,7 +17,7 @@ def test_vendored_reader_present():
 
 
 def test_index_loads_reader_before_main():
-    html = _text(V2 / "index.html")
+    html = _text(V2 / "leaflet.html")
     reader = html.index('src="js/vendor/pmtiles.js"')
     assert html.index("Leaflet.VectorGrid.bundled.js") < reader < html.index("js/main.js")
 

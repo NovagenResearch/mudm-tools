@@ -607,8 +607,8 @@ def test_the_image_toggle_comes_with_either_carrier():
 
 
 def test_the_page_loads_the_new_script():
-    html = _text(VIEWER / "index.html")
-    assert 'src="js/main.js?v=38"' in html
+    html = _text(VIEWER / "leaflet.html")
+    assert 'src="js/main.js?v=40"' in html
 
 
 def test_store_canvases_stay_sharp_and_the_rows_scroll():

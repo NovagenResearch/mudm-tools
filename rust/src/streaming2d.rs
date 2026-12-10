@@ -493,6 +493,58 @@ fn parse_geojson_geometry(
 }
 
 // ---------------------------------------------------------------------------
+// The single-feature writer
+// ---------------------------------------------------------------------------
+
+/// What closes a generator's single-feature writer (2D and 3D).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClosedBy {
+    /// A batch ingest call, which writes files of its own: the next
+    /// single-feature call opens a new writer.
+    Batch,
+    /// A generate call: the single-feature calls refuse from then on.
+    Generate,
+}
+
+/// The message of a single-feature call after a generate call (2D and 3D).
+pub(crate) const ADD_AFTER_GENERATE: &str = "Cannot add features after generate";
+
+/// The single-feature writer (`add_feature`, `add_geojson`). The generator
+/// opens it on its first shard file. A batch ingest call closes it, and the
+/// next single-feature call opens a new one (`get`), so the ingest methods
+/// may be called in any order; a generate call closes it for good.
+struct FeatureWriter2D {
+    open: Option<RotatingFragment2DWriter>,
+    /// A generate call has closed the writer.
+    generated: bool,
+}
+
+impl FeatureWriter2D {
+    /// The open writer, or a new one on the next shard file of `dir` when a
+    /// batch call closed it: its name comes from `counter`, which every writer
+    /// of the folder shares, so no name is used twice. `RuntimeError` once a
+    /// generate call has closed it; the caller asks before it takes an id.
+    fn get(
+        &mut self,
+        dir: &Path,
+        counter: &std::sync::Arc<AtomicUsize>,
+        limit: u64,
+    ) -> PyResult<&mut RotatingFragment2DWriter> {
+        match self.open {
+            Some(ref mut writer) => Ok(writer),
+            None if self.generated => {
+                Err(pyo3::exceptions::PyRuntimeError::new_err(ADD_AFTER_GENERATE))
+            }
+            None => {
+                let writer = RotatingFragment2DWriter::new(dir, counter.clone(), limit)
+                    .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+                Ok(self.open.insert(writer))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // StreamingTileGenerator2D — PyO3 class
 // ---------------------------------------------------------------------------
 
@@ -513,7 +565,7 @@ pub struct StreamingTileGenerator2D {
     /// per-feature tags (e.g. per-cell expression) ride the fine tiles without
     /// bloating coarse ones, where features are sub-pixel anyway.
     tag_min_zoom: HashMap<String, u32>,
-    fragment_writer: Option<RotatingFragment2DWriter>,
+    fragment_writer: FeatureWriter2D,
     frag_dir: PathBuf,
     /// Next shard id, shared by every writer of `frag_dir` (`shard_path`).
     shard_counter: std::sync::Arc<AtomicUsize>,
@@ -544,6 +596,13 @@ pub struct StreamingTileGenerator2D {
     /// Minimum ring vertex count (incl. closing vertex): polygons are reduced
     /// *to* this floor, never below it. Default 4 (a triangle).
     poly_min_verts: usize,
+    /// Features of the latest ingest call that have no fragment at `max_zoom`
+    /// (`has_fragment_at`): they keep their ids and are not stored. 0 after a
+    /// call that raised.
+    last_dropped: u64,
+    /// The sum of `last_dropped` over every ingest call of this generator that
+    /// returned.
+    dropped_total: u64,
 }
 
 #[pymethods]
@@ -583,7 +642,7 @@ impl StreamingTileGenerator2D {
             tags_registry: HashMap::new(),
             point_records: Vec::new(),
             tag_min_zoom: HashMap::new(),
-            fragment_writer: Some(writer),
+            fragment_writer: FeatureWriter2D { open: Some(writer), generated: false },
             frag_dir,
             shard_counter,
             frag_est_bytes: 0,
@@ -595,6 +654,8 @@ impl StreamingTileGenerator2D {
             parquet_stream_active: false,
             poly_simplify_tolerances: None,
             poly_min_verts: 4,
+            last_dropped: 0,
+            dropped_total: 0,
         })
     }
 
@@ -677,9 +738,16 @@ impl StreamingTileGenerator2D {
     /// The feature dict must have keys: xy (flat [x,y,...]), geom_type (1/2/3),
     /// min_x/min_y/max_x/max_y, and optionally tags, ring_lengths.
     ///
-    /// Returns the assigned feature ID.
+    /// Returns the assigned feature ID, also for a feature that reaches no
+    /// tile at `max_zoom`: such a feature is counted by `last_dropped_count`
+    /// (0 or 1 for this call) and `dropped_count`, without a line on stderr.
     fn add_feature(&mut self, feat: &Bound<'_, PyDict>) -> PyResult<FeatureId> {
+        self.last_dropped = 0;
         self.check_usable()?;
+        // Refused after a generate call before an id is taken; opened again
+        // after a batch call.
+        let writer = self.fragment_writer
+            .get(&self.frag_dir, &self.shard_counter, self.shard_rotate_bytes)?;
         let fid = self.feature_count;
         self.feature_count = checked_next_fid(fid, 1)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
@@ -705,10 +773,7 @@ impl StreamingTileGenerator2D {
         let clip_feat = ClipFeature2D { xy, ring_lengths, geom_type, bbox };
 
         let fragments = clip2d::quadtree_clip(&clip_feat, self.min_zoom, self.max_zoom, self.buffer);
-
-        let writer = self.fragment_writer.as_mut()
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(
-                "Cannot add features after generate"))?;
+        let stored = has_fragment_at(&fragments, self.max_zoom);
 
         for ((tz, tx, ty), cf) in fragments {
             let frag = Fragment2D {
@@ -728,6 +793,9 @@ impl StreamingTileGenerator2D {
                 ))?;
         }
 
+        // One feature: counted, not said (a caller looping over this method
+        // would get a line per feature).
+        self.record_dropped(u64::from(!stored), 1, None, false);
         Ok(fid)
     }
 
@@ -737,12 +805,14 @@ impl StreamingTileGenerator2D {
     ///   json_str: GeoJSON string (Feature, FeatureCollection, or Geometry).
     ///   bounds: World bounding box (xmin, ymin, xmax, ymax).
     ///
-    /// Returns list of assigned feature IDs.
+    /// Returns list of assigned feature IDs, including those of features that
+    /// reach no tile at `max_zoom` (counted by `last_dropped_count`).
     fn add_geojson(
         &mut self,
         json_str: &str,
         bounds: (f64, f64, f64, f64),
     ) -> PyResult<Vec<FeatureId>> {
+        self.last_dropped = 0;
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
@@ -753,14 +823,17 @@ impl StreamingTileGenerator2D {
 
         let features = extract_geojson_features(&parsed);
 
-        let writer = self.fragment_writer.as_mut()
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(
-                "Cannot add features after generate"))?;
+        // Refused after a generate call before an id is taken; opened again
+        // after a batch call.
+        let writer = self.fragment_writer
+            .get(&self.frag_dir, &self.shard_counter, self.shard_rotate_bytes)?;
 
         let mut fids = Vec::new();
         // Whether a fragment write was attempted: an error after it makes the
         // generator unusable (`check_usable`).
         let mut wrote = false;
+        // Features given an id that reach no tile at `max_zoom`.
+        let mut dropped: u64 = 0;
 
         for (geom_type, coordinates, properties) in features {
             let clip_feats = parse_geojson_geometry(
@@ -799,8 +872,11 @@ impl StreamingTileGenerator2D {
             }
             self.tags_registry.insert(fid, tag_vec);
 
+            // Stored when any of its parts has a fragment at `max_zoom`.
+            let mut stored = false;
             for (cf, gt) in clip_feats {
                 let fragments = clip2d::quadtree_clip(&cf, self.min_zoom, self.max_zoom, self.buffer);
+                stored |= has_fragment_at(&fragments, self.max_zoom);
                 for ((tz, tx, ty), clipped) in fragments {
                     // Decimation for point features: at lower zooms, skip most points
                     if gt == POINT && tz < self.max_zoom {
@@ -828,9 +904,11 @@ impl StreamingTileGenerator2D {
                 }
             }
 
+            dropped += u64::from(!stored);
             fids.push(fid);
         }
 
+        self.record_dropped(dropped, fids.len() as u64, None, true);
         Ok(fids)
     }
 
@@ -853,7 +931,8 @@ impl StreamingTileGenerator2D {
     ///   bounds: World bounding box (xmin, ymin, xmax, ymax) AFTER scaling.
     ///   coord_scale: Multiply raw coordinates by this (default 1.0).
     ///
-    /// Returns number of features added.
+    /// Returns the number of ids assigned (rows with both coordinates), including
+    /// points that reach no tile at `max_zoom` (counted by `last_dropped_count`).
     #[pyo3(signature = (path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0))]
     fn add_parquet_points(
         &mut self,
@@ -872,18 +951,23 @@ impl StreamingTileGenerator2D {
         use std::fs::File;
         use std::sync::Mutex;
 
+        self.last_dropped = 0;
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer; we'll use per-thread shard writers
-        self.finish_feature_writer()
+        self.finish_feature_writer(ClosedBy::Batch)
             .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
         let max_zoom = self.max_zoom;
         let buffer = self.buffer;
+        // Points of the call with no fragment at `max_zoom`: each row is
+        // clipped once, by one thread, which adds 1 here when it has none.
+        let dropped = AtomicU64::new(0);
+        let dropped_ref = &dropped;
         let lt_str = layer_type.to_string();
         let prop_name_str = prop_name.to_string();
         let x_col = x_col.to_string();
@@ -1043,6 +1127,9 @@ impl StreamingTileGenerator2D {
                         };
 
                         let fragments = clip2d::quadtree_clip(&cf, min_zoom, max_zoom, buffer);
+                        if !has_fragment_at(&fragments, max_zoom) {
+                            dropped_ref.fetch_add(1, Ordering::Relaxed);
+                        }
                         // L6 (streaming_review.md): total indexing — falls back
                         // to the last writer if this ever runs inside a pool
                         // larger than the one the writers were sized for.
@@ -1117,6 +1204,7 @@ impl StreamingTileGenerator2D {
         if let Some(err) = failure {
             return Err(err);
         }
+        self.record_dropped(dropped.into_inner(), final_fid - base_fid, Some(layer_type), true);
         Ok(final_fid - base_fid)
     }
 
@@ -1137,7 +1225,8 @@ impl StreamingTileGenerator2D {
     ///     A run of rows then also ends where this key changes, so each ring is
     ///     one polygon, tagged with its id. Integer (32/64-bit) or string.
     ///
-    /// Returns number of polygons added.
+    /// Returns the number of polygons that got an id, including polygons that
+    /// reach no tile at `max_zoom` (counted by `last_dropped_count`).
     #[pyo3(signature = (path, id_col, x_col, y_col, layer_type, bounds, coord_scale=1.0, ring_col=None))]
     fn add_parquet_polygons(
         &mut self,
@@ -1159,18 +1248,24 @@ impl StreamingTileGenerator2D {
         use std::fs::File;
         use std::sync::Mutex;
 
+        self.last_dropped = 0;
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer; we'll use per-thread shard writers
-        self.finish_feature_writer()
+        self.finish_feature_writer(ClosedBy::Batch)
             .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
         let max_zoom = self.max_zoom;
         let buffer = self.buffer;
+        // Polygons of the call with no fragment at `max_zoom`: each polygon is
+        // emitted once (a run open at the end of a batch is carried over, not
+        // emitted twice), by one thread, which adds 1 here when it has none.
+        let dropped = AtomicU64::new(0);
+        let dropped_ref = &dropped;
         let lt_str = layer_type.to_string();
         let id_col = id_col.to_string();
         let x_col = x_col.to_string();
@@ -1317,6 +1412,9 @@ impl StreamingTileGenerator2D {
                         };
 
                         let fragments = clip2d::quadtree_clip(&cf, min_zoom, max_zoom, buffer);
+                        if !has_fragment_at(&fragments, max_zoom) {
+                            dropped_ref.fetch_add(1, Ordering::Relaxed);
+                        }
                         // L6 (streaming_review.md): total indexing — falls back
                         // to the last writer if this ever runs inside a pool
                         // larger than the one the writers were sized for.
@@ -1481,6 +1579,7 @@ impl StreamingTileGenerator2D {
         }
 
         self.feature_count = final_fid;
+        self.record_dropped(dropped.into_inner(), total_count, Some(layer_type), true);
         Ok(total_count)
     }
 
@@ -1490,20 +1589,24 @@ impl StreamingTileGenerator2D {
     ///   paths: List of file paths.
     ///   bounds: World bounding box (xmin, ymin, xmax, ymax).
     ///
-    /// Returns list of assigned feature IDs.
+    /// Returns list of assigned feature IDs, including those of features that
+    /// reach no tile at `max_zoom` (counted by `last_dropped_count`). A feature
+    /// whose geometry parses to nothing takes an id but is not in the list,
+    /// and is not counted as dropped.
     fn add_geojson_files(
         &mut self,
         py: Python<'_>,
         paths: Vec<String>,
         bounds: (f64, f64, f64, f64),
     ) -> PyResult<Vec<FeatureId>> {
+        self.last_dropped = 0;
         self.check_usable()?;
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
 
         // Close the single-feature writer
-        self.finish_feature_writer()
+        self.finish_feature_writer(ClosedBy::Batch)
             .map_err(|e| record_ingest_failure(&mut self.ingest_failure, e))?;
 
         let min_zoom = self.min_zoom;
@@ -1551,6 +1654,10 @@ impl StreamingTileGenerator2D {
         }
         let file_base_ref = &file_base;
         let final_fid = acc;
+        // Features of the returned list with no fragment at `max_zoom`: each
+        // file is read by one thread, which adds 1 here per such feature.
+        let dropped = AtomicU64::new(0);
+        let dropped_ref = &dropped;
 
         // Collect tags from all files in parallel; a fragment write error
         // stops the call
@@ -1594,9 +1701,12 @@ impl StreamingTileGenerator2D {
                         }
                     }
 
-                    // Clip and write
+                    // Clip and write; stored when any part has a fragment at
+                    // `max_zoom`
+                    let mut stored = false;
                     for (cf, _gt) in clip_feats {
                         let fragments = clip2d::quadtree_clip(&cf, min_zoom, max_zoom, buffer);
+                        stored |= has_fragment_at(&fragments, max_zoom);
                         let writer_idx = rayon::current_thread_index()
                             .unwrap_or(n_writers - 1);
                         // L6: total indexing (see the parquet sites).
@@ -1616,6 +1726,9 @@ impl StreamingTileGenerator2D {
                             };
                             w.write(&frag_out)?;
                         }
+                    }
+                    if !stored {
+                        dropped_ref.fetch_add(1, Ordering::Relaxed);
                     }
 
                     file_results.push((fid, tag_vec));
@@ -1654,12 +1767,31 @@ impl StreamingTileGenerator2D {
 
         self.feature_count = final_fid;
         fids.sort();
+        self.record_dropped(dropped.into_inner(), fids.len() as u64, None, true);
         Ok(fids)
     }
 
     /// Number of features added so far.
     fn feature_count_val(&self) -> FeatureId {
         self.feature_count
+    }
+
+    /// Number of features of every ingest call of this generator so far that
+    /// were given an id but have no fragment with coordinates at `max_zoom`, so
+    /// are in no tile. They keep their ids and are not stored. When `max_zoom`
+    /// is above 0, these include every feature outside the bounds by more than
+    /// the tile buffer and every point with a coordinate that is not finite; at
+    /// any `max_zoom` they include every feature without coordinates. A call
+    /// that raised adds nothing.
+    fn dropped_count(&self) -> u64 {
+        self.dropped_total
+    }
+
+    /// Number of features of the latest ingest call that were given an id but
+    /// have no fragment with coordinates at `max_zoom` (see `dropped_count`);
+    /// 0 or 1 after `add_feature`, and 0 after a call that raised.
+    fn last_dropped_count(&self) -> u64 {
+        self.last_dropped
     }
 
     /// Test hook: number of features whose tags are in the per-feature registry.
@@ -1689,7 +1821,7 @@ impl StreamingTileGenerator2D {
     /// every writer made later. No other generator is affected.
     fn _set_shard_rotate_bytes(&mut self, n: u64) {
         self.shard_rotate_bytes = n;
-        if let Some(w) = self.fragment_writer.as_mut() {
+        if let Some(w) = self.fragment_writer.open.as_mut() {
             w.set_limit(n);
         }
     }
@@ -1715,7 +1847,7 @@ impl StreamingTileGenerator2D {
     /// Test hook: the number of shard files this generator has written: those
     /// recorded with their estimate, and the open writer's.
     fn _shard_count(&self) -> usize {
-        self.shard_est.len() + self.fragment_writer.as_ref().map_or(0, |w| w.files().count())
+        self.shard_est.len() + self.fragment_writer.open.as_ref().map_or(0, |w| w.files().count())
     }
 
     /// Test hook: the largest sum of `estimate_bytes()` of fragments that
@@ -1743,7 +1875,7 @@ impl StreamingTileGenerator2D {
         simplify: bool,
     ) -> PyResult<PyObject> {
         self.check_usable()?;
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
 
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
@@ -1773,7 +1905,7 @@ impl StreamingTileGenerator2D {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Parquet stream already active"));
         }
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
         let reader = Fragment2DReader::open_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         self.fragment_reader = Some(reader);
@@ -1873,7 +2005,7 @@ impl StreamingTileGenerator2D {
     ) -> PyResult<u32> {
         self.check_usable()?;
         // Flush fragment writer
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
 
         // The routing pass's open files stay within the fixed cap and the
         // soft open-file limit; one group's K writers and its reader must fit.
@@ -2042,7 +2174,7 @@ impl StreamingTileGenerator2D {
     ) -> PyResult<u64> {
         self.check_usable()?;
         // Flush fragment writer
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
 
         // Read all fragments grouped by tile
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
@@ -2101,7 +2233,7 @@ impl StreamingTileGenerator2D {
         max_batch_bytes: usize,
     ) -> PyResult<u64> {
         self.check_usable()?;
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
         let mut shard_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&self.frag_dir)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?
             .filter_map(|e| e.ok())
@@ -2171,7 +2303,7 @@ impl StreamingTileGenerator2D {
     ) -> PyResult<(u32, u64)> {
         self.check_usable()?;
         // Flush fragment writer
-        self.finish_feature_writer()?;
+        self.finish_feature_writer(ClosedBy::Generate)?;
 
         // Read all fragments once
         let mut reader = Fragment2DReader::open_dir(&self.frag_dir)
@@ -2255,14 +2387,32 @@ impl StreamingTileGenerator2D {
     }
 
     /// Records and finishes the single-feature writer (`add_feature`,
-    /// `add_geojson`), if it is still open.
-    fn finish_feature_writer(&mut self) -> PyResult<()> {
-        if let Some(mut writer) = self.fragment_writer.take() {
+    /// `add_geojson`), if it is open. After a batch call the next
+    /// single-feature call opens a new one; after a generate call
+    /// (`closed_by`, kept also when the writer was closed already) it refuses.
+    fn finish_feature_writer(&mut self, closed_by: ClosedBy) -> PyResult<()> {
+        if closed_by == ClosedBy::Generate {
+            self.fragment_writer.generated = true;
+        }
+        if let Some(mut writer) = self.fragment_writer.open.take() {
             self.record_shards(&writer);
             writer.flush()
                 .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Records the dropped features of an ingest call that returned: `dropped`
+    /// of the `assigned` ids it handed out have no fragment at `max_zoom`.
+    /// With `say` (a batch call) and at least one dropped, prints the line of
+    /// `dropped_line` to stderr. Not called on a call that raises, which keeps
+    /// `last_dropped` at the 0 it set first and adds nothing to the total.
+    fn record_dropped(&mut self, dropped: u64, assigned: u64, layer: Option<&str>, say: bool) {
+        self.last_dropped = dropped;
+        self.dropped_total += dropped;
+        if say && dropped > 0 {
+            eprintln!("{}", dropped_line(layer, dropped, assigned, self.max_zoom));
+        }
     }
 
     /// `RuntimeError` once an ingest call has failed after it may have
@@ -2279,6 +2429,34 @@ impl StreamingTileGenerator2D {
             ))),
         }
     }
+}
+
+/// Whether the clip result of a feature has a fragment at `zoom`. A feature
+/// with none at the generator's `max_zoom` is dropped: it is in no tile there.
+/// Points are thinned only below `max_zoom`, so a point inside the bounds plus
+/// the tile buffer always has one; the root tile 0/0/0 is not clipped, so its
+/// fragment says nothing about the bounds unless `max_zoom` is 0.
+/// A fragment without coordinates is not one: the clip accepts a feature
+/// whole by its box, so an `add_feature` feature without coordinates gets
+/// such fragments, and no output holds them.
+fn has_fragment_at(fragments: &[((u32, u32, u32), ClipFeature2D)], zoom: u32) -> bool {
+    fragments.iter().any(|((z, _, _), cf)| *z == zoom && !cf.xy.is_empty())
+}
+
+/// The line a batch ingest call prints to stderr when `dropped` of the
+/// `assigned` ids it returned (its count, or the length of its list) are in
+/// no tile at `max_zoom`; with a layer name when the call has one.
+fn dropped_line(layer: Option<&str>, dropped: u64, assigned: u64, max_zoom: u32) -> String {
+    let layer_part = match layer {
+        Some(name) => format!("layer '{}': ", name),
+        None => String::new(),
+    };
+    format!(
+        "[ingest] WARNING: {}{} of {} features are in no tile at zoom {} (outside the bounds by \
+         more than the tile buffer, a coordinate that is not finite, or no coordinates); they \
+         keep their ids and are not stored",
+        layer_part, dropped, assigned, max_zoom
+    )
 }
 
 /// Keeps `err` as the generator's ingest failure unless one is kept already
@@ -2299,7 +2477,7 @@ fn record_ingest_failure(slot: &mut Option<String>, err: PyErr) -> PyErr {
 impl Drop for StreamingTileGenerator2D {
     fn drop(&mut self) {
         // Release the file handles first
-        self.fragment_writer.take();
+        self.fragment_writer.open.take();
         self.fragment_reader.take();
         std::fs::remove_dir_all(&self.frag_dir).ok();
     }
@@ -3301,5 +3479,51 @@ mod tests {
         // the 341 tiles of zooms 0-4: each bucket gets at least half its share
         assert_eq!(per_bucket.iter().sum::<usize>(), 341);
         assert!(per_bucket.iter().all(|&n| n >= 341 / 7 / 2), "{:?}", per_bucket);
+    }
+
+    fn clip_point(x: f64, y: f64, min_zoom: u32, max_zoom: u32, buffer: f64) -> Vec<((u32, u32, u32), ClipFeature2D)> {
+        let cf = ClipFeature2D {
+            xy: vec![x, y],
+            ring_lengths: vec![],
+            geom_type: POINT,
+            bbox: BBox2D { min_x: x, min_y: y, max_x: x, max_y: y },
+        };
+        clip2d::quadtree_clip(&cf, min_zoom, max_zoom, buffer)
+    }
+
+    #[test]
+    fn a_point_is_stored_when_it_has_a_fragment_at_max_zoom() {
+        for min_zoom in [0, 1, 2] {
+            // inside, and on both far edges of the bounds
+            for (x, y) in [(0.5, 0.5), (0.0, 0.0), (1.0, 1.0)] {
+                assert!(has_fragment_at(&clip_point(x, y, min_zoom, 2, 0.0), 2), "{} {}", x, y);
+            }
+            // outside, within and beyond a buffer of 2/256 of a tile (1/512 at zoom 2)
+            let b = 2.0 / 256.0;
+            assert!(has_fragment_at(&clip_point(-1.9 / 1024.0, 0.5, min_zoom, 2, b), 2));
+            assert!(!has_fragment_at(&clip_point(-2.1 / 1024.0, 0.5, min_zoom, 2, b), 2));
+            assert!(!has_fragment_at(&clip_point(-0.5 / 1024.0, 0.5, min_zoom, 2, 0.0), 2));
+            // a coordinate that is not finite
+            for (x, y) in [(f64::NAN, 0.5), (0.5, f64::NAN), (f64::INFINITY, 0.5), (0.5, f64::NEG_INFINITY)] {
+                assert!(!has_fragment_at(&clip_point(x, y, min_zoom, 2, 0.0), 2), "{} {}", x, y);
+            }
+        }
+        // the root tile is not clipped: an outside point keeps a zoom-0 fragment at
+        // min_zoom 0, which does not make it stored at a deeper max_zoom
+        let outside = clip_point(-0.5, 0.5, 0, 2, 0.0);
+        assert!(has_fragment_at(&outside, 0));
+        assert!(!has_fragment_at(&outside, 2));
+    }
+
+    #[test]
+    fn the_dropped_line_with_and_without_a_layer() {
+        let tail = "features are in no tile at zoom 2 (outside the bounds by more than the tile \
+                    buffer, a coordinate that is not finite, or no coordinates); they keep their ids \
+                    and are not stored";
+        assert_eq!(
+            dropped_line(Some("pts"), 8, 10, 2),
+            format!("[ingest] WARNING: layer 'pts': 8 of 10 {}", tail)
+        );
+        assert_eq!(dropped_line(None, 1, 3, 2), format!("[ingest] WARNING: 1 of 3 {}", tail));
     }
 }

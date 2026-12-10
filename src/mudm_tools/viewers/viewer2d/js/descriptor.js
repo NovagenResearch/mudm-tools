@@ -246,6 +246,8 @@ export async function loadDescriptor(baseUrl, id) {
     } catch (_) { /* fall through to metadata.json */ }
     if (!meta) {
         const r = await fetch(`${baseUrl}/tiles2d/${id}/metadata.json`);
+        // No descriptor at either address: the status says so (an error page's body is no descriptor).
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         meta = await r.json();
         meta._source = "metadata";
     }

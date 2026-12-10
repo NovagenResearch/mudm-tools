@@ -77,8 +77,8 @@ If `format` is not registered, `convert()` raises `ValueError` with the message
 !!! warning "The return dict shape is converter-dependent"
     There is **no uniform result schema**. All three converters return `total_time` (float seconds) and a `timings` dict, but:
 
-    - **Xenium** returns `layer_counts` (`dict[str, int]`) and `tile_count` (`int`).
-    - **OBJ** and **GeoJSON** return `feature_count` (`int`) — and have **no** `layer_counts` or `tile_count`.
+    - **Xenium** returns `layer_counts` (`dict[str, int]`) and `tile_count` (`int`), and `dropped_counts` (`dict[str, int]`) when a layer has features in no tile.
+    - **OBJ** and **GeoJSON** return `feature_count` (`int`) — and have **no** `layer_counts` or `tile_count`. Both also return `dropped_count` (`int`) when they have features in no tile.
 
     Always read the keys for the converter you called. See the per-converter sections below.
 
@@ -204,6 +204,10 @@ The raster step reads one plane of the morphology image whole and maps it to 8 b
 
 A boundary file that has a `label_id` column numbers the rings of each cell, and the converter makes one feature per ring (see [`add_parquet_polygons`](2d-tiling.md#add_parquet_polygons)). For that layer, `layer_counts` and the layer's `feature_count` in the written metadata count rings, and several features can share a `cell_id`.
 
+The counts the converter declares are the stored features: `layer_counts`, and each layer's `feature_count` in `metadata.json` and in `vectors/metadata.json`. A feature is stored when it is in a tile at its layer's deepest zoom; a feature that is given an id and is in no tile there is dropped (see [Features in no tile](2d-tiling.md#features-in-no-tile)). The tile grid runs from 0 to `256 * 2^max_zoom` pixels on each axis, so a feature with a negative coordinate, or one beyond `256 * 2^max_zoom` pixels, lies outside it. The converter's tile buffer at the deepest zoom is 64/4096 of a tile's width there: 4 pixels for a bundle without a morphology image, and 2 pixels for one with an image, whose deepest vector zoom is one deeper, with tiles 128 pixels wide. With a deepest zoom above 0, a feature outside the grid by more than the tile buffer is dropped, and so is a transcript with a coordinate that is not finite; a cell or nucleus with such a coordinate can be dropped or stored. For a layer with dropped features the converter prints a second line saying how many of how many are not stored, writes their number as `dropped_count` beside the layer's `feature_count` in both files, and returns it in `dropped_counts`, keyed by layer. A layer without such features has no `dropped_count` key, and a dataset without any has no `dropped_counts`.
+
+A dropped feature has no tile and no Parquet row at its layer's deepest zoom. So for every layer, the distinct `feature_id` values of the layer's Parquet files (`<layer>_*`) under `zoom=<deepest zoom>` are its stored features, and their number is its `feature_count`. A copy of a dropped feature can still be at a coarser zoom (see [Features in no tile](2d-tiling.md#features-in-no-tile)). The cells and nuclei layers start at zoom 0, whose tile is not clipped, so a dropped cell or nucleus still has rows under `zoom=0`, and one outside the grid is in the zoom-0 tile too. For these two layers, the distinct `feature_id` values of the layer's files over every `zoom=` folder therefore number `feature_count + dropped_count`. A dropped transcript can still have rows at a coarser zoom of its layer, unless it is thinned there.
+
 ### Dense point layers
 
 The tiler thins a point layer below its top zoom: a point is kept at zoom `z` when its feature id is divisible by `2^(max_zoom - z)`. That halves the points per level down while a tile covers four times the area, so a tile holds about twice as many points at each level down. On a very dense layer the coarse levels are then heavy to fetch and draw, and show a solid sheet of dots.
@@ -296,6 +300,7 @@ A name that occurs twice within one store's rows raises `ValueError`, and a matr
         "transcripts": 42638083,
     },
     "tile_count": 18421,                # int — merged MVT tiles
+    # "dropped_counts": {"transcripts": 12},  # only when a layer has features in no tile
 }
 ```
 
@@ -425,7 +430,8 @@ All keys are read from `config` via `config.get(...)`.
 ```python
 {
     "total_time": 22.4,        # float seconds
-    "feature_count": 237,      # int — number of feature ids from add_obj_files
+    "feature_count": 237,      # int — features stored: ids from add_obj_files, less those in no tile
+    # "dropped_count": 2,      # int — only when features are in no tile
     "timings": {               # dict
         "ingest": 6.1,
         "tiles": 12.8,
@@ -433,6 +439,8 @@ All keys are read from `config` via `config.get(...)`.
     },
 }
 ```
+
+Meshes in no tile at `max_zoom` (see [Features in no tile](3d-tiling.md#features-in-no-tile)) are dropped and not stored. The converter sets no tile buffer, so with `max_zoom` above 0 a mesh that lies wholly outside the `bounds` is dropped, and so is an OBJ file with vertices and no faces. The converter declares only the stored meshes in `feature_count`, returns the number of the others as `dropped_count`, and prints a second line saying how many of how many are not stored. Without such meshes the result has no `dropped_count` key. The stored meshes are the distinct feature ids of the Parquet rows at `max_zoom`. With the default `min_zoom` 0 a dropped mesh can still have rows at zoom 0, so the distinct feature ids over all zooms can number up to `feature_count + dropped_count`.
 
 There is **no** `layer_counts` or `tile_count` key. If no files match the glob, `convert()` raises `FileNotFoundError`.
 
@@ -524,7 +532,8 @@ All keys are read from `config` via `config.get(...)`.
 ```python
 {
     "total_time": 3.9,         # float seconds
-    "feature_count": 5821,     # int — len of ids from add_geojson / add_geojson_files
+    "feature_count": 5821,     # int — features stored: ids from add_geojson / add_geojson_files, less those in no tile
+    # "dropped_count": 3,      # int — only when features are in no tile
     "timings": {               # dict
         "ingest": 0.8,
         "pbf": 2.4,
@@ -532,6 +541,8 @@ All keys are read from `config` via `config.get(...)`.
     },
 }
 ```
+
+With `max_zoom` above 0, a feature outside the `bounds` by more than the tile buffer is in no tile at `max_zoom` and is not stored (see [Features in no tile](2d-tiling.md#features-in-no-tile)). The converter's `buffer` is 64/4096, so the tile buffer is `(xmax - xmin) / 2^max_zoom / 64` along x, and likewise along y. The converter then declares only the stored features in `feature_count`, returns the number of the others as `dropped_count`, and prints a second line saying how many of how many are not stored. Without such features the result has no `dropped_count` key. The stored features are the distinct feature ids of the `features.parquet` rows at `max_zoom`. With the default `min_zoom` 0 a dropped polygon or line is still in the root tile and in the `zoom=0` rows, so when every dropped feature is a polygon or line, the distinct feature ids over all zooms of `features.parquet` number `feature_count + dropped_count`. A dropped point is there only when it is not thinned at zoom 0 (see [Features in no tile](2d-tiling.md#features-in-no-tile)).
 
 There is **no** `layer_counts` or `tile_count` key. If no GeoJSON files are found, `convert()` raises `FileNotFoundError`.
 
