@@ -24,9 +24,11 @@ or multi-range header gets the whole file; a ranged `.glb` is sent raw, not comp
 import argparse
 import gzip as _gzip
 import ipaddress
+import json
 import mimetypes
 import os
 import re
+import shutil
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -136,6 +138,124 @@ def get_viewer_dir(name: str) -> Path:
         available = [k for k, v in mapping.items() if v.exists()]
         raise ValueError(f"Unknown viewer '{name}'. Available: {available}")
     return d
+
+
+VIEWER_FILE_LIST = "viewer-files.json"
+
+_VERSION_RE = re.compile(r"[A-Za-z0-9._-]+")
+# Static import / re-export statement: starts a line, no '(' before `from` (so dynamic
+# `import(...)` never matches); the braces may span lines. Group 3 is the specifier.
+_JS_FROM_RE = re.compile(
+    r"""(^[ \t]*(?:import|export)\b[^;'"`()]*?\bfrom\s*)(['"])([^'"\n]+)\2""", re.MULTILINE
+)
+_JS_BARE_RE = re.compile(r"""(^[ \t]*import\s*)(['"])([^'"\n]+)\2""", re.MULTILINE)
+_HTML_SCRIPT_RE = re.compile(r"""(<script\b[^>]*?\ssrc\s*=\s*)(["'])([^"'\n]+)\2""", re.IGNORECASE)
+
+
+def _stamp_js(text: str, version: str) -> str:
+    def fix(m: re.Match) -> str:
+        spec = m.group(3)
+        if (
+            not spec.startswith(("./", "../"))
+            or "?" in spec
+            or "#" in spec
+            or "vendor" in spec.split("/")
+        ):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{spec}?v={version}{m.group(2)}"
+
+    return _JS_BARE_RE.sub(fix, _JS_FROM_RE.sub(fix, text))
+
+
+def _stamp_html(text: str, version: str) -> str:
+    def fix(m: re.Match) -> str:
+        src = m.group(3)
+        if (
+            "#" in src
+            or src.startswith("/")
+            or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", src)
+            or "vendor" in src.split("?", 1)[0].split("/")
+        ):
+            return m.group(0)
+        path, _, query = src.partition("?")
+        if not path.endswith((".js", ".mjs")):
+            return m.group(0)
+        if not query:
+            new = f"{path}?v={version}"
+        else:
+            parts = query.split("&")
+            if not any(q == "v" or q.startswith("v=") for q in parts):
+                return m.group(0)
+            new = path + "?" + "&".join(
+                f"v={version}" if (q == "v" or q.startswith("v=")) else q for q in parts
+            )
+        return f"{m.group(1)}{m.group(2)}{new}{m.group(2)}"
+
+    return _HTML_SCRIPT_RE.sub(fix, text)
+
+
+def export_viewer(kind: str, dest: str | Path, version: str | None = None) -> Path:
+    """Copy the bundled viewer `kind` ('3d' or '2d') to `dest` for publishing; return the file list's path.
+
+    `dest` must not exist or be an empty folder (else FileExistsError). Copied: every file except
+    `*.test.mjs`, `__pycache__` folders and dot-files. With `version` (letters, digits, '.', '_',
+    '-'), only the copy gets the version token: relative non-vendor `.js`/`.mjs` script `src`
+    values in `*.html` get `?v=<version>`, or, when they already carry a `v=` query parameter,
+    that value is replaced (other parameters kept; a query without `v=` is left alone; sources
+    through `vendor/` are never stamped; the import map is untouched). Static relative imports/re-exports
+    (`from './x.js'`, `import './x.js'`) in `*.js`/`*.mjs` outside `vendor/` get `?v=<version>`. Bare specifiers,
+    anything through `vendor/`, dynamic `import()`, `new Worker` and specifiers that already have
+    a query are left alone (in JS); files under `vendor/` are byte-identical. Text is handled as UTF-8
+    with newlines preserved. The file list `viewer-files.json` is
+    `{"viewer", "version", "files"}`, `files` being every copied file as a sorted POSIX path
+    relative to `dest` (the list itself excluded). `dest` inside the packaged viewer is refused
+    (ValueError). If anything fails while writing, what this call created is removed again.
+    """
+    if version is not None and not _VERSION_RE.fullmatch(version):
+        raise ValueError(f"version must match [A-Za-z0-9._-]+: {version!r}")
+    src = get_viewer_dir(kind)  # ValueError for an unknown kind
+    out = Path(dest)
+    if out.resolve().is_relative_to(src.resolve()):
+        raise ValueError(f"destination is inside the packaged viewer: {out}")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"destination exists and is not an empty folder: {out}")
+    created_dest = not out.exists()
+    # Topmost missing folder, so a failed call removes every parent it created too.
+    top = out
+    while not top.parent.exists():
+        top = top.parent
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        files = []
+        for p in sorted(src.rglob("*")):
+            rel = p.relative_to(src)
+            if not p.is_file() or p.name.endswith(".test.mjs"):
+                continue
+            if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
+                continue
+            target = out / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = p.read_bytes()
+            if version is not None and "vendor" not in rel.parts[:-1]:
+                if p.suffix == ".html":
+                    data = _stamp_html(data.decode("utf-8"), version).encode("utf-8")
+                elif p.suffix in (".js", ".mjs"):
+                    data = _stamp_js(data.decode("utf-8"), version).encode("utf-8")
+            target.write_bytes(data)
+            files.append(rel.as_posix())
+        listing = out / VIEWER_FILE_LIST
+        listing.write_text(
+            json.dumps({"viewer": kind, "version": version, "files": sorted(files)}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except BaseException:
+        if created_dest:
+            shutil.rmtree(top, ignore_errors=True)
+        else:
+            for child in out.iterdir():
+                shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
+        raise
+    return listing
 
 
 class TileHandler(SimpleHTTPRequestHandler):
