@@ -4,6 +4,7 @@ import {
   activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, hasTileRaster, loadDescriptor, metadataToViewModel,
   tileModelToMetadata,
 } from './descriptor.js';
+import { readPlanes } from './deck/planes.mjs';
 
 const ZARR = 'application/vnd.ome.zarr';
 
@@ -318,4 +319,180 @@ test('neither a raster nor a vector layer gives 0, never -Infinity', () => {
     assert.equal(dataMaxZoom(null, []), 0);
     assert.equal(dataMaxZoom(undefined, undefined), 0);
     assert.equal(dataMaxZoom(null, [{ id: 'cells' }]), 0);   // a layer without max_zoom counts as 0
+});
+
+// --- a per-plane vector source beside the plain one (a z-stack) ---------------------------------------------
+// The TileModel form: a second vector asset with `mudm:per_plane_of` and `mudm:layers`; the metadata.json form:
+// a `vectors_planes` block beside `vectors`. Both must give the page the same thing (readPlanes, deck/planes.mjs).
+
+const PLAIN_HREF = 'vectors/{z}/{x}/{y}.pbf';
+const PLANES_HREF = 'vectors_planes/{d}/{z}/{x}/{y}.pbf';
+const MVT = 'application/vnd.mapbox-vector-tile';
+const plainAsset = { role: 'vector', href: PLAIN_HREF, media_type: MVT };
+const planesAsset = (layerIds = ['points'], href = PLANES_HREF) => ({
+  role: 'vector', href, media_type: MVT, 'mudm:layers': layerIds, 'mudm:per_plane_of': PLAIN_HREF,
+});
+const stackRaster = {
+  role: 'raster', href: 'raster/405/{d}/{z}/{x}/{y}.png', media_type: 'image/png', channel: '405', title: 'Nuclei',
+  is_default: true, image_size_px: [1024, 1024], max_zoom: 2, tile_size: 256,
+};
+const cellsEntry = { id: 'cells', 'mudm:type': 'polygon', 'mudm:color': '#44aaff', minzoom: 0, maxzoom: 4, 'mudm:feature_count': 40 };
+const pointsEntry = { id: 'points', 'mudm:type': 'point', 'mudm:color': '#ff4444', minzoom: 2, maxzoom: 4, 'mudm:feature_count': 1200 };
+const SCALES = { z: 0.1, qv: 0.1 };
+
+function stackModel({ vectorAssets = [plainAsset, planesAsset()], scales = SCALES, zOrigin = 10, z = true } = {}) {
+  const multiscale = {
+    axes: [{ name: 'x' }, { name: 'y' }, ...(z ? [{ name: 'z' }] : [])],
+    coordinateTransformations: [{ type: 'scale', scale: z ? [0.5, 0.5, 1.5] : [0.5, 0.5] }],
+  };
+  if (z) Object.assign(multiscale, { 'mudm:slice_count': 3, 'mudm:z_index_format': 'z{:03d}' });
+  if (z && zOrigin != null) multiscale['mudm:z_origin_um'] = zOrigin;
+  return {
+    name: 'stack', 'mudm:um_per_px': 0.5, bounds: [0, 0, 512, 512], multiscale,
+    vector_layers: [cellsEntry, scales ? { ...pointsEntry, 'mudm:tag_scales': scales } : pointsEntry],
+    assets: [stackRaster, ...vectorAssets],
+  };
+}
+
+// The same dataset as a metadata.json: `vectors` as without the per-plane source, `vectors_planes` beside it.
+function stackMetadata() {
+  return {
+    name: 'stack', um_per_px: 0.5, bounds_um: [0, 0, 512, 512],
+    depth: { slice_count: 3, z_index_format: 'z{:03d}', z_spacing_um: 1.5, z_origin_um: 10 },
+    rasters: [{ id: '405', name: 'Nuclei', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 1024], max_zoom: 2,
+                tile_size: 256, is_default: true }],
+    vectors: { path: PLAIN_HREF, layers: [
+      { id: 'cells', name: 'cells', type: 'polygon', color: '#44aaff', min_zoom: 0, max_zoom: 4, feature_count: 40 },
+      { id: 'points', name: 'points', type: 'point', color: '#ff4444', min_zoom: 2, max_zoom: 4, feature_count: 1200 },
+    ] },
+    vectors_planes: {
+      path: PLANES_HREF, per_plane_of: 'vectors',
+      layers: [{ id: 'points', name: 'points', type: 'point', color: '#ff4444', min_zoom: 2, max_zoom: 4,
+                 feature_count: 1200, tag_scales: { z: 0.1, qv: 0.1 } }],
+    },
+  };
+}
+
+function readLogged(meta) {
+  const warned = [];
+  return Object.assign(readPlanes(meta, (text) => { warned.push(text); }), { warned });
+}
+
+test('the TileModel\'s per-plane asset is read as the metadata.json form\'s vectors_planes', () => {
+  const meta = tileModelToMetadata(stackModel());
+  assert.deepEqual(meta.vectors_planes, stackMetadata().vectors_planes);
+  assert.equal(meta.vectors.path, PLAIN_HREF);
+  assert.equal(meta.depth.z_origin_um, 10);
+});
+
+test('both descriptor forms give the page the same per-plane source, scales and depth', async () => {
+  const fromModel = await loadFrom({ [TILEJSON]: found(stackModel()) });
+  const fromMetadata = await loadFrom({ [METADATA]: found(stackMetadata()) });
+  const a = readLogged(fromModel.vm.meta), b = readLogged(fromMetadata.vm.meta);
+  assert.deepEqual(a.warned, []);
+  assert.deepEqual(b.warned, []);
+  assert.ok(a.planes);
+  assert.deepEqual(a, b);
+  assert.deepEqual(a.tagScales, { points: SCALES });
+  assert.deepEqual(fromModel.vm.meta.vectors_planes, fromMetadata.vm.meta.vectors_planes);
+  assert.deepEqual(fromModel.vm.meta.depth, fromMetadata.vm.meta.depth);   // z_origin_um kept in both
+  assert.deepEqual(fromModel.vm.meta.vectors.path, fromMetadata.vm.meta.vectors.path);
+  for (const k of ['layers', 'vectorPath', 'depth', 'zoomMax']) assert.deepEqual(fromModel.vm[k], fromMetadata.vm[k], k);
+});
+
+test('the plain source is the first vector asset without mudm:per_plane_of, wherever the per-plane one is listed', () => {
+  const meta = tileModelToMetadata(stackModel({ vectorAssets: [planesAsset(), plainAsset] }));
+  assert.equal(meta.vectors.path, PLAIN_HREF);
+  assert.equal(meta.vectors_planes.path, PLANES_HREF);
+  // a second per-plane asset is not read: the first one is the per-plane source
+  const two = tileModelToMetadata(stackModel({
+    vectorAssets: [plainAsset, planesAsset(), planesAsset(['cells'], 'other/{d}/{z}/{x}/{y}.pbf')],
+  }));
+  assert.equal(two.vectors_planes.path, PLANES_HREF);
+  assert.deepEqual(two.vectors_planes.layers.map((l) => l.id), ['points']);
+});
+
+test('the per-plane layers are the vector_layers entries named in mudm:layers, with their zoom range and fields', () => {
+  const meta = tileModelToMetadata(stackModel({ vectorAssets: [plainAsset, planesAsset(['points', 'cells'])] }));
+  const byId = Object.fromEntries(meta.vectors.layers.map((l) => [l.id, l]));
+  assert.deepEqual(meta.vectors_planes.layers, [byId.points, byId.cells]);
+  assert.notEqual(meta.vectors_planes.layers[0], byId.points);   // a copy, not the plain entry itself
+});
+
+test('mudm:tag_scales reaches both the plain and the per-plane layer entry', () => {
+  const meta = tileModelToMetadata(stackModel());
+  assert.deepEqual(meta.vectors.layers.find((l) => l.id === 'points').tag_scales, SCALES);
+  assert.deepEqual(meta.vectors_planes.layers[0].tag_scales, SCALES);
+  assert.equal('tag_scales' in meta.vectors.layers.find((l) => l.id === 'cells'), false);
+});
+
+test('each ignored case of the TileModel form: one line that says why, and the dataset as without it', () => {
+  const noD = readLogged(tileModelToMetadata(stackModel({ vectorAssets: [plainAsset, planesAsset(['points'], 'vp/{z}/{x}/{y}.pbf')] })));
+  assert.equal(noD.planes, null);
+  assert.deepEqual(noD.warned, ['vectors_planes is ignored: its path has no {d}']);
+  const flat = readLogged(tileModelToMetadata(stackModel({ z: false })));
+  assert.equal(flat.planes, null);
+  assert.deepEqual(flat.warned, ['vectors_planes is ignored: the dataset has no depth']);
+  const unknown = readLogged(tileModelToMetadata(stackModel({ vectorAssets: [plainAsset, planesAsset(['points', 'nuclei'])] })));
+  assert.deepEqual(unknown.planes.layers.map((l) => l.id), ['points']);
+  assert.deepEqual(unknown.warned, ['vectors_planes layer "nuclei" is ignored: vectors has no layer "nuclei"']);
+  const scale = readLogged(tileModelToMetadata(stackModel({ scales: { z: 0.1, qv: 0 } })));
+  assert.deepEqual(scale.tagScales, { points: { z: 0.1 } });
+  // the bad scale is on the one entry both layers come from: said once
+  assert.deepEqual(scale.warned, ['tag_scales "qv" of layer "points" is ignored: 0 is not a finite number above 0']);
+});
+
+test('z_origin_um is kept in what the descriptor gives, in both forms', async () => {
+  assert.equal(tileModelToMetadata(stackModel({ vectorAssets: [plainAsset] })).depth.z_origin_um, 10);
+  assert.equal((await loadFrom({ [METADATA]: found(stackMetadata()) })).vm.meta.depth.z_origin_um, 10);
+  assert.equal('z_origin_um' in tileModelToMetadata(stackModel({ zOrigin: null })).depth, false);
+});
+
+// What the descriptor gives for a z-stack without a per-plane source, as literals (node's util.inspect of its
+// results), so that a change in the plain form shows.
+const BEFORE_STACK_META = {
+  name: 'stack', platform: null, um_per_px: 0.5, bounds_um: [0, 0, 512, 512],
+  vectors: {
+    path: 'vectors/{z}/{x}/{y}.pbf',
+    layers: [
+      { id: 'cells', name: 'cells', type: 'polygon', color: '#44aaff', min_zoom: 0, max_zoom: 4, feature_count: 40 },
+      { id: 'points', name: 'points', type: 'point', color: '#ff4444', min_zoom: 2, max_zoom: 4, feature_count: 1200 },
+    ],
+    feature_label: undefined, feature_label_plural: undefined,
+  },
+  rasters: [{
+    id: 'Nuclei', name: 'Nuclei', channel: '405', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 1024],
+    max_zoom: 2, tile_size: 256, is_default: true, description: undefined,
+  }],
+  raster_carriers: ['tiles'],
+  depth: { slice_count: 3, z_index_format: 'z{:03d}', z_spacing_um: 1.5 },
+};
+const BEFORE_VIEW = (rasterChannel) => ({
+  name: 'stack', platform: null, properties: null, umPerPx: 0.5, boundsUm: [0, 0, 512, 512], zoomMin: 0, zoomMax: 4,
+  rasters: [{ channel: rasterChannel, pathTemplate: 'raster/405/{d}/{z}/{x}/{y}.png', imageSizePx: [1024, 1024], maxZoom: 2,
+              tileSize: 256, isDefault: true }],
+  vectorPath: 'vectors/{z}/{x}/{y}.pbf',
+  layers: [
+    { id: 'cells', type: 'polygon', color: '#44aaff', label: 'cells', minZoom: 0, maxZoom: 4, featureCount: 40 },
+    { id: 'points', type: 'point', color: '#ff4444', label: 'points', minZoom: 2, maxZoom: 4, featureCount: 1200 },
+  ],
+  featureLabel: 'Gene', featureLabelPlural: 'genes',
+  depth: { sliceCount: 3, zSpacingUm: 1.5, zIndexFormat: 'z{:03d}' },
+  facets: null, geneListHref: 'gene_list.json', colormapHref: 'gene_colormap.json',
+});
+
+test('a dataset without vectors_planes gives exactly what it gave before, in both forms', async () => {
+  const model = stackModel({ vectorAssets: [plainAsset], scales: null, zOrigin: null });
+  assert.deepStrictEqual(tileModelToMetadata(model), BEFORE_STACK_META);
+  const fromModel = await loadFrom({ [TILEJSON]: found(model) });
+  assert.deepStrictEqual(fromModel.vm, { ...BEFORE_VIEW('405'), meta: { ...BEFORE_STACK_META, _source: 'tilejson' } });
+  const metadata = stackMetadata();
+  delete metadata.vectors_planes;
+  delete metadata.depth.z_origin_um;
+  const fromMetadata = await loadFrom({ [METADATA]: found(metadata) });
+  assert.deepStrictEqual(fromMetadata.vm, { ...BEFORE_VIEW('Nuclei'), meta: { ...metadata, _source: 'metadata' } });
+  // and the page reads no per-plane source from either, and says nothing
+  for (const vm of [fromModel.vm, fromMetadata.vm]) {
+    assert.deepEqual(readLogged(vm.meta), { planes: null, tagScales: {}, warned: [] });
+  }
 });

@@ -1,4 +1,23 @@
-/* The default page of the 2D viewer (index.html, deck.gl): the controls Leaflet drew for leaflet.html. Everything else is style.css. */
+/* The default page of the 2D viewer (index.html, deck.gl): the controls Leaflet drew for leaflet.html, and the
+   controls only this page has. Everything else is style.css. */
+
+/* Under a layer's row in the layer panel, for a layer with a per-plane form: All planes or This plane. */
+.plane-switch {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: -2px 0 6px 22px;
+}
+.plane-switch button {
+    background: #2d3748;
+    color: #e2e8f0;
+    border: 1px solid #4a5568;
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-size: 0.72rem;
+    cursor: pointer;
+}
+.plane-switch button[aria-pressed="true"] { background: #63b3ed; border-color: #63b3ed; color: #1a202c; }
 
 #map canvas { outline: none; }
 

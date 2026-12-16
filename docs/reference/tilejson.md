@@ -102,7 +102,7 @@ The pyramid members (`volume_size_vx`, `max_zoom`, `tile_size`, and `mudm:range`
 
 ### 2D raster and vector assets
 
-A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset. A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description` (the 2D viewer names a dataset's single image by its `title`; without one it uses a label chosen by platform); a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
+A 2D descriptor lists its pyramids as `role: "raster"` assets (one per channel) and at most one `role: "vector"` asset, plus, in a z-stack, at most one [per-plane vector source](#per-plane-vector-source). A raster asset carries `href`, `image_size_px`, `max_zoom`, `tile_size`, `is_default`, and optionally `channel`, `title` and `description` (the 2D viewer names a dataset's single image by its `title`; without one it uses a label chosen by platform); a vector asset carries `href` and `media_type` `application/vnd.mapbox-vector-tile`. The `href` is a tile template such as `raster/{z}/{x}/{y}.jpg`, `raster/intensity/{d}/{z}/{x}/{y}.png` (a stack of one channel, `{d}` the slice) or `vectors/{z}/{x}/{y}.pbf`.
 
 A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PMTiles) v3 archive, read by HTTP byte ranges:
 
@@ -128,6 +128,88 @@ A 2D raster asset may instead point at an [OME-Zarr](https://ngff.openmicroscopy
 | `mudm:color` | string | Optional `rrggbb`; absent, the store's `omero` colour. |
 
 A descriptor may list the tile assets and the store assets of one image. They are two carriers of one image, not extra channels. Store assets are raster assets too, so a reader that wants picture tiles selects by `media_type`. Pixel (column, row) of the store's finest level is pixel (column, row) of the descriptor's frame; the store's own transforms do not move the image. The order of the raster assets picks the carrier drawn first: the 2D viewer opens on the kind (tiles or store) whose asset comes first, and offers a switch to the other. The store the writer makes, how to list it and how to read values from it are in the [2D tiling guide](../guides/2d-tiling.md#ome-zarr-images).
+
+### Per-plane vector source
+
+A z-stack (a 2D descriptor with a slice axis) may hold a point layer twice: in the plain vector source, with the points of every plane together, and in a per-plane vector source, tiled plane by plane. The plain source stays the dataset's vector source. A reader that does not know the per-plane source reads the plain one alone and draws everything it draws for a dataset without the per-plane source.
+
+In a dataset's `metadata.json`, the per-plane source is the block `vectors_planes` beside `vectors`. In this invented example, a stack of three planes has a `cells` layer and a `points` layer, and `points` also has a per-plane form:
+
+```json
+{
+  "depth": {"slice_count": 3, "z_index_format": "z{:03d}", "z_spacing_um": 1.5, "z_origin_um": 10.0},
+  "vectors": {
+    "path": "vectors/{z}/{x}/{y}.pbf",
+    "layers": [
+      {"id": "cells", "name": "cells", "type": "polygon", "color": "#44aaff",
+       "min_zoom": 0, "max_zoom": 3, "feature_count": 25},
+      {"id": "points", "name": "points", "type": "point", "color": "#ff4444",
+       "min_zoom": 1, "max_zoom": 3, "feature_count": 1200}
+    ]
+  },
+  "vectors_planes": {
+    "path": "vectors_planes/{d}/{z}/{x}/{y}.pbf",
+    "per_plane_of": "vectors",
+    "layers": [
+      {"id": "points", "name": "points", "type": "point", "color": "#ff4444",
+       "min_zoom": 2, "max_zoom": 4, "feature_count": 1200,
+       "tag_scales": {"z": 0.1, "qv": 0.1}}
+    ]
+  }
+}
+```
+
+| Member | Description |
+| --- | --- |
+| `path` | The tile template. `{d}` is the plane token the rasters use, the plane's index in `depth.z_index_format` (`z000`, `z001`, `z002`), and `{z}/{x}/{y}` is the tile. A plane without features has no folder: its tiles answer 404, which a reader takes as an empty tile. |
+| `per_plane_of` | The block this one is the per-plane form of: `"vectors"`. |
+| `layers` | Layer entries, as in `vectors`. Each is the per-plane form of the layer of `vectors` with the same `id`. Its `min_zoom` and `max_zoom` are the zoom range of the per-plane tiles, which may differ from the plain layer's. |
+
+`tag_scales`, on a layer entry of `vectors` or of `vectors_planes`, maps an integer property of the layer's features to the size of its unit. `{"z": 0.1}` says that `z` counts tenths, so a point with `z` 123 has the value 12.3. The tiler's [integer tags](../guides/2d-tiling.md#integer-tags) write such properties: give each tag the `scale` it was written with. A layer's scales hold for both of its sources. When both entries of a layer name the same tag, the scale on the `vectors` entry is used.
+
+`depth.z_origin_um` is where the first plane lies on the z axis, in micrometres. It is informative: the viewer keeps it and draws nothing from it.
+
+In a TileJSON for muDM, the per-plane source is a second `role: "vector"` asset. It carries `mudm:per_plane_of`, the `href` of the plain vector asset, and `mudm:layers`, the ids of the `vector_layers` entries it holds. A `vector_layers` entry may carry `mudm:tag_scales`, and the `multiscale` may carry `mudm:z_origin_um`. The same invented stack:
+
+```json
+{
+  "multiscale": {
+    "axes": [{"name": "x", "unit": "micrometer"}, {"name": "y", "unit": "micrometer"},
+             {"name": "z", "unit": "micrometer"}],
+    "coordinateTransformations": [{"type": "scale", "scale": [0.5, 0.5, 1.5]}],
+    "mudm:slice_count": 3, "mudm:z_index_format": "z{:03d}", "mudm:z_origin_um": 10.0
+  },
+  "vector_layers": [
+    {"id": "cells", "fields": {}, "minzoom": 0, "maxzoom": 3,
+     "mudm:type": "polygon", "mudm:color": "#44aaff", "mudm:feature_count": 25},
+    {"id": "points", "fields": {}, "minzoom": 1, "maxzoom": 3,
+     "mudm:type": "point", "mudm:color": "#ff4444", "mudm:feature_count": 1200,
+     "mudm:tag_scales": {"z": 0.1, "qv": 0.1}}
+  ],
+  "assets": [
+    {"role": "vector", "href": "vectors/{z}/{x}/{y}.pbf",
+     "media_type": "application/vnd.mapbox-vector-tile"},
+    {"role": "vector", "href": "vectors_planes/{d}/{z}/{x}/{y}.pbf",
+     "media_type": "application/vnd.mapbox-vector-tile",
+     "mudm:layers": ["points"], "mudm:per_plane_of": "vectors/{z}/{x}/{y}.pbf"}
+  ]
+}
+```
+
+The plain source is the first `role: "vector"` asset without `mudm:per_plane_of`, and the per-plane source is the first one with it. List the plain asset first, so that a reader that takes the first vector asset reads the plain source. The per-plane layers are the `vector_layers` entries that `mudm:layers` names, with their zoom range and members, so in this form a layer's two sources share one zoom range. `mudm:tag_scales` holds for both sources of the layer. With the per-plane layer's zoom range set to that of its `vector_layers` entry, the `metadata.json` example above and this one give the 2D viewer the same dataset.
+
+A reader ignores the per-plane source, and the dataset is read as without it, when its path has no `{d}` or the dataset has no slice axis (no `depth`). It ignores one per-plane layer whose `id` is not a layer of the plain source, and keeps the others. It ignores one scale that is not a finite number above 0, and keeps the layer's other scales. The 2D viewer's default page writes one console line for each, naming the dataset and the reason.
+
+In the 2D viewer (`index.html`):
+
+- **The switch.** Under the row of each layer with a per-plane form, the layer panel shows two buttons, `All planes` and `This plane`. Every dataset load starts on `All planes`. A dataset without a per-plane source shows no switch.
+- **All planes.** The layer is drawn from the plain source. Nothing is read from the per-plane path.
+- **This plane.** The layer's features in the plain source are not drawn and cannot be hovered or picked. The layer is drawn from the per-plane source at the plane of the Z slider: `{d}` becomes that plane's token. Moving the slider loads the new plane's tiles and stops drawing the plane left. A plane without features shows none of the layer. The other layers, such as `cells`, still come from the plain source. The layer's tick box, the gene filter, the hidden categories, the colours, the legend, the point size, hover and pin act on the layer the same way in both modes.
+- **Zoom.** Per-plane tiles are read only within the per-plane source's zoom range, from the lowest `min_zoom` to the highest `max_zoom` of its layers. Past its highest zoom, its deepest tiles are enlarged, as for the plain source. The page's zoom limit counts the deepest zoom of either source.
+- **The property card.** A property named in the layer's `tag_scales` is shown under its own name as value × scale, with the decimals the scale has: one for 0.1 (`z: 12.3`), none for 1, two for 0.25. Other properties are shown as stored.
+- **Memory.** While both sources are drawn, they share the memory the page keeps for vector tiles, half each.
+
+The Leaflet page (`leaflet.html`) draws the plain source and ignores the per-plane source.
 
 ## General tiling requirements
 

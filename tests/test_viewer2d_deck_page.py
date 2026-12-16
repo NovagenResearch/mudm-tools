@@ -83,7 +83,7 @@ def _node():
     return node
 
 
-@pytest.mark.parametrize("name", ["edges", "mvtKeys", "numericProps", "style", "tiles", "webgl"])
+@pytest.mark.parametrize("name", ["edges", "mvtKeys", "numericProps", "planes", "style", "tiles", "webgl"])
 def test_deck_unit_tests(name):
     r = subprocess.run(
         [_node(), "--test", str(DECK / f"{name}.test.mjs")],
@@ -104,6 +104,16 @@ def test_tile_load_counter_unit_tests():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_layer_panel_unit_tests():
+    r = subprocess.run(
+        [_node(), "--test", str(JS / "LayerPanel.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_the_worker_is_named_relative_to_the_page():
     main = _text(DECK / "main.js")
     m = re.search(r"new URL\('([^']+)', document\.baseURI\)", main)
@@ -113,9 +123,9 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=5"' in index
-    assert 'href="css/deck.css?v=3"' in index
-    assert 'src="js/main.js?v=40"' in _text(V2 / "leaflet.html")
+    assert 'src="js/deck/main.js?v=8"' in index
+    assert 'href="css/deck.css?v=4"' in index
+    assert 'src="js/main.js?v=42"' in _text(V2 / "leaflet.html")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1274,3 +1284,355 @@ def test_the_pan_limit_leaves_a_running_transition_alone(scenario):
 )
 def test_the_zoom_controls_follow_what_deck_reads(scenario):
     _run(_page_module(), scenario)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# A z-stack with a per-plane vector source (`vectors_planes`) beside its plain one. The rules themselves are in
+# deck/planes.mjs (planes.test.mjs); here, the page's wiring of them.
+
+_PLANES_PREAMBLE = r"""
+const planesStack = (id, change = (d) => d) => change({
+  name: 'Dataset ' + id, um_per_px: 0.5, depth: { slice_count: 5, z_origin_um: 12.5 },
+  rasters: [{ id: '405', name: 'Nuclei', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+              tile_size: 256, is_default: true }],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: [
+    { id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 3, color: '#ff8800' },
+    { id: 'points', name: 'points', type: 'point', min_zoom: 3, max_zoom: 3, color: '#ff4444' },
+  ] },
+  vectors_planes: { path: 'vectors_planes/{d}/{z}/{x}/{y}.pbf', per_plane_of: 'vectors',
+    layers: [{ id: 'points', name: 'points', type: 'point', color: '#ff4444', min_zoom: 2, max_zoom: 4, feature_count: 1200,
+               tag_scales: { z: 0.1, qv: 0.1 } }] },
+});
+const serveAs = (id, body) => answers.set(`/tiles2d/${id}/metadata.json`, async () => found(body));
+const switches = () => byId('layer-toggles').querySelectorAll('.plane-switch');
+const pressed = (box) => box.querySelectorAll('button').map((b) => [b.textContent, b.getAttribute('aria-pressed')]);
+const choosePlanes = (mode) => switches()[0].querySelectorAll('button').find((b) => b.dataset.mode === mode).fire('click');
+const planesLayer = () => layers().find((l) => l.props.id.startsWith('planes-'));
+const rowOf = (id) => byId('layer-toggles').childNodes.find((r) => r.dataset && r.dataset.layer === id);
+const MiB = 1024 * 1024;
+// The layer a source's layer draws one tile of zoom z with, and a feature's filter value in it (1 drawn, 0 not).
+const tileOf = (layer, z) => layer.props.renderSubLayers({
+  data: {}, tile: { index: { x: 0, y: 0, z }, bbox: { left: 0, top: 0, right: 32, bottom: 32 } },
+});
+const drawn = (layer, z, properties) => tileOf(layer, z).props.getFilterValue({ properties });
+const pt = (gene, more = {}) => ({ layerName: 'points', layer_type: 'points', gene_name: gene, ...more });
+const cell = { layerName: 'cells', layer_type: 'cells', cell_id: 3 };
+// The zooms of the tiles a source's layer asks for at a view zoom.
+const tileZooms = (layer, zoom) => [...new Set(new layer.props.TilesetClass()
+  .getTileIndices({ viewport: { zoom, getBounds: () => [0, 0, 256, 192] } }).map((t) => t.z))];
+"""
+
+_PLANES = (
+    _PLANES_PREAMBLE
+    + r"""
+datasets('S', 'T');
+serveAs('S', planesStack('S'));
+serveAs('T', planesStack('T'));
+await openPage();
+assert.deepEqual(warnings, []);
+
+// The switch: under the points row, and only there; All planes is on.
+assert.equal(switches().length, 1);
+const rows = byId('layer-toggles').childNodes;
+assert.equal(rows.indexOf(switches()[0]), rows.indexOf(rowOf('points')) + 1);
+assert.deepEqual(pressed(switches()[0]), [['All planes', 'true'], ['This plane', 'false']]);
+
+// All planes: no layer and no request for the per-plane source.
+assert.equal(planesLayer(), undefined);
+assert.ok(ids().includes('vector-S'), ids().join());
+let asked = await tileRequests();
+assert.ok(!asked.some((u) => u.includes('vectors_planes')), asked.join());
+assert.equal(vectorLayer().props.maxCacheByteSize, 128 * MiB);
+assert.equal(drawn(vectorLayer(), 3, pt('A')), 1);
+// One definition per layer id: the merged points show their scaled tags too.
+vectorLayer().props.onHover({ object: { properties: pt('A', { z: 123 }) }, index: -1 });
+assert.match(info(), /z: 12\.3/);
+// The zoom limits count the per-plane source: its layers reach zoom 4, the plain ones 3, the image 2.
+assert.equal(_deckViewer.view.maxZoom, 4);
+assert.match(byId('zoom-readout').textContent, / \/ 4$/);
+assert.deepEqual(tileZooms(vectorLayer(), 7), [3]);
+
+// This plane: the points come from the per-plane source at the slider's plane (the middle one, z002).
+choosePlanes('plane');
+await settle();
+assert.deepEqual(pressed(switches()[0]), [['All planes', 'false'], ['This plane', 'true']]);
+assert.equal(planesLayer().props.id, 'planes-S-z002');
+assert.ok(planesLayer().props.data.startsWith('/tiles2d/S/vectors_planes/z002/'), planesLayer().props.data);
+asked = await tileRequests();
+assert.ok(asked.includes('/tiles2d/S/vectors_planes/z002/0/0/0.pbf'), asked.join());
+assert.ok(asked.includes('/tiles2d/S/vectors/0/0/0.pbf'), asked.join());
+// Each source asks for tiles of its own zoom range only.
+assert.deepEqual(tileZooms(planesLayer(), 1.4), []);
+assert.deepEqual(tileZooms(planesLayer(), 2), [2]);
+assert.deepEqual(tileZooms(planesLayer(), 7), [4]);
+assert.deepEqual(tileZooms(vectorLayer(), 7), [3]);
+// The plain source's points are not drawn, so not picked; its cells are. The per-plane source draws the points
+// only, from its own first zoom (2, where the plain points start at 3).
+assert.equal(drawn(vectorLayer(), 3, pt('A')), 0);
+assert.equal(drawn(vectorLayer(), 3, cell), 1);
+assert.equal(drawn(planesLayer(), 2, pt('A')), 1);
+assert.equal(drawn(planesLayer(), 1, pt('A')), 0);
+assert.equal(drawn(planesLayer(), 3, cell), 0);
+assert.deepEqual(tileOf(planesLayer(), 3).props.getFillColor({ properties: pt('A') }),
+                 tileOf(vectorLayer(), 3).props.getFillColor({ properties: pt('A') }));
+// Two sources drawn: each keeps half of the vector tile memory.
+assert.equal(vectorLayer().props.maxCacheByteSize, 64 * MiB);
+assert.equal(planesLayer().props.maxCacheByteSize, 64 * MiB);
+
+// The gene filter and the layer's tick box act on the per-plane points.
+const filter = byId('gene-filter');
+filter.value = 'B'; filter.fire('change');
+await settle();
+assert.equal(drawn(planesLayer(), 3, pt('A')), 0);
+assert.equal(drawn(planesLayer(), 3, pt('B')), 1);
+filter.value = ''; filter.fire('change');
+const tick = rowOf('points').querySelector('input');
+// An unticked layer reads no per-plane tile, in any order of actions, and ticked again it reads the plane on the slider.
+tick.checked = false; tick.fire('change');
+await settle();
+assert.equal(planesLayer(), undefined);
+byId('z-sl').value = '1'; byId('z-sl').fire('input');
+await settle();
+assert.equal(planesLayer(), undefined);
+choosePlanes('all'); choosePlanes('plane');   // a switch of mode while unticked
+await settle();
+assert.equal(planesLayer(), undefined);
+asked = await tileRequests();
+assert.ok(!asked.some((u) => u.includes('vectors_planes')), asked.join());
+tick.checked = true; tick.fire('change');
+await settle();
+assert.equal(planesLayer().props.id, 'planes-S-z001');
+assert.equal(drawn(planesLayer(), 3, pt('B')), 1);
+byId('z-sl').value = '2'; byId('z-sl').fire('input');
+await settle();
+// A card of a feature of a layer on This plane goes with a change of plane; a cell's card stays.
+planesLayer().props.onClick({ object: { properties: pt('A', { z: 5 }) }, index: -1 });
+assert.match(info(), /z: 0\.5/);
+byId('z-sl').value = '3'; byId('z-sl').fire('input');
+await settle();
+assert.doesNotMatch(info(), /GENE|z: 0\.5/);
+vectorLayer().props.onClick({ object: { properties: cell }, index: -1 });
+byId('z-sl').value = '2'; byId('z-sl').fire('input');
+await settle();
+assert.match(info(), /Click to unpin/);
+InfoPanel.unpin();
+// A hover card of a This plane point goes too, and a switch of mode removes the card of the layer's plain point.
+planesLayer().props.onHover({ object: { properties: pt('A', { z: 5 }) }, index: -1 });
+assert.match(info(), /z: 0\.5/);
+byId('z-sl').value = '3'; byId('z-sl').fire('input');
+await settle();
+assert.doesNotMatch(info(), /z: 0\.5/);
+choosePlanes('all');
+vectorLayer().props.onClick({ object: { properties: pt('A') }, index: -1 });
+assert.match(info(), /Click to unpin/);
+choosePlanes('plane');
+await settle();
+assert.doesNotMatch(info(), /Click to unpin/);
+
+// Hover and pin: the tags in tag_scales as value x scale, under their own names; the others as they are.
+planesLayer().props.onHover({ object: { properties: pt('A', { z: 123, qv: -4, n: 7 }) }, index: -1 });
+assert.match(info(), /Layer: points/);
+assert.match(info(), /z: 12\.3/);
+assert.match(info(), /qv: -0\.4/);
+assert.match(info(), /n: 7/);
+planesLayer().props.onClick({ object: { properties: pt('A', { z: 5 }) }, index: -1 });
+assert.match(info(), /z: 0\.5/);
+assert.match(info(), /Click to unpin/);
+InfoPanel.unpin();
+
+// A per-plane tile counts in the loading indicator; a plane without it (404) settles it as an empty tile.
+const slowTile = pending('/tiles2d/S/vectors_planes/z002/2/0/0.pbf');
+const fetching = planesLayer().props.fetch('x', { loadOptions: { mvt: { tileIndex: { x: 0, y: 0, z: 2 } } },
+                                                   signal: new AbortController().signal });
+assert.equal(_tileLoadCounter.state.active, true);
+slowTile.missing();
+assert.equal(await fetching, null);
+await settle();
+assert.equal(_tileLoadCounter.state.active, false);
+
+// The slider: the next plane's tiles, and no more of the plane left.
+const slider = byId('z-sl');
+slider.value = '3'; slider.fire('input');
+await settle();
+assert.deepEqual(layers().filter((l) => l.props.id.startsWith('planes-')).map((l) => l.props.id), ['planes-S-z003']);
+asked = await tileRequests();
+assert.ok(asked.includes('/tiles2d/S/vectors_planes/z003/0/0/0.pbf'), asked.join());
+assert.ok(!asked.some((u) => u.includes('vectors_planes/z002')), asked.join());
+
+// After the switch, the zoom buttons step from where deck.gl reports the view, again and again.
+fromDeck(2.4);
+click('zoom-in');
+assert.equal(drawnZoom(), 3);
+fromDeck(3);
+click('zoom-in');
+assert.equal(drawnZoom(), 4);
+fromDeck(4);
+click('zoom-out');
+assert.equal(drawnZoom(), 3);
+
+// Back to All planes: the plain layer alone, with its whole cache.
+choosePlanes('all');
+await settle();
+assert.deepEqual(pressed(switches()[0]), [['All planes', 'true'], ['This plane', 'false']]);
+assert.equal(planesLayer(), undefined);
+assert.equal(drawn(vectorLayer(), 3, pt('A')), 1);
+assert.equal(vectorLayer().props.maxCacheByteSize, 128 * MiB);
+asked = await tileRequests();
+assert.ok(!asked.some((u) => u.includes('vectors_planes')), asked.join());
+
+// Every dataset load starts on All planes.
+choosePlanes('plane');
+await settle();
+choose('T');
+await settle();
+assert.equal(switches().length, 1);
+assert.deepEqual(pressed(switches()[0]), [['All planes', 'true'], ['This plane', 'false']]);
+assert.equal(planesLayer(), undefined);
+choose('S');
+await settle();
+assert.deepEqual(pressed(switches()[0]), [['All planes', 'true'], ['This plane', 'false']]);
+assert.equal(planesLayer(), undefined);
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+)
+
+_PLANES_IGNORED = (
+    _PLANES_PREAMBLE
+    + r"""
+datasets('A', 'B', 'C', 'D', 'E');
+serveAs('A', planesStack('A', (d) => { d.vectors_planes.path = 'vectors_planes/{z}/{x}/{y}.pbf'; return d; }));
+serveAs('B', planesStack('B', (d) => { delete d.depth; return d; }));
+serveAs('C', planesStack('C', (d) => {
+  d.vectors_planes.layers.unshift({ id: 'nuclei', type: 'polygon', min_zoom: 2, max_zoom: 4 }); return d; }));
+serveAs('D', planesStack('D', (d) => { d.vectors_planes.layers[0].tag_scales.qv = -1; return d; }));
+serveAs('E', planesStack('E', (d) => { delete d.vectors_planes; return d; }));
+await openPage();
+// Ignored as a whole: one line that says why, and the dataset as without it.
+assert.deepEqual(warnings, ['Dataset A: vectors_planes is ignored: its path has no {d}']);
+assert.equal(switches().length, 0);
+assert.equal(_deckViewer.view.maxZoom, 3);
+choose('B');
+await settle();
+assert.deepEqual(warnings.slice(1), ['Dataset B: vectors_planes is ignored: the dataset has no depth']);
+assert.equal(switches().length, 0);
+// One layer ignored: the others keep their form.
+choose('C');
+await settle();
+assert.deepEqual(warnings.slice(2), ['Dataset C: vectors_planes layer "nuclei" is ignored: vectors has no layer "nuclei"']);
+assert.deepEqual(switches().map((s) => s.dataset.layer), ['points']);
+assert.equal(_deckViewer.view.maxZoom, 4);
+// One tag ignored: shown as it is; the other tag scaled.
+choose('D');
+await settle();
+assert.deepEqual(warnings.slice(3), ['Dataset D: tag_scales "qv" of layer "points" is ignored: -1 is not a finite number above 0']);
+choosePlanes('plane');
+await settle();
+planesLayer().props.onHover({ object: { properties: pt('A', { z: 123, qv: -4 }) }, index: -1 });
+assert.match(info(), /z: 12\.3/);
+assert.match(info(), /qv: -4/);
+// Without vectors_planes: no switch, no per-plane layer, nothing said.
+choose('E');
+await settle();
+assert.equal(warnings.length, 4);
+assert.equal(switches().length, 0);
+assert.equal(planesLayer(), undefined);
+assert.equal(_deckViewer.view.maxZoom, 3);
+assert.ok(!(await tileRequests()).some((u) => u.includes('vectors_planes')));
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+)
+
+
+def test_a_layer_switches_between_all_planes_and_this_plane():
+    _run(_page_module(), _PLANES)
+
+
+def test_a_per_plane_source_the_page_cannot_use_is_ignored_and_said_once():
+    _run(_page_module(), _PLANES_IGNORED)
+
+
+def test_the_plane_switch_is_made_with_the_layer_panel():
+    body = _load_dataset(_text(DECK / "main.js"))
+    panel = body.index("LayerPanel.init(metadata,")
+    switch = body.index("_planeSwitches(")
+    assert panel < switch < body.index("_initStackView(metadata);")
+    # one definition per layer id: the per-plane source's definitions are made from the plain ones
+    assert "readPlanes(metadata," in body
+    assert "LayerPanel.js" in _text(DECK / "main.js")
+
+
+# The Leaflet page keeps drawing the plain source of a dataset with a per-plane source: what it reads from the
+# shared loader and its own vector address are those of the same dataset without the block, and it says nothing.
+_LEAFLET_PLANES = r"""
+const { loadDescriptor } = await import(new URL('descriptor.js', jsUrl));
+const { LayerPanel } = await import(new URL('LayerPanel.js', jsUrl));
+const page = new Function('BASE_URL', 'window', script + '\nreturn { _vectorUrl, _realLayers };')('', { __curZ: 2 });
+const layersOf = () => [
+  { id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 3, color: '#ff8800' },
+  { id: 'points', name: 'points', type: 'point', min_zoom: 2, max_zoom: 4, color: '#ff4444', feature_count: 1200 },
+];
+const stack = (planes) => Object.assign({
+  name: 'stack', um_per_px: 0.5, depth: { slice_count: 5, z_origin_um: 12.5 },
+  rasters: [{ id: '405', name: 'Nuclei', path: 'raster/405/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768], max_zoom: 2,
+              tile_size: 256, is_default: true }],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: layersOf() },
+}, planes ? { vectors_planes: { path: 'vectors_planes/{d}/{z}/{x}/{y}.pbf', per_plane_of: 'vectors',
+  layers: [Object.assign(layersOf()[1], { tag_scales: { z: 0.1, qv: 0.1 } })] } } : {});
+const MVT = 'application/vnd.mapbox-vector-tile';
+const model = (planes) => ({
+  name: 'stack', 'mudm:um_per_px': 0.5,
+  multiscale: { axes: [{ name: 'x' }, { name: 'y' }, { name: 'z' }], 'mudm:slice_count': 5, 'mudm:z_index_format': 'z{:03d}' },
+  vector_layers: [{ id: 'cells', 'mudm:type': 'polygon', minzoom: 0, maxzoom: 3 },
+                  { id: 'points', 'mudm:type': 'point', minzoom: 2, maxzoom: 4, 'mudm:tag_scales': { z: 0.1 } }],
+  assets: [
+    // the per-plane asset first: the plain source is still the asset without mudm:per_plane_of
+    ...(planes ? [{ role: 'vector', href: 'vectors_planes/{d}/{z}/{x}/{y}.pbf', media_type: MVT, 'mudm:layers': ['points'],
+                    'mudm:per_plane_of': 'vectors/{z}/{x}/{y}.pbf' }] : []),
+    { role: 'raster', href: 'raster/405/{d}/{z}/{x}/{y}.png', media_type: 'image/png', channel: '405', is_default: true,
+      image_size_px: [1024, 768], max_zoom: 2, tile_size: 256 },
+    { role: 'vector', href: 'vectors/{z}/{x}/{y}.pbf', media_type: MVT },
+  ],
+});
+async function leafletLoad(id, file, body) {
+  answers.set(`/tiles2d/${id}/${file}`, async () => found(body));
+  const vm = await loadDescriptor('', id);
+  LayerPanel.init(vm.meta, { setOpacity() {} }, { restyleAll() {}, on() {} }, new Set(), id, null);
+  await settle();
+  const panel = byId('layer-toggles');
+  return {
+    vectorUrl: page._vectorUrl(id, vm.meta).replace(`/${id}/`, '/X/'),
+    realLayers: page._realLayers(vm.meta).map((l) => l.id),
+    vectors: vm.meta.vectors, depth: vm.meta.depth, rasters: vm.meta.rasters,
+    rows: panel.querySelectorAll('.layer-toggle').map((r) => r.textContent),
+    switches: panel.querySelectorAll('.plane-switch').length,
+  };
+}
+for (const [file, make] of [['metadata.json', stack], ['tilejson.json', model]]) {
+  const without = await leafletLoad('A-' + file, file, make(false));
+  const withPlanes = await leafletLoad('B-' + file, file, make(true));
+  assert.equal(withPlanes.vectorUrl, '/tiles2d/X/vectors/{z}/{x}/{y}.pbf', file);
+  assert.deepEqual(withPlanes, without, file);
+  assert.equal(withPlanes.switches, 0);
+}
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_leaflet_page_loads_a_dataset_with_a_per_plane_source_as_without_it():
+    leaflet = _text(JS / "main.js")
+
+    def whole(name: str) -> str:
+        start = leaflet.index(f"function {name}(")
+        line = leaflet[start : leaflet.index("\n", start)]
+        if line.endswith("}"):  # a function on one line
+            return line + "\n"
+        return leaflet[start : leaflet.index("\n}\n", start) + 2]
+
+    script = "\n".join(whole(n) for n in ("_sliceTok", "_vectorUrl", "_realLayers"))
+    assert "vectors_planes" not in leaflet  # the Leaflet page reads the plain source only
+    _run(script, _LEAFLET_PLANES, "leaflet.html")
