@@ -218,7 +218,8 @@ Read point features directly from a Parquet file via arrow-rs (no JSON intermedi
 
 ```python
 def add_parquet_points(
-    self, path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0
+    self, path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0,
+    int_tags=None,
 ) -> int
 ```
 
@@ -231,6 +232,7 @@ def add_parquet_points(
 | `layer_type` | str | — | Value stored under the **fixed** tag key `'layer_type'`. |
 | `bounds` | tuple | — | World bbox `(xmin, ymin, xmax, ymax)` **after** scaling. |
 | `coord_scale` | float | `1.0` | Multiply raw coordinates by this before normalization (e.g. `1 / um_per_px`). |
+| `int_tags` | list \| None | `None` | Integer tags: a list of `(column, tag_name, scale)`, each giving every point the tag `tag_name` with the integer `round(value / scale)` of its row's value in `column`. See [Integer tags](#integer-tags). |
 
 **Returns:** `int` — the number of ids assigned: one for each row whose x and y are not null. When `max_zoom` is above 0, a point outside the bounds by more than the tile buffer, or with a coordinate that is NaN or infinite, gets an id and is counted here but is not stored (see [Features in no tile](#features-in-no-tile), also for where a copy of it can remain).
 
@@ -251,6 +253,59 @@ Ids are the call's first id plus the row's index among the rows with non-null co
 
 !!! warning "The property should be categorical"
     The generator keeps one dictionary of the distinct values of `prop_col` for each call, and stores a 4-byte code per point. Memory for the property therefore grows with the number of *distinct* values, not with the number of points. That suits a name chosen from a few thousand values. A property that is different for every point (a unique label, say) costs memory in proportion to the number of points. See [Memory](#memory).
+
+#### Integer tags
+
+`int_tags` gives the points numeric properties, stored as integers in a unit you choose. For each entry `(column, tag_name, scale)`, a point gets the tag `tag_name` with the integer `round(value / scale)`, where `value` is the row's value in `column`. Halves round away from zero: 2.5 becomes 3 and -2.5 becomes -3. `scale` is one unit of the integer in the column's unit, so a column in micrometres with `scale=0.1` is stored in tenths of a micrometre.
+
+```python
+count = gen.add_parquet_points(
+    "spots.parquet",
+    "x", "y",                     # coordinate columns
+    "gene", "gene",               # prop_col -> tag key "gene"
+    "spots",                      # stored under tag key "layer_type"
+    (0.0, 0.0, 8192.0, 8192.0),
+    int_tags=[("z_um", "z", 0.1), ("score", "qv", 0.1)],
+)
+```
+
+Here a row with `z_um` 12.34 and `score` -0.4 gives a point with the tags `[('layer_type', 'spots'), ('gene', <its gene>), ('z', 123), ('qv', -4)]`: the layer, the property, then the int tags in the order of the list.
+
+- `column` is a `Float32`, `Float64`, `Int8` to `Int64` or `UInt8` to `UInt64` column. The division is done in double precision; with `scale` 1, an integer column's values are kept exactly.
+- A null, NaN or infinite value, or a result outside the range of a signed 64-bit integer, leaves that tag off that point. The point and its other tags are stored as usual.
+- In the vector tiles the tag is an integer property, encoded as an integer property of a GeoJSON feature is. In the feature table (Parquet) the `tags` map holds the integer as decimal text, such as `"123"` or `"-4"`. A point without the tag has no entry for it.
+- The call raises `ValueError` before it takes an id or writes anything, when `int_tags` is not a list of `(str, str, number)` tuples, when a column is not in the file or has another type, when a `scale` is not finite and above 0, or when a `tag_name` is empty, is `'layer_type'`, equals `prop_name` or appears twice. A refused call changes nothing: `feature_count` and `dropped_count()` stay as they were, `last_dropped_count()` is 0 as after any call that drops nothing, and a later valid call works.
+- With `int_tags=None` or an empty list, the call writes the same files as without the argument.
+
+The integers travel in the point's fragment records: a record with int tags is 4 bytes longer, plus 1 byte a tag and 8 bytes a value present. They are not put in the dictionary of `prop_col`, so how many distinct values they take costs no memory.
+
+There is no float form: a float that differs at almost every point puts a value of its own in the tile for almost every feature, which about doubles the size of a vector tile, while integers in a coarse unit repeat from point to point.
+
+A reader learns the unit of an integer tag from the layer's `tag_scales` in the dataset's descriptor, `{"z": 0.1, "qv": 0.1}` for the call above. The 2D viewer then shows `z` 123 as `z: 12.3`. See [Per-plane vector source](../reference/tilejson.md#per-plane-vector-source).
+
+#### Points per plane
+
+A z-stack's points can also be tiled plane by plane, beside the plain vector tiles that hold every plane's points together. Give each plane with points a generator of its own, and write its tiles to `vectors_planes/<plane token>/`, the token the rasters use (`z000`, `z001`, …). A plane without points gets no folder. Each feature's MVT layer name, or else its `layer_type`, must be the layer's id, as in the plain tiles.
+
+```python
+import os
+from mudm_tools._rs import StreamingTileGenerator2D
+
+bounds = (0.0, 0.0, 1024.0, 1024.0)
+for d, path in enumerate(["plane0.parquet", "plane1.parquet", "plane2.parquet"]):
+    if not os.path.exists(path):                 # this plane has no points: no folder
+        continue
+    gen = StreamingTileGenerator2D(min_zoom=2, max_zoom=4, buffer=64 / 4096)
+    gen.add_parquet_points(
+        path, "x", "y", "gene", "gene_name", "points", bounds,
+        int_tags=[("z_um", "z", 0.1), ("score", "qv", 0.1)],
+    )
+    out = f"dataset/vectors_planes/z{d:03d}"
+    os.makedirs(out, exist_ok=True)
+    gen.generate_pbf(out, bounds, 4096, True, "points")
+```
+
+Then list the per-plane source in the descriptor: the `vectors_planes` block of `metadata.json`, or a second vector asset with `mudm:per_plane_of` in a TileJSON for muDM, as in the [TileJSON reference](../reference/tilejson.md#per-plane-vector-source), which also says what the 2D viewer does with it.
 
 ### `add_parquet_polygons`
 
@@ -568,7 +623,7 @@ A shard file is never split, so a chunk is at least one shard file. A budget bel
 
 ### Point properties
 
-`add_parquet_points` stores each point's property as a 4-byte code, and keeps one dictionary of the distinct values for the call. No per-point record is kept, so ingest memory does not grow with the number of points. It does grow with the number of distinct values: use a categorical property (a name out of a few thousand), not a value that is unique per point. See [`add_parquet_points`](#add_parquet_points).
+`add_parquet_points` stores each point's property as a 4-byte code, and keeps one dictionary of the distinct values for the call. No per-point record is kept, so ingest memory does not grow with the number of points. It does grow with the number of distinct values: use a categorical property (a name out of a few thousand), not a value that is unique per point. See [`add_parquet_points`](#add_parquet_points). [Integer tags](#integer-tags) are stored with each point, not in a dictionary, so they may differ at every point: a fragment with them is counted 16 bytes larger in the estimate, plus 16 bytes a tag.
 
 ### Temp folder
 

@@ -15,6 +15,17 @@
 ///   [4 bytes] n_ring_lengths: u32
 ///   [n_ring_lengths * 4 bytes] ring_lengths: u32
 ///   [4 bytes] payload_end_magic: b"2END"
+///
+/// A fragment with int tags (a point of an `add_parquet_points` call with
+/// `int_tags`) is written as an MF2I record instead: magic b"MF2I", the same
+/// fields as above up to the ring lengths, then its int tags before the end
+/// magic:
+///   [4 bytes] n_ints: u32 (at least 1)
+///   n_ints times: [1 byte] present: u8 (0 or 1), and when 1 [8 bytes] i64
+/// The tag names are not in the record: they are kept once per ingest call
+/// (`PointRecord::int_names`, streaming2d.rs), in the order of the slots.
+/// Every other fragment is written as an MF2B record (the layout without int
+/// tags), and a reader takes either by its magic.
 
 use std::io::{self, Read, Write, BufWriter, BufReader};
 use std::fs::File;
@@ -26,11 +37,51 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use crate::feature_id::FeatureId;
 
 const MAGIC: &[u8; 4] = b"MF2B";
+/// The magic of a record with int tags (see the layout above).
+const INT_MAGIC: &[u8; 4] = b"MF2I";
 const END_MAGIC: &[u8; 4] = b"2END";
 
 /// `Fragment2D::attr` of a fragment without a point property value: every
 /// fragment that is not a point's, and a point whose value is null or missing.
 pub const NO_ATTR: u32 = u32::MAX;
+
+/// The integer tags of a point (`add_parquet_points(int_tags=...)`): one slot
+/// per tag of the call that ingested it, in the order of the call's list,
+/// `None` where the row's value was missing. Empty for every other fragment.
+/// Empty is a null pointer, so a fragment without int tags is one pointer
+/// larger than one without the field and allocates nothing more; the slots are boxed twice
+/// for that (a boxed slice alone is two words).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntTags(Option<Box<Box<[Option<i64>]>>>);
+
+impl IntTags {
+    pub fn new(slots: Vec<Option<i64>>) -> Self {
+        if slots.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(slots.into_boxed_slice())))
+        }
+    }
+
+    pub fn slots(&self) -> &[Option<i64>] {
+        self.0.as_deref().map_or(&[], |s| s)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The heap bytes of the slots: the slice header's box and the slots; 0
+    /// when empty.
+    fn heap_bytes(&self) -> usize {
+        match self.0.as_deref() {
+            None => 0,
+            Some(s) => {
+                std::mem::size_of::<Box<[Option<i64>]>>() + s.len() * std::mem::size_of::<Option<i64>>()
+            }
+        }
+    }
+}
 
 /// A single 2D tile fragment — the clipped portion of one feature in one tile.
 #[derive(Debug, Clone)]
@@ -45,24 +96,34 @@ pub struct Fragment2D {
     pub geom_type: u8,
     /// Flat x,y pairs in normalized [0,1]² space.
     pub xy: Vec<f32>,
-    /// Ring vertex counts for Polygon; empty for Point/LineString.
-    pub ring_lengths: Vec<u32>,
+    /// Ring vertex counts for Polygon; empty for Point/LineString. A boxed
+    /// slice, not a `Vec`: its 8 bytes less hold `ints`, so a fragment is no
+    /// larger in memory than one without the field.
+    pub ring_lengths: Box<[u32]>,
+    /// A point's integer tags; empty for every fragment of a call without them.
+    pub ints: IntTags,
 }
 
 impl Fragment2D {
-    /// Estimate the in-memory byte footprint of this fragment.
+    /// Estimate the in-memory byte footprint of this fragment. Without int
+    /// tags it is the sum of the fixed fields and the two vectors, so the shard and bucket
+    /// sizes of a layer without them do not change; so is the struct's size
+    /// (`ints` takes the 8 bytes `ring_lengths` gave up as a boxed slice).
+    /// With them it adds their heap bytes.
     pub fn estimate_bytes(&self) -> usize {
-        const FIXED: usize = 8 + 4 * 4 + 1 + 2 * 24; // the id + 4×u32 + 1×u8 + 2 Vec headers
-        FIXED + self.xy.len() * 4 + self.ring_lengths.len() * 4
+        // the id + 4×u32 + 1×u8 + 2 Vec headers (the fields' sum without int tags)
+        const FIXED: usize = 8 + 4 * 4 + 1 + 2 * 24;
+        FIXED + self.xy.len() * 4 + self.ring_lengths.len() * 4 + self.ints.heap_bytes()
     }
 }
 
 /// The order of fragments inside a tile, used by every 2D output so that a
 /// tile's features come out the same however the fragments were read: feature
 /// id, then geometry type, ring lengths and coordinates (length first, then
-/// IEEE total order), then the property code and the tile key. Inside one tile
-/// the tile key is the same for all, and the property code follows the
-/// feature, so the last two only make the order total over every field.
+/// IEEE total order), then the property code, the int tags and the tile key.
+/// Inside one tile the tile key is the same for all, and the property code
+/// and int tags follow the feature, so the last three only make the order
+/// total over every field.
 pub(crate) fn frag2d_cmp(a: &Fragment2D, b: &Fragment2D) -> std::cmp::Ordering {
     a.feature_id
         .cmp(&b.feature_id)
@@ -79,6 +140,7 @@ pub(crate) fn frag2d_cmp(a: &Fragment2D, b: &Fragment2D) -> std::cmp::Ordering {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .then_with(|| a.attr.cmp(&b.attr))
+        .then_with(|| a.ints.cmp(&b.ints))
         .then_with(|| (a.tile_z, a.tile_x, a.tile_y).cmp(&(b.tile_z, b.tile_x, b.tile_y)))
 }
 
@@ -107,8 +169,9 @@ impl Fragment2DWriter {
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "Writer already flushed"))?;
 
         let n_verts = (frag.xy.len() / 2) as u32;
+        let ints = frag.ints.slots();
 
-        w.write_all(MAGIC)?;
+        w.write_all(if ints.is_empty() { MAGIC } else { INT_MAGIC })?;
         w.write_u64::<LittleEndian>(frag.feature_id)?;
         w.write_u32::<LittleEndian>(frag.tile_z)?;
         w.write_u32::<LittleEndian>(frag.tile_x)?;
@@ -126,6 +189,20 @@ impl Fragment2DWriter {
         w.write_u32::<LittleEndian>(frag.ring_lengths.len() as u32)?;
         for &rl in &frag.ring_lengths {
             w.write_u32::<LittleEndian>(rl)?;
+        }
+
+        // Int tags (MF2I only)
+        if !ints.is_empty() {
+            w.write_u32::<LittleEndian>(ints.len() as u32)?;
+            for slot in ints {
+                match slot {
+                    Some(v) => {
+                        w.write_u8(1)?;
+                        w.write_i64::<LittleEndian>(*v)?;
+                    }
+                    None => w.write_u8(0)?,
+                }
+            }
         }
 
         w.write_all(END_MAGIC)?;
@@ -334,9 +411,13 @@ impl ShardReader2D {
             self.complete = true;
             return Ok(None);
         }
-        if &magic != MAGIC {
+        let with_ints = if &magic == MAGIC {
+            false
+        } else if &magic == INT_MAGIC {
+            true
+        } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad fragment2d magic"));
-        }
+        };
 
         let feature_id: FeatureId = self.reader.read_u64::<LittleEndian>()?;
         let tile_z = self.reader.read_u32::<LittleEndian>()?;
@@ -375,6 +456,34 @@ impl ShardReader2D {
         for _ in 0..n_rl {
             ring_lengths.push(self.reader.read_u32::<LittleEndian>()?);
         }
+        let ring_lengths = ring_lengths.into_boxed_slice();
+
+        // Int tags (MF2I only): a record that has the block holds at least one
+        let ints = if with_ints {
+            let n_ints = self.reader.read_u32::<LittleEndian>()? as usize;
+            if n_ints == 0 || n_ints > MAX_FRAGMENT_ITEMS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("implausible fragment2d int tag count {}", n_ints),
+                ));
+            }
+            let mut slots = Vec::with_capacity(n_ints);
+            for _ in 0..n_ints {
+                slots.push(match self.reader.read_u8()? {
+                    0 => None,
+                    1 => Some(self.reader.read_i64::<LittleEndian>()?),
+                    flag => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("bad fragment2d int tag flag {}", flag),
+                        ))
+                    }
+                });
+            }
+            IntTags::new(slots)
+        } else {
+            IntTags::default()
+        };
 
         // End magic
         let mut end = [0u8; 4];
@@ -386,7 +495,7 @@ impl ShardReader2D {
         self.read_count += 1; // S1
         Ok(Some(Fragment2D {
             feature_id, tile_z, tile_x, tile_y, attr,
-            geom_type, xy, ring_lengths,
+            geom_type, xy, ring_lengths, ints,
         }))
     }
 }
@@ -499,7 +608,8 @@ mod tests {
             attr: NO_ATTR,
             geom_type: 3, // Polygon
             xy: vec![0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32],
-            ring_lengths: vec![4],
+            ring_lengths: vec![4].into(),
+            ints: IntTags::default(),
         };
 
         {
@@ -516,7 +626,7 @@ mod tests {
             assert_eq!(f1.feature_id, 42);
             assert_eq!(f1.tile_z, 2);
             assert_eq!(f1.xy.len(), 8);
-            assert_eq!(f1.ring_lengths, vec![4]);
+            assert_eq!(&*f1.ring_lengths, &[4]);
             assert!((f1.xy[0] - 0.0).abs() < 1e-6);
 
             let f2 = reader.read_next().unwrap().unwrap();
@@ -549,7 +659,8 @@ mod tests {
             attr: 0,
             geom_type: 1,
             xy: vec![0.5f32, 0.5f32],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
         let frag_b = Fragment2D {
             feature_id: 2,
@@ -557,7 +668,8 @@ mod tests {
             attr: NO_ATTR,
             geom_type: 2,
             xy: vec![0.0f32, 0.0f32, 1.0f32, 1.0f32],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
 
         {
@@ -595,7 +707,8 @@ mod tests {
             attr: 2,
             geom_type: 1,
             xy: vec![0.3f32, 0.7f32],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
 
         {
@@ -626,7 +739,8 @@ mod tests {
                 attr: if i % 2 == 0 { i as u32 } else { NO_ATTR },
                 geom_type: 1,
                 xy: vec![0.125 * i as f32, 0.5],
-                ring_lengths: vec![],
+                ring_lengths: vec![].into(),
+                ints: IntTags::default(),
             })
             .collect();
         {
@@ -662,7 +776,8 @@ mod tests {
             attr: NO_ATTR,
             geom_type: 1,
             xy: vec![0.5, 0.5],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
         let (a, b, c) = (mk(4_294_967_295), mk(4_294_967_296), mk(4_294_967_297));
         assert_eq!(frag2d_cmp(&a, &b), Ordering::Less);
@@ -707,7 +822,7 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::InvalidData);
                 assert_eq!(e.to_string(), "Bad fragment2d magic");
             }
-            Ok(got) => panic!("a record of the old layout was read: {:?}", got),
+            Ok(got) => panic!("a record of another layout was read: {:?}", got),
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -726,7 +841,8 @@ mod tests {
             attr: 7,
             geom_type: 1,
             xy: vec![0.25f32, 0.75f32],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
         let without = Fragment2D {
             feature_id: 4,
@@ -734,7 +850,8 @@ mod tests {
             attr: NO_ATTR,
             geom_type: 3,
             xy: vec![0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32],
-            ring_lengths: vec![4],
+            ring_lengths: vec![4].into(),
+            ints: IntTags::default(),
         };
 
         {
@@ -774,7 +891,8 @@ mod tests {
             attr: 0,
             geom_type: 1,
             xy: vec![0.5f32, 0.5f32],
-            ring_lengths: vec![],
+            ring_lengths: vec![].into(),
+            ints: IntTags::default(),
         };
         let polygon = Fragment2D {
             feature_id: 2,
@@ -782,7 +900,8 @@ mod tests {
             attr: NO_ATTR,
             geom_type: 3,
             xy: vec![0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32],
-            ring_lengths: vec![4],
+            ring_lengths: vec![4].into(),
+            ints: IntTags::default(),
         };
         // fixed part: the u64 id (8), four u32 (16), a u8 (1), two Vec headers (48)
         assert_eq!(point.estimate_bytes(), 81);
@@ -811,7 +930,8 @@ mod tests {
             attr,
             geom_type: gt,
             xy,
-            ring_lengths: rl,
+            ring_lengths: rl.into(),
+            ints: IntTags::default(),
         };
 
         // (1) leads with feature_id: every later field points the other way here
@@ -876,6 +996,223 @@ mod tests {
         }
     }
 
+    fn decompressed(path: &Path) -> Vec<u8> {
+        zstd::stream::decode_all(File::open(path).unwrap()).unwrap()
+    }
+
+    fn point(fid: FeatureId, attr: u32, ints: Vec<Option<i64>>) -> Fragment2D {
+        Fragment2D {
+            feature_id: fid,
+            tile_z: 2, tile_x: 1, tile_y: 3,
+            attr,
+            geom_type: 1,
+            xy: vec![0.25f32, 0.75f32],
+            ring_lengths: vec![].into(),
+            ints: IntTags::new(ints),
+        }
+    }
+
+    /// The bytes of a point record of the layout without int tags (MF2B), as
+    /// the writer writes them, up to its end magic.
+    fn mf2b_point_bytes(fid: u64, attr: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"MF2B");
+        b.write_u64::<LittleEndian>(fid).unwrap();
+        for v in [2u32, 1, 3, attr] {
+            b.write_u32::<LittleEndian>(v).unwrap(); // z, x, y, attr
+        }
+        b.write_u8(1).unwrap(); // a point
+        b.write_u32::<LittleEndian>(1).unwrap(); // one vertex
+        b.write_f32::<LittleEndian>(0.25).unwrap();
+        b.write_f32::<LittleEndian>(0.75).unwrap();
+        b.write_u32::<LittleEndian>(0).unwrap(); // no rings
+        b
+    }
+
+    fn trailer(count: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        crate::fragment::write_shard_trailer(&mut b, count).unwrap();
+        b
+    }
+
+    #[test]
+    fn a_record_without_int_tags_keeps_the_layout_it_had() {
+        let dir = std::env::temp_dir().join(format!("test_frag2d_no_ints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // the writer writes the MF2B bytes, exactly
+        let path = dir.join("shard_new.mf2d");
+        {
+            let mut w = Fragment2DWriter::new(&path).unwrap();
+            w.write(&point(42, 7, vec![])).unwrap();
+            w.flush().unwrap();
+        }
+        let mut want = mf2b_point_bytes(42, 7);
+        want.extend_from_slice(b"2END");
+        want.extend_from_slice(&trailer(1));
+        assert_eq!(decompressed(&path), want);
+
+        // and a record of the MF2B layout reads back without int tags
+        let old = dir.join("shard_old.mf2d");
+        {
+            let mut w = zstd::stream::write::Encoder::new(File::create(&old).unwrap(), 3).unwrap();
+            w.write_all(&mf2b_point_bytes(9, NO_ATTR)).unwrap();
+            w.write_all(b"2END").unwrap();
+            crate::fragment::write_shard_trailer(&mut w, 1).unwrap();
+            w.finish().unwrap();
+        }
+        let got = Fragment2DReader::new(&old).unwrap().read_next().unwrap().unwrap();
+        assert_eq!((got.feature_id, got.attr, got.xy.clone()), (9, NO_ATTR, vec![0.25, 0.75]));
+        assert!(got.ints.is_empty() && got.ints.slots().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn int_tags_round_trip_beside_records_without_them() {
+        let dir = std::env::temp_dir().join(format!("test_frag2d_ints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard_ints.mf2d");
+
+        let frags = [
+            point(1, 0, vec![Some(123), None, Some(-4)]),
+            Fragment2D {
+                feature_id: 2,
+                tile_z: 1, tile_x: 0, tile_y: 1,
+                attr: NO_ATTR,
+                geom_type: 3,
+                xy: vec![0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+                ring_lengths: vec![4].into(),
+                ints: IntTags::default(),
+            },
+            point(3, NO_ATTR, vec![Some(i64::MIN), Some(i64::MAX)]),
+            point(4, 2, vec![None]),
+            point(5, 2, vec![]),
+        ];
+        {
+            let mut w = Fragment2DWriter::new(&path).unwrap();
+            for f in &frags {
+                w.write(f).unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let mut reader = Fragment2DReader::new(&path).unwrap();
+        for want in &frags {
+            let got = reader.read_next().unwrap().unwrap();
+            assert_eq!(
+                (got.feature_id, got.tile_z, got.tile_x, got.tile_y, got.attr, got.geom_type),
+                (want.feature_id, want.tile_z, want.tile_x, want.tile_y, want.attr, want.geom_type)
+            );
+            assert_eq!((&got.xy, &got.ring_lengths), (&want.xy, &want.ring_lengths));
+            assert_eq!(got.ints.slots(), want.ints.slots());
+            assert_eq!(got.estimate_bytes(), want.estimate_bytes());
+        }
+        assert!(reader.read_next().unwrap().is_none());
+
+        // a record with int tags: magic MF2I, the fields of MF2B, then the
+        // count, a flag per tag and the integers present, then the end magic
+        let raw = decompressed(&path);
+        let mut want = b"MF2I".to_vec();
+        want.extend_from_slice(&mf2b_point_bytes(1, 0)[4..]);
+        want.write_u32::<LittleEndian>(3).unwrap();
+        want.write_u8(1).unwrap();
+        want.write_i64::<LittleEndian>(123).unwrap();
+        want.write_u8(0).unwrap();
+        want.write_u8(1).unwrap();
+        want.write_i64::<LittleEndian>(-4).unwrap();
+        want.extend_from_slice(b"2END");
+        assert_eq!(&raw[..want.len()], &want[..]);
+        assert_eq!(want.len(), 49 + 4 + 3 + 2 * 8);
+        // the polygon after it has the layout without int tags
+        assert_eq!(&raw[want.len()..want.len() + 4], b"MF2B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_int_block_is_refused() {
+        let dir = std::env::temp_dir().join(format!("test_frag2d_bad_ints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // (count, flag): a flag other than 0 or 1, and a block without tags
+        for (i, (count, flag, msg)) in [
+            (1u32, Some(2u8), "bad fragment2d int tag flag 2"),
+            (0, None, "implausible fragment2d int tag count 0"),
+        ].into_iter().enumerate() {
+            let path = dir.join(format!("shard_{}.mf2d", i));
+            {
+                let mut w = zstd::stream::write::Encoder::new(File::create(&path).unwrap(), 3).unwrap();
+                w.write_all(b"MF2I").unwrap();
+                w.write_all(&mf2b_point_bytes(1, 0)[4..]).unwrap();
+                w.write_u32::<LittleEndian>(count).unwrap();
+                if let Some(f) = flag {
+                    w.write_u8(f).unwrap();
+                    w.write_i64::<LittleEndian>(5).unwrap();
+                }
+                w.write_all(b"2END").unwrap();
+                crate::fragment::write_shard_trailer(&mut w, 1).unwrap();
+                w.finish().unwrap();
+            }
+            match Fragment2DReader::new(&path).unwrap().read_next() {
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(e.to_string(), msg);
+                }
+                Ok(got) => panic!("a corrupt int block was read: {:?}", got),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_estimate_counts_int_tags_and_an_empty_set_is_a_null_pointer() {
+        // without int tags: what it was (`writer_adds_up_the_estimate_of_what_it_writes`)
+        assert_eq!(point(1, 0, vec![]).estimate_bytes(), 81);
+        // with n: their slice header and n slots of 16 bytes, whatever the values
+        assert_eq!(point(1, 0, vec![Some(1), None]).estimate_bytes(), 81 + 16 + 2 * 16);
+        assert_eq!(point(1, 0, vec![None, None]).estimate_bytes(), 81 + 16 + 2 * 16);
+        assert_eq!(std::mem::size_of::<IntTags>(), std::mem::size_of::<usize>());
+        assert!(IntTags::new(vec![]).is_empty());
+        assert_eq!(IntTags::new(vec![None]).slots(), &[None]);
+    }
+
+    #[test]
+    fn a_fragment_is_no_larger_in_memory_than_without_int_tags() {
+        // The fields of a fragment without int tags, in their types.
+        #[allow(dead_code)]
+        struct WithoutIntTags {
+            feature_id: FeatureId,
+            tile_z: u32,
+            tile_x: u32,
+            tile_y: u32,
+            attr: u32,
+            geom_type: u8,
+            xy: Vec<f32>,
+            ring_lengths: Vec<u32>,
+        }
+        assert!(
+            std::mem::size_of::<Fragment2D>() <= std::mem::size_of::<WithoutIntTags>(),
+            "{} > {}", std::mem::size_of::<Fragment2D>(), std::mem::size_of::<WithoutIntTags>()
+        );
+    }
+
+    #[test]
+    fn frag2d_cmp_orders_by_int_tags_before_the_tile_key() {
+        use std::cmp::Ordering;
+        let (none, a, b) = (point(1, 0, vec![]), point(1, 0, vec![Some(1)]), point(1, 0, vec![Some(2)]));
+        assert_eq!(frag2d_cmp(&none, &a), Ordering::Less);
+        assert_eq!(frag2d_cmp(&a, &b), Ordering::Less);
+        let mut b0 = b.clone();
+        b0.tile_x = 0;
+        assert_eq!(frag2d_cmp(&a, &b0), Ordering::Less); // the tags decide, not the tile
+        assert_eq!(frag2d_cmp(&b, &b.clone()), Ordering::Equal);
+    }
+
     /// Line fragments of 1 to 6 vertices, so their estimates differ.
     fn varied_fragments(n: u32) -> Vec<Fragment2D> {
         (0..n)
@@ -887,7 +1224,8 @@ mod tests {
                     attr: if i % 2 == 0 { i } else { NO_ATTR },
                     geom_type: 2,
                     xy: (0..2 * n_verts).map(|k| (i * 16 + k as u32) as f32 / 4096.0).collect(),
-                    ring_lengths: vec![],
+                    ring_lengths: vec![].into(),
+                    ints: IntTags::default(),
                 }
             })
             .collect()

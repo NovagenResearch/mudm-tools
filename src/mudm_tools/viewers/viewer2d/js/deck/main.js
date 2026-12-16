@@ -32,6 +32,9 @@ import { compactNumeric, numericOf, tileBytes } from './numericProps.mjs';
 import { facetLongMap, facetStoreNames, facetWideMap, facetPrefetchAll, withFacets } from './facets.js';
 import { STORE_TILE, loadStoreTile, storeShade, tileImage, storeValueAt } from './zarrTiles.js';
 import { hasWebGL2, noWebGL2Note } from './webgl.mjs';
+import {
+    cardGoes, fromOtherSource, planeLayers, planePath, planeTilesWanted, readPlanes, scaledProps, zoomRange,
+} from './planes.mjs';
 
 const D = globalThis.deck;
 const BASE_URL = '';
@@ -202,6 +205,12 @@ function _rasterUrl(id, m, ci, z) {
 function _vectorUrl(id, m) {
     const p = (m && m.vectors && m.vectors.path) || 'vectors/{z}/{x}/{y}.pbf';
     return `${BASE_URL}/tiles2d/${id}/` + (p.indexOf('{d}') >= 0 ? p.replace('{d}', _sliceTok()) : p);
+}
+// The per-plane source at the slider's plane (planes.mjs).
+function _planesUrl(id, path) { return `${BASE_URL}/tiles2d/${id}/` + planePath(path, _sliceTok()); }
+// The real layers of both vector sources: the page's zoom limits count them all.
+function _zoomLayers(m) {
+    return _realLayers(m).concat(frame && frame.planes ? frame.planes.layers : []);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -417,8 +426,11 @@ function _rasterLayers() {
 // buffers, about twice its data again.
 const VECTOR_CACHE_BYTES = 128 * 1024 * 1024;
 const UNKNOWN_LAYER = { id: '', type: 'polygon', min_zoom: 0, rgb: S.DEFAULT_RGB, name: '' };
-function _defOf(properties) {
-    return frame.byId[properties.layerName] || frame.byId[properties.layer_type] || UNKNOWN_LAYER;
+// A feature's layer definition. `source` is 'plain' (the default) or 'plane': a layer read from the per-plane
+// source has the plain layer's definition with the per-plane layer's zoom range.
+function _defOf(properties, source) {
+    const byId = source === 'plane' ? frame.planeById : frame.byId;
+    return byId[properties.layerName] || byId[properties.layer_type] || UNKNOWN_LAYER;
 }
 // A picked feature's properties as the hover panel shows them: the tile's own, without the parser's layer tag.
 function _pickedProps(info) {
@@ -450,35 +462,76 @@ function _setHoverLine(next) {
     lineVersion++;
     render();
 }
-function _onHover(info) {
+// The property card: the feature's properties with the facet values, and the tags its layer scales shown scaled.
+function _cardProps(props, def) {
+    return scaledProps(withFacets(props, _facetSelection()), def.tag_scales);
+}
+// The layer ids of the hover card and of the pinned card on show (null: none), for _dropPlaneCards.
+let _hoverCardLayer = null, _pinCardLayer = null;
+function _onHover(info, source) {
     const props = _pickedProps(info);
     if (!props) {
+        _hoverCardLayer = null;
         InfoPanel.clear();
         _setHoverLine(null);
         return;
     }
-    const def = _defOf(info.object.properties);
-    InfoPanel.show(withFacets(props, _facetSelection()), def);
+    const def = _defOf(info.object.properties, source);
+    _hoverCardLayer = def.id;
+    InfoPanel.show(_cardProps(props, def), def);
     // Every part of a line feature lights up together: the tiler splits a line into parts that share a feature_id.
     _setHoverLine(def.type === 'line' && props.feature_id != null ? { layer: def.id, featureId: props.feature_id } : null);
     hoverListeners.forEach((cb) => cb({ layer: { properties: props } }));
 }
-function _onClick(info) {
+function _onClick(info, source) {
     const props = _pickedProps(info);
-    if (props) InfoPanel.pin(withFacets(props, _facetSelection()), _defOf(info.object.properties));
+    if (!props) return;
+    const def = _defOf(info.object.properties, source);
+    _pinCardLayer = def.id;
+    InfoPanel.pin(_cardProps(props, def), def);
+}
+// A hover card or a pinned card of a feature of a layer that is on This plane, before or after a change of mode
+// or plane, is removed: the feature is no longer drawn, or is drawn from another plane. Cards of the plain
+// source's features that stay drawn are kept. `before` and `after` are Sets of the layer ids on This plane.
+function _dropPlaneCards(before, after) {
+    if (cardGoes(_hoverCardLayer, before, after)) {
+        _hoverCardLayer = null;
+        InfoPanel.clear();
+        _setHoverLine(null);
+    }
+    // The panel keeps a pin until it is clicked; its own "Click to unpin" line says whether one is on show.
+    const info = document.getElementById('info-content');
+    const pinned = !!info && info.textContent.includes('Click to unpin');
+    if (!pinned) _pinCardLayer = null;
+    else if (cardGoes(_pinCardLayer, before, after)) {
+        _pinCardLayer = null;
+        InfoPanel.unpin();
+        _setHoverLine(null);
+    }
 }
 // The hovered polygon is tinted in its layer colour, in every tile it lies in. Points and lines are not.
-function _highlightColor(info) {
+function _highlightColor(info, source) {
     const src = info && info.object && info.object.properties;
-    const def = src ? _defOf(src) : null;
+    const def = src ? _defOf(src, source) : null;
     if (!def || def.type !== 'polygon') return [0, 0, 0, 0];
     return [def.rgb[0], def.rgb[1], def.rgb[2], 115];
 }
+// The pointer handlers of each source's layer, made once so that a redraw hands deck.gl the same functions.
+const _PICK = {};
+for (const source of ['plain', 'plane']) {
+    _PICK[source] = {
+        onHover: (info) => _onHover(info, source), onClick: (info) => _onClick(info, source),
+        highlightColor: (info) => _highlightColor(info, source),
+        renderSubLayers: (p) => _vectorSubLayer(p, source),
+    };
+}
 
-function _vectorSubLayer(p) {
+// `source`: 'plain' or 'plane'. A feature of a layer the other source draws is left out (planes.mjs).
+function _vectorSubLayer(p, source) {
     // A tile that is not there (a sparse pyramid) is an empty layer: deck.gl wants a layer for every tile.
     if (!p.data) return new D.GeoJsonLayer({ id: p.id, data: [] });
     const z = p.tile.index.z, b = p.tile.bbox;
+    const thisPlane = frame.planes ? frame.planes.thisPlane : null;
     return new TileFeaturesLayer(Object.assign({}, p, {
         // The tile's features are in tile coordinates (0..1): place them on the tile's own box.
         modelMatrix: [b.right - b.left, 0, 0, 0, 0, b.bottom - b.top, 0, 0, 0, 0, 1, 0, b.left, b.top, 0, 1],
@@ -486,10 +539,13 @@ function _vectorSubLayer(p) {
         stroked: true, filled: true, pointType: 'circle',
         lineWidthUnits: 'pixels', pointRadiusUnits: 'pixels',
         getPointRadius: 1, pointRadiusScale: env.pointRadius,   // the slider moves one number, not every point
-        getFillColor: (f) => S.fillColor(f.properties, _defOf(f.properties), z, env),
-        getLineColor: (f) => S.lineColor(f.properties, _defOf(f.properties), z, env),
-        getLineWidth: (f) => S.lineWidth(f.properties, _defOf(f.properties), env),
-        getFilterValue: (f) => S.shown(f.properties, _defOf(f.properties), z, env),
+        getFillColor: (f) => S.fillColor(f.properties, _defOf(f.properties, source), z, env),
+        getLineColor: (f) => S.lineColor(f.properties, _defOf(f.properties, source), z, env),
+        getLineWidth: (f) => S.lineWidth(f.properties, _defOf(f.properties, source), env),
+        getFilterValue: (f) => {
+            const def = _defOf(f.properties, source);
+            return fromOtherSource(def.id, source, thisPlane) ? 0 : S.shown(f.properties, def, z, env);
+        },
         filterRange: [0.5, 1.5],
         parameters: FLAT,
         updateTriggers: {
@@ -501,13 +557,23 @@ function _vectorSubLayer(p) {
     }));
 }
 
-const _vectorTiles = new Set();   // the loaded vector tiles (the legacy inline expression layout reads them)
-function _vectorLayer() {
-    const v = frame && frame.vector;
+// The loaded tiles of the plain source (the legacy inline expression layout reads them; its layer is a plain one).
+const _vectorTiles = new Set();
+const _NOOP = () => {};
+// The per-plane source is read and drawn only while a layer is on This plane and on show (ticked, and not
+// hidden by the page's own rule for a very dense layer).
+function _planesShown() { return !!(frame && frame.planes && planeTilesWanted(frame.planes.thisPlane, hiddenLayers)); }
+// The vector layer of a source: 'plain' (`vectors`) or 'plane' (`vectors_planes` at the slider's plane, while
+// a layer is on This plane; a plane is a layer of its own, so the plane left goes with its tiles). Both count
+// their tiles in the loading indicator and share the vector tile memory.
+function _vectorLayer(source) {
+    const plane = source === 'plane';
+    const v = !frame ? null : (plane ? (_planesShown() ? frame.planes : null) : frame.vector);
     if (!v) return null;
-    const src = _vectorUrl(frame.id, metadata);
+    const src = plane ? _planesUrl(frame.id, v.path) : _vectorUrl(frame.id, metadata);
+    const pick = _PICK[plane ? 'plane' : 'plain'];
     return new D.MVTLayer({
-        id: `vector-${frame.id}`,
+        id: plane ? `planes-${frame.id}-${_sliceTok()}` : `vector-${frame.id}`,
         // The address is only a name here (a new slice is a new name, so the tiles are loaded again): the
         // tiles are fetched by `fetch` below, from a template or an archive.
         data: src + '#{z}/{x}/{y}',
@@ -519,14 +585,14 @@ function _vectorLayer() {
         loadOptions: { mvt: { workerUrl: MVT_WORKER } },
         fetch: (url, ctx) => _counted(_vectorTile(src, ctx)),
         refinementStrategy: 'no-overlap',
-        maxCacheByteSize: VECTOR_CACHE_BYTES,   // tiles out of view are dropped past this
+        maxCacheByteSize: VECTOR_CACHE_BYTES / (_planesShown() ? 2 : 1),   // tiles out of view are dropped past this
         extensions: [FILTER],
-        pickable: true, autoHighlight: true, uniqueIdProperty: 'cell_id', highlightColor: _highlightColor,
-        onHover: _onHover, onClick: _onClick,
-        onTileLoad: (tile) => { _vectorTiles.add(tile); },
-        onTileUnload: (tile) => { _vectorTiles.delete(tile); },
+        pickable: true, autoHighlight: true, uniqueIdProperty: 'cell_id', highlightColor: pick.highlightColor,
+        onHover: pick.onHover, onClick: pick.onClick,
+        onTileLoad: plane ? _NOOP : (tile) => { _vectorTiles.add(tile); },
+        onTileUnload: plane ? _NOOP : (tile) => { _vectorTiles.delete(tile); },
         onTileError: (e) => { console.warn('A vector tile could not be read:', e); },
-        renderSubLayers: _vectorSubLayer,
+        renderSubLayers: pick.renderSubLayers,
         updateTriggers: { renderSubLayers: [filterVersion, colorVersion, lineVersion, env.pointRadius] },
     });
 }
@@ -544,8 +610,10 @@ function _renderNow() {
     _renderAsked = false;
     if (!deckgl) return;
     const layers = _rasterLayers();
-    const vector = frame ? _vectorLayer() : null;
-    if (vector) layers.push(vector);
+    for (const source of ['plain', 'plane']) {
+        const vector = frame ? _vectorLayer(source) : null;
+        if (vector) layers.push(vector);
+    }
     deckgl.setProps({ layers });
 }
 // `what`: 'filter' (which features are drawn), 'color', or 'all'.
@@ -597,7 +665,7 @@ function _initStackView(m) {
     if (!m.depth || !_usesChannels(m)) return;
     const nat = Math.max(0, Math.round(view.minZoom));
     let dmax = _rasterOf(m).max_zoom || 0;
-    const real = _realLayers(m);
+    const real = _zoomLayers(m);
     if (real.length) real.forEach((l) => { dmax = Math.max(dmax, l.max_zoom || 0); });
     else dmax += OVERZOOM;
     if (!dmax) dmax = nat;
@@ -610,7 +678,7 @@ function _initStackView(m) {
 function _updateZoomUI() {
     if (!metadata) return;
     const z = Math.round(view.zoom);
-    const zmax = dataMaxZoom(_carrier ? _rasterOf(metadata).max_zoom : null, _realLayers(metadata));
+    const zmax = dataMaxZoom(_carrier ? _rasterOf(metadata).max_zoom : null, _zoomLayers(metadata));
     const readout = document.getElementById('zoom-readout');
     if (readout) readout.textContent = `Zoom ${z} / ${zmax}`;
     document.querySelectorAll('.layer-badge').forEach((b) => {
@@ -711,6 +779,7 @@ function _initChannels(m, id, stores) {
         slider.addEventListener('input', () => {
             if (id !== currentDatasetId) return;
             _curZ = +slider.value; window.__curZ = _curZ; label.textContent = slider.value;
+            if (frame && frame.planes) _dropPlaneCards(frame.planes.thisPlane, frame.planes.thisPlane);
             _stepSlice();
         });
     }
@@ -881,6 +950,43 @@ function _setCarrier(kind) {
     LayerPanel.markCarrier(kind);
     render();
     _buildRaster(frame.id);
+}
+
+// Under the row of each layer with a per-plane form: `All planes` (the plain source) or `This plane` (the
+// per-plane source at the slider's plane). Every dataset load starts on All planes. A click on the panel of an
+// earlier load does nothing.
+function _planeSwitches(load) {
+    if (!frame.planes) return;
+    const rows = Array.from(document.getElementById('layer-toggles').querySelectorAll('.layer-toggle'));
+    for (const layer of frame.planes.layers) {
+        const row = rows.find((r) => r.dataset.layer === layer.id);
+        if (!row) continue;
+        const box = _el('div', 'plane-switch');
+        box.dataset.layer = layer.id;
+        box.setAttribute('role', 'group');
+        box.setAttribute('aria-label', 'Planes of ' + layer.id);
+        for (const [mode, text] of [['all', 'All planes'], ['plane', 'This plane']]) {
+            const button = _el('button', '', box);
+            button.type = 'button';
+            button.dataset.mode = mode;
+            button.textContent = text;
+            button.setAttribute('aria-pressed', String(mode === 'all'));
+            button.addEventListener('click', () => { if (load === datasetLoad) _setPlaneMode(layer.id, mode); });
+        }
+        row.after(box);
+    }
+}
+function _setPlaneMode(id, mode) {
+    const p = frame && frame.planes;
+    if (!p || (mode === 'plane') === p.thisPlane.has(id)) return;
+    const before = new Set(p.thisPlane);
+    if (mode === 'plane') p.thisPlane.add(id); else p.thisPlane.delete(id);
+    _dropPlaneCards(before, p.thisPlane);
+    Array.from(document.querySelectorAll('#layer-toggles .plane-switch')).forEach((box) => {
+        if (box.dataset.layer !== id) return;
+        Array.from(box.querySelectorAll('button')).forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.mode === mode)); });
+    });
+    restyle('filter');   // which source draws the layer; the per-plane layer comes or goes with the redraw
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1143,9 +1249,13 @@ async function loadDataset(datasetId) {
     for (const layerDef of layers) {
         if (startsHidden(layerDef, { image_size_px: [imgW, imgH], max_zoom: rasterMaxZoom })) hiddenLayers.add(layerDef.id);
     }
+    // A z-stack's per-plane source and the layers' tag scales; what cannot be used is said once and left out.
+    const { planes, tagScales } = readPlanes(metadata, (text) => { console.warn(`Dataset ${datasetId}: ${text}`); });
     const byId = {};
     for (const layerDef of layers) {
-        byId[layerDef.id] = Object.assign({}, layerDef, { rgb: S.rgb(layerDef.color) || S.DEFAULT_RGB });
+        byId[layerDef.id] = Object.assign({}, layerDef, {
+            rgb: S.rgb(layerDef.color) || S.DEFAULT_RGB, tag_scales: tagScales[layerDef.id] || null,
+        });
     }
     const k = 2 ** rasterMaxZoom;
     const imgBox = imageBox([imgW, imgH], rasterMaxZoom);
@@ -1157,13 +1267,22 @@ async function loadDataset(datasetId) {
     const realLayers = _realLayers(metadata);
     const rasterOnly = realLayers.length === 0;
     const vectorMaxZoom = rasterOnly ? rasterMaxZoom : Math.max(...realLayers.map((l) => l.max_zoom));
-    const mapMaxZoom = rasterOnly ? rasterMaxZoom + OVERZOOM : Math.max(rasterMaxZoom, vectorMaxZoom);
+    // The layers with a per-plane form: one definition per layer id, with the per-plane layer's zoom range.
+    const planeDefs = planeLayers(planes, realLayers);
+    const planeById = {};
+    for (const l of planeDefs) planeById[l.id] = Object.assign({}, byId[l.id], { min_zoom: l.min_zoom || 0, max_zoom: l.max_zoom });
+    const planeZoom = zoomRange(planeDefs);
+    const mapMaxZoom = rasterOnly ? rasterMaxZoom + OVERZOOM
+        : Math.max(rasterMaxZoom, vectorMaxZoom, planeZoom ? planeZoom.maxZoom : 0);
     frame = {
         id: datasetId, load,   // the dataset drawn and its load: a failed switch goes back to them
-        byId, rasterMaxZoom, vectorMaxZoom, mapMaxZoom,
+        byId, planeById, rasterMaxZoom, vectorMaxZoom, mapMaxZoom,
         // No vector tile is asked for below the earliest layer's first zoom: the heavy low-zoom tiles of a huge
         // dataset stay unread, and the image is the overview there.
         vector: rasterOnly ? null : { minZoom: Math.min(...layers.map((l) => l.min_zoom || 0)), maxZoom: vectorMaxZoom, extent: imgBox },
+        // The per-plane source, in its own zoom range; `thisPlane` holds the layers on This plane (none at first).
+        planes: planeZoom ? { path: planes.path, layers: planeDefs, minZoom: planeZoom.minZoom, maxZoom: planeZoom.maxZoom,
+                              extent: imgBox, thisPlane: new Set() } : null,
     };
 
     _firstView(dataBox, mapMaxZoom);
@@ -1180,6 +1299,7 @@ async function loadDataset(datasetId) {
     LayerPanel.carrierSwitch(metadata.raster_carriers, _carrier, (kind) => {
         if (load === datasetLoad) _setCarrier(kind);
     });
+    _planeSwitches(load);
     _initStackView(metadata);
     _buildRaster(datasetId);   // at once for tiles; a store is opened first, and the rest does not wait for it
     _setupExpression(datasetId);
@@ -1217,6 +1337,11 @@ function initMap() {
         get env() { return env; },
         get channels() { return _chans; },
         get slice() { return { shown: _shownZ, target: _curZ }; },
+        // the layers with a per-plane form and those on This plane, or null without a per-plane source
+        get planes() {
+            const p = frame && frame.planes;
+            return p ? { layers: p.layers.map((l) => l.id), thisPlane: Array.from(p.thisPlane), minZoom: p.minZoom, maxZoom: p.maxZoom } : null;
+        },
         setView(next) { _setView(Object.assign({}, view, next)); },
     };
 }

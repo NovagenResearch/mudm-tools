@@ -248,6 +248,8 @@ In a browser without WebGL2 the 2D viewer draws no map: it says so and links to 
     takes its image size, native maximum zoom and tile size from its default
     raster asset, and its Z/channel control is replaced on every dataset switch.
     A descriptor without `bounds` spans its raster (image size × `um_per_px`).
+    A z-stack may add a per-plane vector source; see
+    [Per-plane vector source](tilejson.md#per-plane-vector-source).
 
 !!! note "Offline use"
     The 3D viewer is self-contained: three.js, the Draco decoder, the meshopt

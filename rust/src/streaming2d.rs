@@ -29,7 +29,7 @@ use ahash::AHashMap;
 use crate::types2d::BBox2D;
 use crate::clip2d::{self, ClipFeature2D};
 use crate::feature_id::{checked_next_fid, FeatureId, MAX_FEATURE_ID};
-use crate::fragment2d::{frag2d_cmp, Fragment2D, Fragment2DWriter, Fragment2DReader, RotatingFragment2DWriter, NO_ATTR};
+use crate::fragment2d::{frag2d_cmp, Fragment2D, Fragment2DWriter, Fragment2DReader, IntTags, RotatingFragment2DWriter, NO_ATTR};
 use crate::simplify2d;
 use crate::streaming::{TagValue, extract_tags};
 use crate::encoder_mvt;
@@ -166,6 +166,7 @@ struct ParquetRow2D {
     indices: Vec<u8>,      // raw LE uint32 bytes (line segment indices)
     ring_lengths: Vec<u32>, // ring vertex counts for polygons
     attr: u32,              // the fragment's point property code (NO_ATTR: none)
+    ints: IntTags,          // the fragment's point int tags (empty: none)
 }
 
 // ---------------------------------------------------------------------------
@@ -174,28 +175,37 @@ struct ParquetRow2D {
 
 /// The tags of the points one `add_parquet_points` call ingested, kept once
 /// per call instead of once per point: the ids the call assigned
-/// (`fid_start..fid_end`, end exclusive), the layer name, the property name and
-/// the property's values in order of first appearance. A point's fragment
-/// carries its value as an index into `dict` (`Fragment2D::attr`).
+/// (`fid_start..fid_end`, end exclusive), the layer name, the property name,
+/// the property's values in order of first appearance and the names of the
+/// call's int tags. A point's fragment carries its value as an index into
+/// `dict` (`Fragment2D::attr`) and its int tags as one slot per name, in the
+/// order of `int_names` (`Fragment2D::ints`).
 struct PointRecord {
     fid_start: FeatureId,
     fid_end: FeatureId,
     layer_type: String,
     prop_name: String,
     dict: Vec<String>,
+    int_names: Vec<String>,
 }
 
-/// The tags of feature `fid`, whose fragment carries `attr`: the registry's
-/// entry when there is one, else `("layer_type", <layer>)` and, unless `attr`
-/// is `NO_ATTR`, `(<property name>, <value>)` from the point record whose id
-/// range holds `fid`, else none. `records` are in ascending id order. The zoom
-/// gate on tags (`tag_min_zoom`) is left to the caller. A registry entry is
-/// lent, not copied; only a point's two pairs are built.
+/// The key a point's layer is stored under.
+const LAYER_TAG_KEY: &str = "layer_type";
+
+/// The tags of feature `fid`, whose fragment carries `attr` and `ints`: the
+/// registry's entry when there is one, else `("layer_type", <layer>)`, unless
+/// `attr` is `NO_ATTR` `(<property name>, <value>)`, and an integer
+/// `(<int tag name>, <value>)` for each int tag slot that holds one, from the
+/// point record whose id range holds `fid`, else none. `records` are in
+/// ascending id order. The zoom gate on tags (`tag_min_zoom`) is left to the
+/// caller. A registry entry is lent, not copied; only a point's pairs are
+/// built.
 fn resolve_tags<'a>(
     registry: &'a HashMap<FeatureId, Vec<(String, TagValue)>>,
     records: &[PointRecord],
     fid: FeatureId,
     attr: u32,
+    ints: &[Option<i64>],
 ) -> Cow<'a, [(String, TagValue)]> {
     if let Some(tags) = registry.get(&fid) {
         return Cow::Borrowed(tags.as_slice());
@@ -205,18 +215,189 @@ fn resolve_tags<'a>(
     let i = records.partition_point(|r| r.fid_end <= fid);
     match records.get(i) {
         Some(r) if r.fid_start <= fid => {
-            let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2);
-            tags.push(("layer_type".to_string(), TagValue::Str(r.layer_type.clone())));
+            let mut tags: Vec<(String, TagValue)> = Vec::with_capacity(2 + ints.len());
+            tags.push((LAYER_TAG_KEY.to_string(), TagValue::Str(r.layer_type.clone())));
             if attr != NO_ATTR {
                 debug_assert!((attr as usize) < r.dict.len(), "point code {} outside its dictionary", attr);
                 if let Some(v) = r.dict.get(attr as usize) {
                     tags.push((r.prop_name.clone(), TagValue::Str(v.clone())));
                 }
             }
+            debug_assert!(
+                ints.is_empty() || ints.len() == r.int_names.len(),
+                "{} int tag slots for {} names", ints.len(), r.int_names.len()
+            );
+            for (name, slot) in r.int_names.iter().zip(ints) {
+                if let Some(v) = slot {
+                    tags.push((name.clone(), TagValue::Int(*v)));
+                }
+            }
             Cow::Owned(tags)
         }
         _ => Cow::Borrowed(&[]),
     }
+}
+
+/// One entry of `add_parquet_points(int_tags=...)`: the point gets the tag
+/// `name` with round(value / `scale`) of its row's value in `column`.
+struct IntTagSpec {
+    column: String,
+    name: String,
+    scale: f64,
+}
+
+/// The entries of `int_tags` (None or empty: none), checked: each a tuple
+/// (str, str, number) whose scale is finite and above 0 and whose tag name is
+/// not empty, not the layer's key or `prop_name`, and not another entry's.
+/// Anything else is a `ValueError` naming the entry.
+fn parse_int_tags(obj: Option<&Bound<'_, PyAny>>, prop_name: &str) -> PyResult<Vec<IntTagSpec>> {
+    use pyo3::types::{PyBool, PyString, PyTuple};
+    let refuse = |msg: String| pyo3::exceptions::PyValueError::new_err(msg);
+    let obj = match obj {
+        Some(o) if !o.is_none() => o,
+        _ => return Ok(Vec::new()),
+    };
+    let entries: Vec<Bound<'_, PyAny>> = if let Ok(list) = obj.downcast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(tuple) = obj.downcast::<PyTuple>() {
+        tuple.iter().collect()
+    } else {
+        return Err(refuse(format!(
+            "int_tags must be None or a list of (column, tag_name, scale) tuples, not {}",
+            obj.get_type().name()?
+        )));
+    };
+    let text = |item: Bound<'_, PyAny>| -> Option<String> {
+        Some(item.downcast::<PyString>().ok()?.to_str().ok()?.to_owned())
+    };
+    let mut tags: Vec<IntTagSpec> = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let tag = entry.downcast::<PyTuple>().ok().filter(|t| t.len() == 3).and_then(|t| {
+            let scale = t.get_item(2).ok()?;
+            if scale.is_instance_of::<PyBool>() {
+                return None;
+            }
+            Some(IntTagSpec {
+                column: text(t.get_item(0).ok()?)?,
+                name: text(t.get_item(1).ok()?)?,
+                scale: scale.extract().ok()?,
+            })
+        });
+        let tag = tag.ok_or_else(|| refuse(format!(
+            "int_tags[{}] must be a (column, tag_name, scale) tuple of (str, str, number), not {}",
+            i, entry.repr().map(|r| r.to_string()).unwrap_or_default()
+        )))?;
+        if !(tag.scale.is_finite() && tag.scale > 0.0) {
+            return Err(refuse(format!(
+                "int_tags[{}]: scale {} of tag {:?} must be finite and above 0", i, tag.scale, tag.name
+            )));
+        }
+        if tag.name.is_empty() {
+            return Err(refuse(format!("int_tags[{}]: the tag name is empty", i)));
+        }
+        if tag.name == LAYER_TAG_KEY {
+            return Err(refuse(format!(
+                "int_tags[{}]: tag name {:?} is the key of the layer tag", i, tag.name
+            )));
+        }
+        if tag.name == prop_name {
+            return Err(refuse(format!(
+                "int_tags[{}]: tag name {:?} is prop_name, the key of the point's property", i, tag.name
+            )));
+        }
+        if tags.iter().any(|t| t.name == tag.name) {
+            return Err(refuse(format!(
+                "int_tags[{}]: tag name {:?} appears twice in int_tags", i, tag.name
+            )));
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+/// The index in `schema` of each int tag's column, in order. A column that
+/// is not in the file, or whose type is not a float or integer one
+/// (`IntTagSource::supports`), is a `ValueError`.
+fn int_tag_columns(
+    schema: &arrow::datatypes::Schema,
+    path: &str,
+    tags: &[IntTagSpec],
+) -> PyResult<Vec<usize>> {
+    tags.iter()
+        .map(|tag| {
+            let idx = schema.index_of(&tag.column).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "{}: int tag column {:?} is not in the file", path, tag.column
+                ))
+            })?;
+            check_column_type(schema, path, "int tag", &tag.column, IntTagSource::supports)?;
+            Ok(idx)
+        })
+        .collect()
+}
+
+/// An int tag's column in one record batch, widened without loss: floats to
+/// f64, signed integers to i64, unsigned integers to u64.
+enum IntTagSource {
+    Float(arrow::array::Float64Array),
+    Signed(arrow::array::Int64Array),
+    Unsigned(arrow::array::UInt64Array),
+}
+
+impl IntTagSource {
+    /// Float32, Float64, Int8 to Int64 and UInt8 to UInt64.
+    fn supports(dt: &arrow::datatypes::DataType) -> bool {
+        use arrow::datatypes::DataType::*;
+        matches!(
+            dt,
+            Float32 | Float64 | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
+        )
+    }
+
+    fn new(arr: &arrow::array::ArrayRef, path: &str) -> PyResult<Self> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{DataType, Float64Type, Int64Type, UInt64Type};
+        let wide = match arr.data_type() {
+            DataType::Float32 | DataType::Float64 => DataType::Float64,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => DataType::Int64,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => DataType::UInt64,
+            other => unreachable!("int tag column of type {} (checked before the first batch)", other),
+        };
+        let arr = arrow::compute::cast(arr, &wide).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "{}: cannot read an int tag column: {}", path, e
+            ))
+        })?;
+        Ok(match wide {
+            DataType::Float64 => Self::Float(arr.as_primitive::<Float64Type>().clone()),
+            DataType::Int64 => Self::Signed(arr.as_primitive::<Int64Type>().clone()),
+            _ => Self::Unsigned(arr.as_primitive::<UInt64Type>().clone()),
+        })
+    }
+
+    /// The int tag of row `i`: `quantize(value, scale)`, None for a null. With
+    /// scale 1 an integer is taken exactly (a u64 above i64::MAX is None).
+    fn value(&self, i: usize, scale: f64) -> Option<i64> {
+        use arrow::array::Array;
+        match self {
+            Self::Float(a) if a.is_null(i) => None,
+            Self::Float(a) => quantize(a.value(i), scale),
+            Self::Signed(a) if a.is_null(i) => None,
+            Self::Signed(a) if scale == 1.0 => Some(a.value(i)),
+            Self::Signed(a) => quantize(a.value(i) as f64, scale),
+            Self::Unsigned(a) if a.is_null(i) => None,
+            Self::Unsigned(a) if scale == 1.0 => i64::try_from(a.value(i)).ok(),
+            Self::Unsigned(a) => quantize(a.value(i) as f64, scale),
+        }
+    }
+}
+
+/// round(value / scale), half away from zero, as an i64; None when that is
+/// NaN, infinite or outside the range of i64.
+fn quantize(value: f64, scale: f64) -> Option<i64> {
+    const TWO_TO_THE_63: f64 = 9_223_372_036_854_775_808.0;
+    let r = (value / scale).round();
+    (r >= -TWO_TO_THE_63 && r < TWO_TO_THE_63).then(|| r as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +443,7 @@ fn collect_parquet_rows_2d<F: std::borrow::Borrow<Fragment2D> + Sync>(
                         let simp_f32: Vec<f32> = simp.iter().map(|&v| v as f32).collect();
                         (simp_f32, rl)
                     } else {
-                        (frag.xy.clone(), frag.ring_lengths.clone())
+                        (frag.xy.clone(), frag.ring_lengths.to_vec())
                     }
                 } else if do_simplify && frag.geom_type == LINESTRING {
                     let eps = simplify2d::compute_tolerance(tz, max_zoom);
@@ -275,7 +456,7 @@ fn collect_parquet_rows_2d<F: std::borrow::Borrow<Fragment2D> + Sync>(
                         (frag.xy.clone(), vec![])
                     }
                 } else {
-                    (frag.xy.clone(), frag.ring_lengths.clone())
+                    (frag.xy.clone(), frag.ring_lengths.to_vec())
                 };
 
                 let work_n = work_xy_f32.len() / 2;
@@ -319,6 +500,7 @@ fn collect_parquet_rows_2d<F: std::borrow::Borrow<Fragment2D> + Sync>(
                     indices: idx_bytes,
                     ring_lengths: work_rl,
                     attr: frag.attr,
+                    ints: frag.ints.clone(),
                 });
             }
 
@@ -784,7 +966,8 @@ impl StreamingTileGenerator2D {
                 attr: NO_ATTR,
                 geom_type: cf.geom_type,
                 xy: cf.xy.iter().map(|&v| v as f32).collect(),
-                ring_lengths: cf.ring_lengths,
+                ring_lengths: cf.ring_lengths.into(),
+                ints: IntTags::default(),
             };
             writer.write(&frag)
                 .map_err(|e| record_ingest_failure(
@@ -893,7 +1076,8 @@ impl StreamingTileGenerator2D {
                         attr: NO_ATTR,
                         geom_type: clipped.geom_type,
                         xy: clipped.xy.iter().map(|&v| v as f32).collect(),
-                        ring_lengths: clipped.ring_lengths,
+                        ring_lengths: clipped.ring_lengths.into(),
+                        ints: IntTags::default(),
                     };
                     wrote = true;
                     writer.write(&frag)
@@ -918,8 +1102,9 @@ impl StreamingTileGenerator2D {
     /// from Parquet using arrow-rs. Each row becomes a Point feature.
     /// Coordinates are scaled by coord_scale (e.g., 1/um_per_px for µm→px).
     /// The points' tags are kept as one record for the call (the layer, the
-    /// property name and a dictionary of its values), not per point; each
-    /// fragment carries its point's value as a dictionary code.
+    /// property name and a dictionary of its values, and the int tags'
+    /// names), not per point; each fragment carries its point's value as a
+    /// dictionary code, and its int tags as integers.
     ///
     /// Args:
     ///   path: Path to the Parquet file.
@@ -930,10 +1115,16 @@ impl StreamingTileGenerator2D {
     ///   layer_type: Value for the "layer_type" tag.
     ///   bounds: World bounding box (xmin, ymin, xmax, ymax) AFTER scaling.
     ///   coord_scale: Multiply raw coordinates by this (default 1.0).
+    ///   int_tags: None, or a list of (column, tag_name, scale): each point
+    ///     gets the tag `tag_name` with the integer round(value / scale),
+    ///     rounded half away from zero, of its row's value in `column` (a
+    ///     float or integer column). A null, NaN or infinite value, or a
+    ///     result outside i64, leaves that tag off that point. A list that
+    ///     cannot be used raises `ValueError` before anything is written.
     ///
     /// Returns the number of ids assigned (rows with both coordinates), including
     /// points that reach no tile at `max_zoom` (counted by `last_dropped_count`).
-    #[pyo3(signature = (path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0))]
+    #[pyo3(signature = (path, x_col, y_col, prop_col, prop_name, layer_type, bounds, coord_scale=1.0, int_tags=None))]
     fn add_parquet_points(
         &mut self,
         py: Python<'_>,
@@ -945,6 +1136,7 @@ impl StreamingTileGenerator2D {
         layer_type: &str,
         bounds: (f64, f64, f64, f64),
         coord_scale: f64,
+        int_tags: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         use arrow::array::{Float32Array, Float64Array, Array};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -953,6 +1145,18 @@ impl StreamingTileGenerator2D {
 
         self.last_dropped = 0;
         self.check_usable()?;
+        // The int tags are refused before anything is written: the list here,
+        // their columns against the file's schema below. A file that cannot be
+        // opened is left to the read further down, which fails as it does
+        // for a call without int tags.
+        let int_tags = parse_int_tags(int_tags, prop_name)?;
+        if !int_tags.is_empty() {
+            if let Ok(file) = File::open(path) {
+                if let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(file) {
+                    int_tag_columns(builder.schema(), path, &int_tags)?;
+                }
+            }
+        }
         let (xmin, ymin, xmax, ymax) = bounds;
         let proj_dx = if xmax != xmin { xmax - xmin } else { 1.0 };
         let proj_dy = if ymax != ymin { ymax - ymin } else { 1.0 };
@@ -1020,6 +1224,12 @@ impl StreamingTileGenerator2D {
                     return (Vec::new(), base_fid, Some(e), false);
                 }
             }
+            // The int tags' columns, checked where they are read too (the
+            // check before the writers is skipped for a file it cannot open).
+            let int_cols = match int_tag_columns(builder.schema(), &path, &int_tags) {
+                Ok(cols) => cols,
+                Err(e) => return (Vec::new(), base_fid, Some(e), false),
+            };
             let reader = builder.build().expect("Parquet build error");
 
             let mut next_fid = base_fid;
@@ -1049,10 +1259,22 @@ impl StreamingTileGenerator2D {
                     },
                 };
 
+                let int_srcs = match int_cols.iter()
+                    .map(|&c| IntTagSource::new(batch.column(c), &path))
+                    .collect::<PyResult<Vec<_>>>()
+                {
+                    Ok(srcs) => srcs,
+                    Err(e) => return (dict, next_fid, Some(e), wrote),
+                };
+                let n_ints = int_srcs.len();
+
                 // Collect row data for parallel processing: coordinates and the
-                // property's code (NO_ATTR for a null or missing value)
+                // property's code (NO_ATTR for a null or missing value), and the
+                // int tags of the rows kept, `n_ints` slots a row in one vector
+                // for the batch (empty without int tags)
                 let n = batch.num_rows();
                 let mut rows: Vec<(f64, f64, u32)> = Vec::with_capacity(n);
+                let mut row_ints: Vec<Option<i64>> = Vec::with_capacity(n * n_ints);
 
                 for i in 0..n {
                     if x_arr.is_null(i) || y_arr.is_null(i) { continue; }
@@ -1094,6 +1316,9 @@ impl StreamingTileGenerator2D {
                         },
                     };
 
+                    for (src, tag) in int_srcs.iter().zip(&int_tags) {
+                        row_ints.push(src.value(i, tag.scale));
+                    }
                     rows.push((raw_x, raw_y, attr));
                 }
 
@@ -1118,6 +1343,7 @@ impl StreamingTileGenerator2D {
                         let ny = (y - ymin) / proj_dy;
 
                         let fid = batch_base + ri as FeatureId;
+                        let slots = &row_ints[ri * n_ints..(ri + 1) * n_ints];
 
                         let cf = ClipFeature2D {
                             xy: vec![nx, ny],
@@ -1153,7 +1379,8 @@ impl StreamingTileGenerator2D {
                                 attr: *attr,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
-                                ring_lengths: clipped.ring_lengths,
+                                ring_lengths: clipped.ring_lengths.into(),
+                                ints: IntTags::new(slots.to_vec()),
                             };
                             w.write(&frag)?;
                         }
@@ -1197,6 +1424,7 @@ impl StreamingTileGenerator2D {
                 layer_type: lt_str,
                 prop_name: prop_name_str,
                 dict,
+                int_names: int_tags.into_iter().map(|tag| tag.name).collect(),
             });
         }
 
@@ -1431,7 +1659,8 @@ impl StreamingTileGenerator2D {
                                 attr: NO_ATTR,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
-                                ring_lengths: clipped.ring_lengths,
+                                ring_lengths: clipped.ring_lengths.into(),
+                                ints: IntTags::default(),
                             };
                             w.write(&frag)?;
                         }
@@ -1722,7 +1951,8 @@ impl StreamingTileGenerator2D {
                                 attr: NO_ATTR,
                                 geom_type: clipped.geom_type,
                                 xy: clipped.xy.iter().map(|&v| v as f32).collect(),
-                                ring_lengths: clipped.ring_lengths,
+                                ring_lengths: clipped.ring_lengths.into(),
+                                ints: IntTags::default(),
                             };
                             w.write(&frag_out)?;
                         }
@@ -2695,7 +2925,7 @@ fn write_parquet_native(
                 rl_builder.values().append_slice(&row.ring_lengths);
                 rl_builder.append(true);
 
-                for (k, v) in resolve_tags(tags, records, row.feature_id, row.attr).iter() {
+                for (k, v) in resolve_tags(tags, records, row.feature_id, row.attr, row.ints.slots()).iter() {
                     // LOD gate (Path B): skip tags whose tag_min_zoom exceeds
                     // this zoom (e.g. per-cell expression on coarse tiles).
                     if tag_min_zoom.get(k).map_or(false, |&mz| zoom < mz) {
@@ -2939,7 +3169,7 @@ fn generate_pbf_tiles(
                 if eps > 0.0 {
                     simplify2d::simplify_polygon_rings(&xy_f64, &frag.ring_lengths, eps, min_verts)
                 } else {
-                    (xy_f64, frag.ring_lengths.clone())
+                    (xy_f64, frag.ring_lengths.to_vec())
                 }
             } else if do_simplify && frag.geom_type == LINESTRING {
                 let eps = simplify2d::compute_tolerance(tz, max_zoom);
@@ -2950,7 +3180,7 @@ fn generate_pbf_tiles(
                     (xy_f64, vec![])
                 }
             } else {
-                (xy_f64, frag.ring_lengths.clone())
+                (xy_f64, frag.ring_lengths.to_vec())
             };
 
             let work_n = work_xy.len() / 2;
@@ -2971,7 +3201,7 @@ fn generate_pbf_tiles(
             // Collect tags for this feature. LOD gate (Path B): drop tags whose
             // tag_min_zoom exceeds this tile's zoom (e.g. per-cell expression on
             // coarse tiles), so heavy tags ride only the fine tiles.
-            let mut tags = resolve_tags(tags_registry, records, frag.feature_id, frag.attr).into_owned();
+            let mut tags = resolve_tags(tags_registry, records, frag.feature_id, frag.attr, frag.ints.slots()).into_owned();
             if !tag_min_zoom.is_empty() {
                 tags.retain(|(k, _)| tag_min_zoom.get(k).map_or(true, |&mz| tz >= mz));
             }
@@ -3093,7 +3323,7 @@ fn build_python_dict(
 
         // Tags
         let tag_pairs = PyList::empty(py);
-        for (k, v) in resolve_tags(tags_registry, records, row.feature_id, row.attr).iter() {
+        for (k, v) in resolve_tags(tags_registry, records, row.feature_id, row.attr, row.ints.slots()).iter() {
             let vs = match v {
                 TagValue::Str(s) => s.clone(),
                 TagValue::Int(i) => i.to_string(),
@@ -3177,6 +3407,7 @@ mod tests {
             layer_type: layer.to_string(),
             prop_name: prop.to_string(),
             dict: dict.iter().map(|s| s.to_string()).collect(),
+            int_names: vec![],
         }
     }
 
@@ -3208,31 +3439,31 @@ mod tests {
 
         // registry hit
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 5, NO_ATTR)),
+            str_pairs(&resolve_tags(&registry, &records, 5, NO_ATTR, &[])),
             pairs(&[("layer_type", "cells"), ("cell_id", "cell-00001")])
         );
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 12, 1)),
+            str_pairs(&resolve_tags(&registry, &records, 12, 1, &[])),
             pairs(&[("layer_type", "from-registry")])
         );
         // record hit with a value: layer_type first, then the property
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 11, 1)),
+            str_pairs(&resolve_tags(&registry, &records, 11, 1, &[])),
             pairs(&[("layer_type", "transcripts"), ("gene_name", "g1")])
         );
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 13, 0)),
+            str_pairs(&resolve_tags(&registry, &records, 13, 0, &[])),
             pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")])
         );
         // NO_ATTR -> layer_type only
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 14, NO_ATTR)),
+            str_pairs(&resolve_tags(&registry, &records, 14, NO_ATTR, &[])),
             pairs(&[("layer_type", "transcripts")])
         );
         // no hit -> empty
-        assert!(resolve_tags(&registry, &records, 4, NO_ATTR).is_empty());
-        assert!(resolve_tags(&registry, &records, 20, 0).is_empty());
-        assert!(resolve_tags(&registry, &[], 11, 0).is_empty());
+        assert!(resolve_tags(&registry, &records, 4, NO_ATTR, &[]).is_empty());
+        assert!(resolve_tags(&registry, &records, 20, 0, &[]).is_empty());
+        assert!(resolve_tags(&registry, &[], 11, 0, &[]).is_empty());
     }
 
     #[test]
@@ -3244,7 +3475,7 @@ mod tests {
             point_record(6, 9, "spots", "marker", &["y", "x"]),
         ];
         let registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
-        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
+        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr, &[]));
 
         // both edges of the first range
         assert_eq!(at(0, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "x")]));
@@ -3273,7 +3504,7 @@ mod tests {
         registry.insert(B + 6, vec![("cell_id".to_string(), TagValue::Str("c6".to_string()))]);
         // the same low 32 bits as B - 2, an id of the first record
         registry.insert(2 * B - 2, vec![("cell_id".to_string(), TagValue::Str("far".to_string()))]);
-        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr));
+        let at = |fid: FeatureId, attr: u32| str_pairs(&resolve_tags(&registry, &records, fid, attr, &[]));
 
         // both edges of the range, and both sides of 2^32
         assert_eq!(at(B - 4, 0), pairs(&[("layer_type", "transcripts"), ("gene_name", "g0")]));
@@ -3308,11 +3539,11 @@ mod tests {
         ];
         let registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 4, 0)),
+            str_pairs(&resolve_tags(&registry, &records, 4, 0, &[])),
             pairs(&[("layer_type", "b"), ("r", "w0")])
         );
         assert_eq!(
-            str_pairs(&resolve_tags(&registry, &records, 3, 0)),
+            str_pairs(&resolve_tags(&registry, &records, 3, 0, &[])),
             pairs(&[("layer_type", "a"), ("p", "v0")])
         );
     }
@@ -3324,15 +3555,60 @@ mod tests {
         registry.insert(5, vec![("layer_type".to_string(), TagValue::Str("cells".to_string()))]);
 
         // a registry hit lends the entry itself: no copy
-        match resolve_tags(&registry, &records, 5, NO_ATTR) {
+        match resolve_tags(&registry, &records, 5, NO_ATTR, &[]) {
             Cow::Borrowed(tags) => assert!(std::ptr::eq(tags, registry[&5].as_slice())),
             Cow::Owned(_) => panic!("a registry hit must be borrowed"),
         }
         // a point record hit is built
-        assert!(matches!(resolve_tags(&registry, &records, 11, 0), Cow::Owned(_)));
-        assert!(matches!(resolve_tags(&registry, &records, 11, NO_ATTR), Cow::Owned(_)));
+        assert!(matches!(resolve_tags(&registry, &records, 11, 0, &[]), Cow::Owned(_)));
+        assert!(matches!(resolve_tags(&registry, &records, 11, NO_ATTR, &[]), Cow::Owned(_)));
         // no hit: an empty borrowed slice, nothing allocated
-        assert!(matches!(resolve_tags(&registry, &records, 30, 0), Cow::Borrowed(t) if t.is_empty()));
+        assert!(matches!(resolve_tags(&registry, &records, 30, 0, &[]), Cow::Borrowed(t) if t.is_empty()));
+    }
+
+    #[test]
+    fn resolve_adds_the_int_tags_a_point_holds_after_its_property() {
+        let registry: HashMap<FeatureId, Vec<(String, TagValue)>> = HashMap::new();
+        let mut with_ints = point_record(10, 20, "spots", "gene", &["GENE_A"]);
+        with_ints.int_names = vec!["z".to_string(), "qv".to_string()];
+        let records = vec![with_ints, point_record(20, 30, "spots", "gene", &["GENE_B"])];
+        // each pair with its value's kind: an int tag is an integer, not text
+        let at = |fid: FeatureId, attr: u32, ints: &[Option<i64>]| -> Vec<(String, String)> {
+            resolve_tags(&registry, &records, fid, attr, ints)
+                .iter()
+                .map(|(k, v)| (k.clone(), match v {
+                    TagValue::Str(s) => format!("str {}", s),
+                    TagValue::Int(i) => format!("int {}", i),
+                    other => panic!("unexpected {:?}", other),
+                }))
+                .collect()
+        };
+        assert_eq!(
+            at(12, 0, &[Some(123), Some(-4)]),
+            pairs(&[("layer_type", "str spots"), ("gene", "str GENE_A"), ("z", "int 123"), ("qv", "int -4")])
+        );
+        // a missing value has no pair; nor has a missing property
+        assert_eq!(at(12, NO_ATTR, &[None, Some(7)]), pairs(&[("layer_type", "str spots"), ("qv", "int 7")]));
+        assert_eq!(at(12, 0, &[None, None]), pairs(&[("layer_type", "str spots"), ("gene", "str GENE_A")]));
+        // a point of a call without int tags
+        assert_eq!(at(25, 0, &[]), pairs(&[("layer_type", "str spots"), ("gene", "str GENE_B")]));
+    }
+
+    #[test]
+    fn quantize_rounds_half_away_from_zero_within_i64() {
+        assert_eq!(quantize(1.25, 0.5), Some(3)); // 2.5
+        assert_eq!(quantize(-1.25, 0.5), Some(-3)); // -2.5
+        assert_eq!(quantize(0.75, 0.5), Some(2)); // 1.5
+        assert_eq!(quantize(-0.75, 0.5), Some(-2));
+        assert_eq!(quantize(12.3, 0.1), Some(123));
+        assert_eq!(quantize(-0.4, 0.1), Some(-4));
+        assert_eq!(quantize(-0.2, 1.0), Some(0));
+        assert_eq!(quantize(-(2f64.powi(63)), 1.0), Some(i64::MIN));
+        assert_eq!(quantize(2f64.powi(63), 1.0), None);
+        assert_eq!(quantize(1e300, 1e-300), None); // the quotient is infinite
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(quantize(v, 1.0), None);
+        }
     }
 
     #[test]

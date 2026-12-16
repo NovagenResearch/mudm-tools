@@ -58,13 +58,21 @@ export function tileModelToMetadata(tj) {
         const kind = isStore(a) ? "store" : "tiles";
         if (!carriers.includes(kind)) carriers.push(kind);
     });
-    const vec = assets.find((a) => a.role === "vector");
-    const layers = (tj.vector_layers || []).map((l) => ({
-        id: l.id, name: l["mudm:label"] || l.id, type: l["mudm:type"] || l.description || "polygon",
-        color: l["mudm:color"] || null, min_zoom: l.minzoom || 0,
-        max_zoom: (l.maxzoom != null ? l.maxzoom : undefined),
-        feature_count: l["mudm:feature_count"],
-    }));
+    // Two vector sources: the plain one (`vectors`), the first vector asset that is not the per-plane form of
+    // another, and the per-plane one (`vectors_planes`, a z-stack's layers tiled plane by plane), the first that is.
+    const vectorAssets = assets.filter((a) => a.role === "vector");
+    const vec = vectorAssets.find((a) => a["mudm:per_plane_of"] == null);
+    const perPlane = vectorAssets.find((a) => a["mudm:per_plane_of"] != null);
+    const layers = (tj.vector_layers || []).map((l) => {
+        const layer = {
+            id: l.id, name: l["mudm:label"] || l.id, type: l["mudm:type"] || l.description || "polygon",
+            color: l["mudm:color"] || null, min_zoom: l.minzoom || 0,
+            max_zoom: (l.maxzoom != null ? l.maxzoom : undefined),
+            feature_count: l["mudm:feature_count"],
+        };
+        if (l["mudm:tag_scales"] !== undefined) layer.tag_scales = l["mudm:tag_scales"];
+        return layer;
+    });
 
     const meta = {
         name: tj.name,
@@ -78,6 +86,20 @@ export function tileModelToMetadata(tj) {
             feature_label_plural: tj["mudm:feature_label_plural"] || undefined,
         },
     };
+    // The per-plane source's layers are the `vector_layers` entries it names (an unknown name stays a bare id,
+    // which the page then leaves out). Whether the page can use it is the page's to judge (deck/planes.mjs).
+    if (perPlane) {
+        const named = Array.isArray(perPlane["mudm:layers"]) ? perPlane["mudm:layers"] : [];
+        meta.vectors_planes = {
+            path: perPlane.href, per_plane_of: "vectors",
+            layers: named.map((id) => {
+                const layer = Object.assign({}, layers.find((l) => l.id === id) || { id });
+                const s = layer.tag_scales;
+                if (s && typeof s === "object" && !Array.isArray(s)) layer.tag_scales = Object.assign({}, s);
+                return layer;
+            }),
+        };
+    }
     // dataset-level summary values (shown by the properties panel); only an object is carried over
     if (tj["mudm:properties"] && typeof tj["mudm:properties"] === "object") {
         meta.properties = tj["mudm:properties"];
@@ -101,6 +123,8 @@ export function tileModelToMetadata(tj) {
     if (hasZ && ms["mudm:slice_count"] != null) {
         meta.depth = { slice_count: ms["mudm:slice_count"], z_index_format: ms["mudm:z_index_format"],
                        z_spacing_um: (scale && scale.length > 2) ? scale[2] : undefined };
+        // where the first plane lies on the z axis, in micrometres: kept for readers, nothing draws from it
+        if (ms["mudm:z_origin_um"] != null) meta.depth.z_origin_um = ms["mudm:z_origin_um"];
     }
     // facet store: rebuild the block from the facet asset(s) (which carry layer/storage/prefetch/fields +
     // per-asset facet/layout/key/columns, and what a store says about itself: name, value, value_metric,

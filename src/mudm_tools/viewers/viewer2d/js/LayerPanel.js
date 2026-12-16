@@ -6,7 +6,11 @@ const LAYER_LABELS = {
     transcripts: "Transcripts",
 };
 
-function _rasterLabel(m){
+// The image toggle's label. It switches every channel, so with several it names the group; with one it is
+// the image's own label, else the platform's usual image.
+export function _rasterLabel(m){
+    const channels = Math.max(((m && m.rasters) || []).length, ((m && m.store_rasters) || []).length);
+    if (channels > 1) return 'Image channels';
     if (m && m.raster && m.raster.label) return m.raster.label;
     const p = (m && m.platform) || '';
     return ({cosmx:'Morphology (IF composite)', visium:'H&E', 'visium-hd':'H&E',
@@ -40,10 +44,11 @@ export const LayerPanel = {
         }).classList.add("raster-toggle");
 
         // Vector layer toggles. A raster-only dataset passes no grid (null); a placeholder layer
-        // (min_zoom > max_zoom) can never show, so it gets no toggle.
+        // (min_zoom > max_zoom) can never show, so it gets no toggle. Each row names its layer id
+        // (data-layer), for what a page puts beside it.
         metadata.vectors.layers.forEach((layerDef) => {
             if (layerDef.min_zoom > layerDef.max_zoom) return;
-            this._addToggle(
+            const row = this._addToggle(
                 container,
                 LAYER_LABELS[layerDef.id] || layerDef.id,
                 layerDef.color,
@@ -59,6 +64,7 @@ export const LayerPanel = {
                 layerDef.type === "point" ? "circle" : "square",
                 layerDef.min_zoom || 0
             );
+            row.dataset.layer = layerDef.id;
         });
 
         // Point size: one slider for every point layer, only when the dataset has a point layer that can show.
