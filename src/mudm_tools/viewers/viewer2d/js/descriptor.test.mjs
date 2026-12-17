@@ -62,6 +62,13 @@ test('the carriers follow the first asset of each kind, not the number of assets
   assert.deepEqual(tileModelToMetadata(model([vector])).raster_carriers, []);
 });
 
+test('a tile entry carries its colour, and none when the asset names none', () => {
+  const stained = { ...tile('brightfield', false), 'mudm:color': '#ffffff' };
+  const meta = tileModelToMetadata(model([vector, tile('alpha', true), stained]));
+  assert.equal(meta.rasters[1].color, '#ffffff');
+  assert.equal('color' in meta.rasters[0], false);
+});
+
 test('a store entry carries the members the viewer draws with', () => {
   const asset = {
     ...store('nuclei', true), title: 'Nuclei', description: 'a nuclear stain',

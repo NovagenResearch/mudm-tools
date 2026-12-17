@@ -32,6 +32,7 @@ import { compactNumeric, numericOf, tileBytes } from './numericProps.mjs';
 import { facetLongMap, facetStoreNames, facetWideMap, facetPrefetchAll, withFacets } from './facets.js';
 import { STORE_TILE, loadStoreTile, storeShade, tileImage, storeValueAt } from './zarrTiles.js';
 import { hasWebGL2, noWebGL2Note } from './webgl.mjs';
+import { closeColorPicker, toggleColorPicker } from '../ColorPicker.js';
 import {
     cardGoes, fromOtherSource, planeLayers, planePath, planeTilesWanted, readPlanes, scaledProps, zoomRange,
 } from './planes.mjs';
@@ -728,6 +729,7 @@ function _el(tag, className, parent) {
 }
 const _channelSlot = document.getElementById('channel-control');
 function _dropStack() {
+    closeColorPicker();   // its swatch goes with the rows
     clearTimeout(_sliceTimer); _sliceTimer = null;
     _chans = []; _stack = null; _single = null; _rasterHidden = false;
     _ready.clear(); _pending.clear();
@@ -748,6 +750,7 @@ function _startChannels(m, rs) {
     return [d >= 0 ? d : 0];
 }
 function _initChannels(m, id, stores) {
+    closeColorPicker();
     _channelSlot.textContent = '';
     _chans = []; _stack = null;
     if (!_usesChannels(m)) return;
@@ -798,7 +801,7 @@ function _chLimit(row) {
     clearTimeout(_chLimitTimer);
     _chLimitTimer = setTimeout(() => { limit.hidden = true; }, 3000);
 }
-// One row per channel: checkbox, colour swatch (click to cycle the colours), name and opacity slider.
+// One row per channel: checkbox, colour swatch (click for the colours to choose from), name and opacity slider.
 function _chRow(r, i) {
     const c = _chans[i];
     const live = () => _chans[i] === c;   // a removed row must not drive a later stack
@@ -807,7 +810,7 @@ function _chRow(r, i) {
     const on = _el('input', 'ch-on', row);
     on.type = 'checkbox'; on.checked = c.on;
     const sw = _el('span', 'ch-swatch', row);
-    sw.title = 'Click to change the colour';
+    sw.title = 'Click to choose the colour';
     sw.style.background = c.color;
     const name = _el('span', 'ch-name', row);
     name.textContent = r.name != null ? r.name : String(i);   // descriptor text: never as HTML
@@ -834,9 +837,12 @@ function _chRow(r, i) {
     });
     sw.addEventListener('click', () => {
         if (!live()) return;
-        c.color = _TINTS[(_TINTS.indexOf(c.color) + 1) % _TINTS.length];
-        sw.style.background = c.color;
-        render();
+        toggleColorPicker(sw, _TINTS, c.color, (color) => {
+            if (!live()) return;
+            c.color = color;
+            sw.style.background = color;
+            render();
+        });
     });
     op.addEventListener('input', () => { if (live()) { c.opacity = +op.value; render(); } });
     return row;

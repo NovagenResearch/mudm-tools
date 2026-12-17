@@ -407,6 +407,7 @@ function _realLayers(m){
 }
 // viewer2d/js/main.js
 import { LayerPanel } from "./LayerPanel.js";
+import { closeColorPicker, toggleColorPicker } from "./ColorPicker.js";
 import { InfoPanel } from "./InfoPanel.js";
 import { PropertiesPanel } from "./PropertiesPanel.js";
 import { matchingIds } from "./FeatureGroup.js";
@@ -821,6 +822,7 @@ function _prefetch() {
 // stay, emptied and with their styles cleared; the tint <svg> goes, and so does the control with the channel
 // rows (also while the next dataset's store is still opening).
 function _dropStack() {
+    closeColorPicker();   // its swatch goes with the rows
     _dropPending();
     _dropPrefetch();
     _chans.forEach(function (c) { if (c.layer) map.removeLayer(c.layer); });
@@ -1010,7 +1012,7 @@ function _chRow(r, i) {
     var on = L.DomUtil.create('input', 'ch-on', row);
     on.type = 'checkbox'; on.checked = c.on;
     var sw = L.DomUtil.create('span', 'ch-swatch', row);
-    sw.title = 'Click to change the colour';
+    sw.title = 'Click to choose the colour';
     sw.style.cssText = 'display:inline-block;width:12px;height:12px;border-radius:2px;cursor:pointer;' +
         'border:1px solid rgba(255,255,255,0.6);background:' + c.color;
     var name = L.DomUtil.create('span', 'ch-name', row);
@@ -1040,9 +1042,12 @@ function _chRow(r, i) {
         if (on.checked) _chShow(i); else _chHide(i);
         _chWin(i, row);
     });
-    sw.addEventListener('click', function () {   // the next colour of the palette (white after a colour of its own)
+    sw.addEventListener('click', function () {   // the colours to choose from: the palette, or any other
         if (!live()) return;
-        c.color = _TINTS[(_TINTS.indexOf(c.color) + 1) % _TINTS.length]; sw.style.background = c.color; _applyTint(i);
+        toggleColorPicker(sw, _TINTS, c.color, function (color) {
+            if (!live()) return;
+            c.color = color; sw.style.background = color; _applyTint(i);
+        });
     });
     op.addEventListener('input', function () { if (live()) _chOpacity(i, +op.value); });
     return row;

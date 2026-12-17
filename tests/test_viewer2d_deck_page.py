@@ -104,6 +104,23 @@ def test_tile_load_counter_unit_tests():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_colour_picker_unit_tests():
+    r = subprocess.run(
+        [_node(), "--test", str(JS / "ColorPicker.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("script", ["js/deck/main.js", "js/main.js"])
+def test_a_swatch_opens_the_colour_picker_and_does_not_cycle(script):
+    text = _text(V2 / script)
+    assert "toggleColorPicker(sw, _TINTS, c.color" in text
+    assert "_TINTS.indexOf(c.color) + 1" not in text
+
+
 def test_layer_panel_unit_tests():
     r = subprocess.run(
         [_node(), "--test", str(JS / "LayerPanel.test.mjs")],
@@ -123,9 +140,9 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=8"' in index
+    assert 'src="js/deck/main.js?v=10"' in index
     assert 'href="css/deck.css?v=4"' in index
-    assert 'src="js/main.js?v=42"' in _text(V2 / "leaflet.html")
+    assert 'src="js/main.js?v=44"' in _text(V2 / "leaflet.html")
 
 
 # ---------------------------------------------------------------------------------------------------------

@@ -33,12 +33,17 @@ export function tileModelToMetadata(tj) {
     const isStore = (a) => a.media_type === OME_ZARR_MEDIA_TYPE;
     const tileAssets = rasterAssets.filter((a) => !isStore(a));
     const storeAssets = rasterAssets.filter(isStore);
-    const rasters = tileAssets.map((a) => ({
-        id: a.title || a.channel, name: a.title || a.channel, channel: a.channel,
-        path: a.href, image_size_px: a.image_size_px, max_zoom: a.max_zoom,
-        tile_size: a.tile_size || 256, is_default: !!a.is_default,
-        description: a.description,  // the importer's per-channel detail (shown in the channel rows)
-    }));
+    const rasters = tileAssets.map((a) => {
+        const r = {
+            id: a.title || a.channel, name: a.title || a.channel, channel: a.channel,
+            path: a.href, image_size_px: a.image_size_px, max_zoom: a.max_zoom,
+            tile_size: a.tile_size || 256, is_default: !!a.is_default,
+            description: a.description,  // the importer's per-channel detail (shown in the channel rows)
+        };
+        // The channel's colour, when the asset names one (white for a true-colour image); else the page picks.
+        if (a["mudm:color"] !== undefined) r.color = a["mudm:color"];
+        return r;
+    });
     // A store asset's index on the store's channel axis: its `mudm:channel_index`, else its position among
     // the assets of the same store (`href`), in descriptor order.
     const sharing = new Map();
