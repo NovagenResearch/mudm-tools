@@ -1,6 +1,9 @@
 """PMTiles archives for 2D tile pyramids: writer, reader, pack and unpack."""
 
+import gzip
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,6 +68,158 @@ def test_vector_archive_carries_layers(tmp_path):
         meta = Reader(MmapSource(handle)).metadata()
     assert meta["vector_layers"] == layers
     assert meta["type"] == "overlay"
+
+
+def _stored(archive: Path, z: int, x: int, y: int) -> bytes:
+    """The bytes of a tile as the archive holds them (the ``pmtiles`` package reads them as stored)."""
+    from pmtiles.reader import MmapSource, Reader
+
+    with open(archive, "rb") as handle:
+        return bytes(Reader(MmapSource(handle)).get(z, x, y))
+
+
+def _archive_as_written_by(compression, tree: Path, archive: Path, encode=lambda data: data) -> None:
+    """A vector archive as another writer makes it: ``compression`` in the header, tiles through ``encode``."""
+    from pmtiles.tile import zxy_to_tileid
+    from pmtiles.writer import Writer
+
+    header = {
+        "version": 3, "tile_type": TileType.MVT, "tile_compression": compression,
+        "min_lon_e7": -1800000000, "min_lat_e7": -850000000, "max_lon_e7": 1800000000, "max_lat_e7": 850000000,
+        "center_zoom": 0, "center_lon_e7": 0, "center_lat_e7": 0,
+    }
+    files = sorted(
+        (zxy_to_tileid(int(p.parent.parent.name), int(p.parent.name), int(p.stem)), p) for p in tree.glob("*/*/*.pbf")
+    )
+    with open(archive, "wb") as handle:
+        writer = Writer(handle)
+        for tile_id, path in files:
+            writer.write_tile(tile_id, encode(path.read_bytes()))
+        writer.finalize(header, {"name": "other", "type": "overlay", "vector_layers": []})
+
+
+def test_vector_tiles_are_stored_gzip_compressed_and_read_back_plain(tmp_path):
+    made = _tiles(tmp_path / "v", ".pbf")
+    archive = tmp_path / "v.pmtiles"
+    assert write_archive(tmp_path / "v", archive, tile_type=TileType.MVT, name="v") == len(made)
+    assert archive_header(archive)["tile_compression"] == Compression.GZIP
+    for (z, x, y), data in made.items():
+        stored = _stored(archive, z, x, y)
+        assert stored[:2] == b"\x1f\x8b" and stored != data
+        assert gzip.decompress(stored) == data
+        assert read_archive_tile(archive, z, x, y) == data
+    assert read_archive_tile(archive, 5, 0, 0) is None
+
+
+def test_a_vector_archive_is_smaller_than_its_tiles_and_the_same_every_time(tmp_path):
+    tree = tmp_path / "v"
+    (tree / "0" / "0").mkdir(parents=True)
+    tile = b"".join(b"\x1a\x20cell-%05d\x12\x08" % (i % 97) for i in range(4000))
+    (tree / "0" / "0" / "0.pbf").write_bytes(tile)
+    write_archive(tree, tmp_path / "a.pmtiles", tile_type=TileType.MVT)
+    write_archive(tree, tmp_path / "b.pmtiles", tile_type=TileType.MVT)
+    assert (tmp_path / "a.pmtiles").stat().st_size < len(tile) // 4
+    assert (tmp_path / "a.pmtiles").read_bytes() == (tmp_path / "b.pmtiles").read_bytes()
+    assert read_archive_tile(tmp_path / "a.pmtiles", 0, 0, 0) == tile
+
+
+def test_equal_vector_tiles_are_stored_once(tmp_path):
+    tree = tmp_path / "v"
+    for x, y in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        (tree / "1" / str(x)).mkdir(parents=True, exist_ok=True)
+        (tree / "1" / str(x) / f"{y}.pbf").write_bytes(b"the same tile " * 40)
+    write_archive(tree, tmp_path / "a.pmtiles", tile_type=TileType.MVT)
+    header = archive_header(tmp_path / "a.pmtiles")
+    assert (header["addressed_tiles_count"], header["tile_contents_count"]) == (4, 1)
+
+
+def test_pack_dataset_compresses_the_vector_tiles_only(tmp_path):
+    folder = _dataset(tmp_path / "d")
+    raster = (folder / "raster" / "1" / "1" / "0.jpg").read_bytes()
+    pack_dataset(folder)
+    assert archive_header(folder / "raster.pmtiles")["tile_compression"] == Compression.NONE
+    assert archive_header(folder / "vectors.pmtiles")["tile_compression"] == Compression.GZIP
+    assert _stored(folder / "raster.pmtiles", 1, 1, 0) == raster  # an image tile is the tree's file, byte for byte
+    assert read_archive_tile(folder / "raster.pmtiles", 1, 1, 0) == raster
+
+
+def test_an_archive_without_tile_compression_still_reads_and_unpacks(tmp_path):
+    folder = _dataset(tmp_path / "d")
+    before = _snapshot(folder)
+    pack_dataset(folder, keep_tree=True)
+    # the vector archive as releases before tile compression wrote it
+    _archive_as_written_by(Compression.NONE, folder / "vectors", folder / "vectors.pmtiles")
+    tile = (folder / "vectors" / "1" / "0" / "1.pbf").read_bytes()
+    shutil.rmtree(folder / "vectors")
+    shutil.rmtree(folder / "raster")
+    assert archive_header(folder / "vectors.pmtiles")["tile_compression"] == Compression.NONE
+    assert read_archive_tile(folder / "vectors.pmtiles", 1, 0, 1) == tile
+    assert sorted(unpack_dataset(folder)) == ["raster", "vectors"]
+    assert _snapshot(folder) == before
+
+
+def test_a_vector_tile_that_is_gzip_already_is_refused(tmp_path):
+    tree = tmp_path / "v"
+    _tiles(tree, ".pbf", zooms=(0, 1))
+    (tree / "1" / "1" / "0.pbf").write_bytes(gzip.compress(b"a tile stored compressed"))
+    with pytest.raises(ValueError, match="already gzip-compressed") as refused:
+        write_archive(tree, tmp_path / "a.pmtiles", tile_type=TileType.MVT)
+    assert "1/1/0.pbf" in str(refused.value).replace("\\", "/")
+    assert not (tmp_path / "a.pmtiles").exists()  # no half-written archive
+
+
+def test_a_compression_this_reader_does_not_have_is_an_error_not_wrong_bytes(tmp_path):
+    _tiles(tmp_path / "v", ".pbf", zooms=(0,))
+    archive = tmp_path / "other.pmtiles"
+    _archive_as_written_by(Compression.BROTLI, tmp_path / "v", archive)
+    with pytest.raises(ValueError, match="tile compression"):
+        read_archive_tile(archive, 0, 0, 0)
+    assert read_archive_tile(archive, 3, 0, 0) is None  # no tile there: nothing to decompress
+    # an archive of gzip tiles from another writer reads plain all the same
+    _archive_as_written_by(Compression.GZIP, tmp_path / "v", archive, encode=lambda data: gzip.compress(data, 9))
+    assert read_archive_tile(archive, 0, 0, 0) == (tmp_path / "v" / "0" / "0" / "0.pbf").read_bytes()
+
+
+# The 2D pages read an archive through the vendored JavaScript reader's getZxy (see test_viewer2d_packaging.py).
+# Here that reader, run by node, reads an archive this module wrote and must give the tree's tiles.
+_VENDORED_READER = r"""
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+const [, reader, archive, tile, raster, image] = process.argv;
+const pmtiles = new Function(readFileSync(reader, 'utf8') + '\nreturn pmtiles;')();
+const source = (path) => {
+  const bytes = readFileSync(path);
+  return { getKey: () => path, getBytes: async (offset, length) => ({ data: new Uint8Array(bytes.subarray(offset, offset + length)).buffer }) };
+};
+const vectors = new pmtiles.PMTiles(source(archive));
+assert.equal((await vectors.getHeader()).tileCompression, pmtiles.Compression.Gzip);
+const got = await vectors.getZxy(1, 0, 1);
+assert.deepEqual(new Uint8Array(got.data), new Uint8Array(readFileSync(tile)));
+assert.equal(await vectors.getZxy(5, 0, 0), undefined);
+const images = new pmtiles.PMTiles(source(raster));
+assert.equal((await images.getHeader()).tileCompression, pmtiles.Compression.None);
+assert.deepEqual(new Uint8Array((await images.getZxy(1, 0, 1)).data), new Uint8Array(readFileSync(image)));
+console.log('ok');
+"""
+
+
+def test_the_viewers_reader_reads_a_packed_vector_archive(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    folder = _dataset(tmp_path / "d")
+    pack_dataset(folder, keep_tree=True)
+    reader = Path(__file__).resolve().parents[1] / "src/mudm_tools/viewers/viewer2d/js/vendor/pmtiles.js"
+    r = subprocess.run(
+        [
+            node, "--input-type=module", "-e", _VENDORED_READER,
+            str(reader), str(folder / "vectors.pmtiles"), str(folder / "vectors" / "1" / "0" / "1.pbf"),
+            str(folder / "raster.pmtiles"), str(folder / "raster" / "1" / "0" / "1.jpg"),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.strip().endswith("ok"), r.stdout + r.stderr
 
 
 def test_mixed_extensions_refused(tmp_path):

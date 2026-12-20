@@ -114,6 +114,66 @@ def test_colour_picker_unit_tests():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_search_select_unit_tests():
+    r = subprocess.run(
+        [_node(), "--test", str(JS / "SearchSelect.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+# The gene filter of both pages: the layer panel puts a search box before the select and hides the select,
+# which stays in the page with its id, for everything that reads its value or listens for its change.
+_GENE_SEARCH = r"""
+const { LayerPanel } = await import(new URL('LayerPanel.js', jsUrl));
+const panel = byId('layer-panel');
+const geneSelect = byId('gene-filter');
+assert.equal(geneSelect.getAttribute('aria-labelledby'), 'gene-filter-title');
+const vectors = { path: 'vectors/{z}/{x}/{y}.pbf', layers: [{ id: 'points', name: 'points', type: 'point', min_zoom: 0, max_zoom: 2 }] };
+const grid = { restyleAll() {}, on() {} };
+answers.set('/tiles2d/a/gene_list.json', async () => found(['GENE_A', 'GENE_B']));
+
+LayerPanel.init({ name: 'a', vectors }, null, grid, new Set(), 'a', null);
+await settle();
+const boxes = () => panel.querySelectorAll('.search-select');
+assert.equal(boxes().length, 1);
+const box = boxes()[0];
+assert.equal(box.nextSibling, geneSelect);                       // the box stands where the select stood
+assert.equal(geneSelect.parentNode, panel);
+assert.equal(geneSelect.style.display, 'none');
+assert.equal(box.style.display, '');
+const input = box.querySelector('input');
+assert.equal(input.getAttribute('role'), 'combobox');
+assert.equal(input.getAttribute('aria-labelledby'), 'gene-filter-title');
+assert.deepEqual(geneSelect.querySelectorAll('option').map((o) => o.value), ['GENE_A', 'GENE_B']);
+
+// Another dataset: the same box, and one only. An image without vectors has nothing to filter: no box shown.
+LayerPanel.init({ name: 'b', vectors }, null, grid, new Set(), 'b', null);
+await settle();
+assert.equal(boxes().length, 1);
+LayerPanel.init({ name: 'c', raster: { label: 'Image' }, vectors: { layers: [] } }, { setOpacity() {} }, null, new Set(), 'c', null);
+await settle();
+assert.equal(boxes()[0].style.display, 'none');
+assert.equal(geneSelect.style.display, 'none');
+LayerPanel.init({ name: 'a', vectors }, null, grid, new Set(), 'a', null);
+await settle();
+assert.equal(boxes()[0].style.display, '');
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+@pytest.mark.parametrize("page", ["index.html", "leaflet.html"])
+def test_the_gene_filter_is_a_search_box_in_front_of_its_select(page):
+    assert 'import { searchSelect } from "./SearchSelect.js";' in _text(JS / "LayerPanel.js")
+    assert 'href="css/style.css?v=30"' in _text(V2 / page)
+    assert ".search-select-list" in _text(V2 / "css" / "style.css")
+    _run("", _GENE_SEARCH, page)
+
+
 @pytest.mark.parametrize("script", ["js/deck/main.js", "js/main.js"])
 def test_a_swatch_opens_the_colour_picker_and_does_not_cycle(script):
     text = _text(V2 / script)
@@ -140,9 +200,9 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=10"' in index
+    assert 'src="js/deck/main.js?v=11"' in index
     assert 'href="css/deck.css?v=4"' in index
-    assert 'src="js/main.js?v=44"' in _text(V2 / "leaflet.html")
+    assert 'src="js/main.js?v=45"' in _text(V2 / "leaflet.html")
 
 
 # ---------------------------------------------------------------------------------------------------------

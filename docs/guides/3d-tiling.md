@@ -757,7 +757,7 @@ The pyramid is the bricks' (rounded 2x2x2 means, odd axes padded by repeating th
 
 **The panel.** A "Volume" panel below the slice plane controls appears for such datasets:
 
-- **Channels:** one row per channel, as in the 2D viewer: a checkbox, a colour swatch and an opacity slider.
+- **Channels:** one row per channel, as in the 2D viewer: a checkbox, a colour swatch and an opacity slider. A click on the swatch opens the colours to choose from: the palette's seven, or any other through the browser's colour input.
 - **Mode:** *Maximum intensity* (the brightest sample along each ray) or *Ramp* (front-to-back compositing).
 - **Ramp low / high:** values up to *low* are transparent; from *high* on, the channel's colour at its opacity.
 - **Opacity:** scales the alpha of both modes, for every channel.

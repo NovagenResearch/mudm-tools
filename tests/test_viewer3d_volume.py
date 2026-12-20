@@ -556,3 +556,18 @@ def test_volume_layer_decodes_stores_through_the_shared_decoder():
     brick = _method_body(src, "async _fetchBrick(")
     assert "DecompressionStream('gzip')" in brick
     assert "range requests not supported" in _method_body(src, "async _fetchDirectory(")
+
+
+def test_a_swatch_opens_the_colour_picker_and_does_not_cycle():
+    """A click on a channel's swatch offers the palette and any other colour (as the 2D viewer does)."""
+    src = _text(JS / "VolumePanel.js")
+    assert "from './ColorPicker.js'" in src
+    assert "toggleColorPicker(swatch, PALETTE.map(hexOf), hexOf(tint)" in src
+    assert "PALETTE[(i + 1) % PALETTE.length]" not in src
+
+
+def test_the_colour_picker_is_the_2d_viewers_own():
+    """One module, two copies (each viewer is exported on its own): they must not drift apart."""
+    twin = JS.parents[1] / "viewer2d" / "js" / "ColorPicker.js"
+    assert (JS / "ColorPicker.js").read_bytes() == twin.read_bytes()
+

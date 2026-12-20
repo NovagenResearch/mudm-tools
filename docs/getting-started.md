@@ -311,7 +311,7 @@ Full per-converter config tables, output layouts, and the lower-level `xenium_to
     # Viewer:      http://127.0.0.1:8080 (2d)
     ```
 
-    The 2D viewer (deck.gl) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar. It needs a browser with WebGL2. A Leaflet page of the same viewer is served as `leaflet.html` (at `/leaflet.html` with `--viewer 2d`, at `/2d/leaflet.html` otherwise).
+    The 2D viewer (deck.gl) overlays multi-layer MVT vectors on a DAPI raster base layer, with per-layer toggles, gene filtering, and a micron scale bar. The gene filter is a search box: typing lists the names that start with the text, then the names that contain it, so one gene is found among thousands. It needs a browser with WebGL2. A Leaflet page of the same viewer is served as `leaflet.html` (at `/leaflet.html` with `--viewer 2d`, at `/2d/leaflet.html` otherwise).
 
 ### `mudm-serve` flags
 

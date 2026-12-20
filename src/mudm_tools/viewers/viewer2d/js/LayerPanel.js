@@ -1,5 +1,7 @@
 // viewer2d/js/LayerPanel.js
 
+import { searchSelect } from "./SearchSelect.js";
+
 const LAYER_LABELS = {
     cells: "Cell Boundaries",
     nuclei: "Nucleus Boundaries",
@@ -178,11 +180,11 @@ export const LayerPanel = {
 
     async _setupGeneFilter(vectorGridLayer, datasetId) {
         const select = document.getElementById("gene-filter");
-        select.style.display = "";  // undo the hide below: the panel is rebuilt for every dataset
-        if (!vectorGridLayer) {
-            select.style.display = "none";  // a raster-only dataset has nothing to filter
-            return;
-        }
+        // A gene panel can hold thousands of names: the page shows a search box, and the select behind it
+        // stays what the rest of the page reads and listens to.
+        const box = searchSelect(select);
+        box.setHidden(!vectorGridLayer);  // a raster-only dataset has nothing to filter; the panel is rebuilt for every dataset
+        if (!vectorGridLayer) return;
 
         // Try to load gene list from sidecar file
         try {
@@ -213,9 +215,11 @@ export const LayerPanel = {
                         select.appendChild(opt);
                     });
                     select.value = current;
+                    box.refresh();
                 }
             });
         }
+        box.refresh();  // the options are another dataset's now
 
         select.addEventListener("change", () => {
             if (vectorGridLayer && vectorGridLayer.restyleAll) vectorGridLayer.restyleAll();

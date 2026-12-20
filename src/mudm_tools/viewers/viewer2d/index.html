@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>muDM 2D Viewer</title>
-    <link rel="stylesheet" href="css/style.css?v=29" />
+    <link rel="stylesheet" href="css/style.css?v=30" />
     <link rel="stylesheet" href="css/deck.css?v=4" />
 </head>
 <body>
@@ -36,7 +36,7 @@
         <div id="layer-toggles"></div>
         <div class="panel-divider"></div>
         <div class="panel-title" id="gene-filter-title">Gene Filter</div>
-        <select id="gene-filter">
+        <select id="gene-filter" aria-labelledby="gene-filter-title">
             <option value="">All genes</option>
         </select>
         <div id="color-legend"></div>
@@ -64,6 +64,6 @@
 
     <script src="js/vendor/deck.gl.min.js"></script>
     <script src="js/vendor/pmtiles.js"></script>
-    <script type="module" src="js/deck/main.js?v=10"></script>
+    <script type="module" src="js/deck/main.js?v=11"></script>
 </body>
 </html>

@@ -112,7 +112,7 @@ A pyramid may instead be packed into a [PMTiles](https://github.com/protomaps/PM
 | `media_type` | string | `application/vnd.pmtiles`. Readers that do not know it ignore the asset. A descriptor without `media_type` whose `href` ends in `.pmtiles` is read the same way. |
 | `mudm:tree` | string | The tile template the archive replaced, e.g. `raster/{z}/{x}/{y}.jpg`; the hint that lets a tool restore the tree. |
 
-Every other member of the asset is unchanged. The archive's tiles are the tree's files byte for byte; its header holds the tile type (PNG, JPEG or MVT) and no tile compression, and a vector archive's metadata carries `vector_layers`. See the [2D tiling guide](../guides/2d-tiling.md#single-file-packaging-pmtiles).
+Every other member of the asset is unchanged. The archive's header holds the tile type (PNG, JPEG or MVT) and the tile compression, and a reader goes by it. An image tile is the tree's file byte for byte (tile compression `NONE`). A vector tile is the tree's file gzip-compressed (tile compression `GZIP`), because a byte-range response is not compressed on the way; archives written before version 0.6.9 hold vector tiles uncompressed (`NONE`) and stay readable. A vector archive's metadata carries `vector_layers`. See the [2D tiling guide](../guides/2d-tiling.md#single-file-packaging-pmtiles).
 
 A 2D raster asset may instead point at an [OME-Zarr](https://ngff.openmicroscopy.org/latest/) image store (OME-NGFF 0.5 on Zarr v3, or any store zarr-python opens), which keeps the source's stored values and data type. One asset per channel, all with the same `href`:
 

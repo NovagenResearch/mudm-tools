@@ -171,6 +171,72 @@ body {
 #marker-filter option,
 .facet-store-filter option { background: #2d3748; }
 
+/* The search box in front of the gene list (SearchSelect.js): the text field, its clear button, and the
+   list of matches, which lies over what is below it and scrolls by itself. */
+.search-select { position: relative; }
+.search-select-input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #2d3748;
+    border: 1px solid #4a5568;
+    border-radius: 4px;
+    padding: 4px 24px 4px 8px;
+    color: #e2e8f0;
+    font: inherit;
+    font-size: 0.8rem;
+    outline: none;
+}
+.search-select-input::placeholder { color: #a0aec0; opacity: 1; }
+.search-select-input:focus { border-color: #63b3ed; }
+.search-select-clear {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 24px;
+    padding: 0;
+    background: none;
+    border: 0;
+    color: #a0aec0;
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.search-select-clear:hover { color: #e2e8f0; }
+.search-select-clear[hidden],
+.search-select-list[hidden] { display: none; }
+.search-select-list {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 10;
+    margin: 2px 0 0;
+    padding: 2px 0;
+    list-style: none;
+    max-height: 240px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #718096 #2d3748;
+    background: #2d3748;
+    border: 1px solid #4a5568;
+    border-radius: 4px;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+    color: #e2e8f0;
+    font-size: 0.8rem;
+}
+.search-select-option {
+    padding: 3px 8px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.search-select-option:hover { background: #374357; }
+.search-select-option.active { background: #4a5568; }
+.search-select-option b { color: #63b3ed; font-weight: 600; }
+.search-select-more { padding: 3px 8px; color: #a0aec0; font-style: italic; }
+
 #info-panel {
     position: absolute;
     bottom: 12px;
