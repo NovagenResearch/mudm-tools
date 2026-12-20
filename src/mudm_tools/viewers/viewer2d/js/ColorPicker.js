@@ -1,8 +1,8 @@
-// viewer2d/js/ColorPicker.js
+// ColorPicker.js (the 2D and the 3D viewer each carry a copy of this file; keep them the same)
 // The colour pop-over of a channel's swatch: the palette's colours, one click each, and any other colour through
 // the browser's own colour input. One pop-over is open at a time. It closes on a pick from the palette, a press
-// outside it, Escape, or a second click on its swatch; a colour from the custom input applies as it changes and
-// leaves the pop-over open.
+// outside it, Escape, a second click on its swatch, or a scroll of the page around it (its swatch may move); a
+// colour from the custom input applies as it changes and leaves the pop-over open.
 
 /** `#rrggbb` in lower case for a colour written `rrggbb` or `#rrggbb`; null for anything else. */
 export function hexColor(v) {
@@ -66,11 +66,13 @@ export function toggleColorPicker(anchor, tints, current, onPick) {
         if (!_open || _open.pop !== pop) return;
         doc.removeEventListener("pointerdown", outside, true);
         doc.removeEventListener("keydown", key, true);
+        doc.removeEventListener("scroll", scrolled, true);
         pop.remove();
         _open = null;
     };
     const outside = (e) => { if (!pop.contains(e.target) && e.target !== anchor) close(); };
     const key = (e) => { if (e.key === "Escape") close(); };
+    const scrolled = (e) => { if (!pop.contains(e.target)) close(); };
 
     model.swatches.forEach((s) => {
         const b = doc.createElement("button");
@@ -117,6 +119,7 @@ export function toggleColorPicker(anchor, tints, current, onPick) {
 
     doc.addEventListener("pointerdown", outside, true);
     doc.addEventListener("keydown", key, true);
+    doc.addEventListener("scroll", scrolled, true);
     _open = { pop, anchor, close };
     return pop;
 }

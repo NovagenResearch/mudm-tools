@@ -4,10 +4,16 @@ A pyramid on disk is one file per tile (``raster/{z}/{x}/{y}.png``, ``vectors/{z
 ``write_archive`` packs one pyramid into a single PMTiles v3 archive that a client reads by HTTP
 byte ranges; ``pack_dataset`` does it for every raster and vector asset of a dataset folder and
 rewrites the descriptor, ``unpack_dataset`` restores the trees.
+
+Vector tiles are stored gzip-compressed and the archive's header says so (``tile_compression``): a
+range response is not compressed on the way, so the tile has to be. Image tiles (PNG, JPEG) are
+compressed already and are stored as they are. A reader goes by the header: ``read_archive_tile``
+and ``unpack_dataset`` give back the tile as the tree held it, from either kind of archive.
 """
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -25,6 +31,9 @@ TILE_TYPES = {".png": TileType.PNG, ".jpg": TileType.JPEG, ".jpeg": TileType.JPE
 DESCRIPTOR_FILE = "tilejson.json"
 METADATA_FILE = "metadata.json"
 TREE_KEY = "mudm:tree"
+# zlib's own default level: on vector tiles a higher one gains next to nothing for more time.
+_GZIP_LEVEL = 6
+_GZIP_MAGIC = b"\x1f\x8b"
 _TAIL = re.compile(r"/\{z\}/\{x\}/\{y\}(\.[A-Za-z0-9]+)$")
 _SLICE = re.compile(r"z\d+")
 
@@ -53,6 +62,11 @@ def write_archive(
 
     One extension only (``ValueError("mixed tile formats")``); an empty tree raises
     ``ValueError("no tiles")``. Tiles are written in tile-id order, so the archive is clustered.
+
+    A vector tile (``TileType.MVT``) is stored gzip-compressed, with ``tile_compression`` ``GZIP`` in
+    the header; the same tiles give the same archive bytes with one zlib build. A vector tile that
+    is gzip-compressed in the tree already is a ``ValueError`` naming it, and no archive is left.
+    Any other tile is stored as its file is, with ``tile_compression`` ``NONE``.
     """
     files = _tile_files(Path(tree))
     if not files:
@@ -60,10 +74,11 @@ def write_archive(
     if len({path.suffix.lower() for *_, path in files}) > 1:
         raise ValueError("mixed tile formats")
     files.sort(key=lambda item: zxy_to_tileid(item[0], item[1], item[2]))
+    compress = tile_type == TileType.MVT
     header = {
         "version": 3,
         "tile_type": tile_type,
-        "tile_compression": Compression.NONE,
+        "tile_compression": Compression.GZIP if compress else Compression.NONE,
         "min_lon_e7": -1800000000,
         "min_lat_e7": -850000000,
         "max_lon_e7": 1800000000,
@@ -75,18 +90,44 @@ def write_archive(
     metadata: dict[str, Any] = {"name": name, "type": "overlay"}
     if tile_type == TileType.MVT:
         metadata["vector_layers"] = vector_layers or []
-    with open(archive, "wb") as handle:
-        writer = Writer(handle)
-        for z, x, y, path in files:
-            writer.write_tile(zxy_to_tileid(z, x, y), path.read_bytes())
-        writer.finalize(header, metadata)
+    try:
+        with open(archive, "wb") as handle:
+            writer = Writer(handle)
+            for z, x, y, path in files:
+                data = path.read_bytes()
+                if compress:
+                    if data[:2] == _GZIP_MAGIC:
+                        raise ValueError(f"vector tile is already gzip-compressed: {path}")
+                    # no time stamp in the gzip header: equal tiles stay equal, and are stored once
+                    data = gzip.compress(data, compresslevel=_GZIP_LEVEL, mtime=0)
+                writer.write_tile(zxy_to_tileid(z, x, y), data)
+            writer.finalize(header, metadata)
+    except BaseException:
+        Path(archive).unlink(missing_ok=True)  # not a half-written archive
+        raise
     return len(files)
 
 
+def _plain(data: bytes, header: dict) -> bytes:
+    """A stored tile as the tree held it, by the ``tile_compression`` of the archive's header."""
+    compression = header["tile_compression"]
+    if compression == Compression.GZIP:
+        return gzip.decompress(data)
+    if compression in (Compression.NONE, Compression.UNKNOWN):
+        return bytes(data)
+    raise ValueError(f"unsupported tile compression: {compression.name}")
+
+
 def read_archive_tile(archive: Path, z: int, x: int, y: int) -> bytes | None:
-    """The bytes of tile ``z/x/y``, or ``None`` when the archive has none."""
+    """Tile ``z/x/y`` as the tree held it, or ``None`` when the archive has none.
+
+    A tile the archive stores gzip-compressed is returned decompressed. An archive with another
+    tile compression (Brotli, Zstandard: not written here) is a ``ValueError``.
+    """
     with open(archive, "rb") as handle:
-        return Reader(MmapSource(handle)).get(z, x, y)
+        reader = Reader(MmapSource(handle))
+        data = reader.get(z, x, y)
+        return None if data is None else _plain(data, reader.header())
 
 
 def archive_header(archive: Path) -> dict:
@@ -98,10 +139,12 @@ def archive_header(archive: Path) -> dict:
 def _unpack_archive(archive: Path, tree: Path, ext: str) -> None:
     """Write the archive's tiles as ``tree/<z>/<x>/<y><ext>``."""
     with open(archive, "rb") as handle:
-        for (z, x, y), data in all_tiles(MmapSource(handle)):
+        source = MmapSource(handle)
+        header = Reader(source).header()
+        for (z, x, y), data in all_tiles(source):
             target = tree / str(z) / str(x) / f"{y}{ext}"
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            target.write_bytes(_plain(data, header))
 
 
 def _split(template: str) -> tuple[str, str] | None:

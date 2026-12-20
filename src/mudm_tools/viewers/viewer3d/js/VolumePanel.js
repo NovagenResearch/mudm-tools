@@ -7,13 +7,15 @@
  * as its summary, open while one of its channels shows, then one row per channel of that volume,
  * as the 2D viewer's channel rows: a checkbox shows the channel (at most the set's maxSlots
  * channels in the whole scene at a time; one more is refused, snaps back unchecked and the panel
- * says why), a colour swatch cycles the palette on click, the name, and an opacity slider.
+ * says why), a colour swatch opens the colours to choose from (the palette, or any other), the name,
+ * and an opacity slider.
  * Mode, ramp and opacity are set once, for every volume; so is the raster zoom, a check control
  * that shows another level of the pyramid (the finest that fits the GPU is chosen at load). A load
  * error (showError) goes in the same note line the refusal uses; with no volume loaded the panel
  * shows only its heading and the note.
  */
 import { PALETTE } from './VolumeLayer.js';
+import { closeColorPicker, toggleColorPicker } from './ColorPicker.js';
 
 const MODE_OPTIONS = [['mip', 'Maximum intensity'], ['ramp', 'Ramp']];
 
@@ -23,10 +25,18 @@ const NOTE_STYLE = 'color:#f0b070;margin:4px 0';
 // A channel row's fixed markup; the channel's name goes in through textContent.
 const CHANNEL_ROW =
     '<input type="checkbox" style="margin:0;accent-color:#6fdfaf">' +
-    '<span class="swatch" title="Click to change the colour" style="flex:none;display:inline-block;' +
+    '<span class="swatch" title="Click to choose the colour" style="flex:none;display:inline-block;' +
     'width:12px;height:12px;border-radius:2px;cursor:pointer;border:1px solid rgba(255,255,255,0.6)"></span>' +
     '<span class="label" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>' +
     '<input type="range" min="0" max="100" step="1" title="Opacity" style="accent-color:#6fdfaf">';
+
+/** `#rrggbb` of a 0..1 RGB tint, and back. */
+function hexOf(tint) {
+    return '#' + tint.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('');
+}
+function tintOf(hex) {
+    return [1, 3, 5].map(k => parseInt(hex.substr(k, 2), 16) / 255);
+}
 
 /** CSS colour of a 0..1 RGB tint. */
 function cssColor([r, g, b]) {
@@ -54,6 +64,7 @@ export class VolumePanel {
      * loaded only the heading and the note show.
      */
     show() {
+        closeColorPicker();   // its swatch goes with the rows
         this.container.replaceChildren();
         const heading = document.createElement('summary');
         heading.textContent = 'Volume';
@@ -133,6 +144,7 @@ export class VolumePanel {
 
     /** Hide the panel and forget its controls and any error. */
     hide() {
+        closeColorPicker();
         this._error = null;
         this.container.hidden = true;
         this.container.replaceChildren();
@@ -147,7 +159,7 @@ export class VolumePanel {
 
     /**
      * One channel's row (returned, for its volume's group): checkbox, colour swatch (click: the
-     * palette's next colour), name and opacity slider. A checkbox stays disabled while its
+     * colours to choose from), name and opacity slider. A checkbox stays disabled while its
      * channel's zoom 0 loads (first enable only).
      * @param {import('./VolumeLayer.js').VolumeLayer} layer - the volume the channel belongs to
      * @param {{name: string, visible: boolean, tint: number[], opacity: number}} channel
@@ -192,11 +204,12 @@ export class VolumePanel {
             });
         });
         swatch.addEventListener('click', () => {
-            const i = PALETTE.findIndex(c => c.every((v, k) => v === tint[k]));   // -1 (not in it) starts over
-            tint = PALETTE[(i + 1) % PALETTE.length];
-            swatch.style.background = cssColor(tint);
-            layer.setChannelTint(channel.name, tint);
-            this.requestRender();
+            toggleColorPicker(swatch, PALETTE.map(hexOf), hexOf(tint), color => {
+                tint = tintOf(color);
+                swatch.style.background = cssColor(tint);
+                layer.setChannelTint(channel.name, tint);
+                this.requestRender();
+            });
         });
         opacity.addEventListener('input', () => {
             layer.setChannelOpacity(channel.name, opacity.value / 100);

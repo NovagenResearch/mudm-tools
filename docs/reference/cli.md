@@ -337,7 +337,7 @@ uv run mudm-serve \
     ├── metadata.json                 # older shape: {name, um_per_px, bounds_um, raster{}, vectors{}}
     ├── raster/{z}/{x}/{y}.png        # DAPI raster pyramid
     ├── vectors/{z}/{x}/{y}.pbf       # multi-layer MVT (path from metadata.vectors.path)
-    ├── gene_list.json                # optional: gene-filter dropdown values
+    ├── gene_list.json                # optional: the names the gene filter offers
     └── gene_colormap.json            # optional: gene category colors
 # datasets.json is synthesized on the fly at GET /tiles2d/datasets.json
 ```
