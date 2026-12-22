@@ -1,5 +1,7 @@
 dist/
 build/
+# not the vendored three.js folder of that name: the 3D viewer loads its two files
+!src/mudm_tools/viewers/viewer3d/js/vendor/three/build/
 *.egg-info/
 __pycache__/
 *.pyc

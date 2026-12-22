@@ -4,6 +4,8 @@ The faults a default page must not have are run in node: the deck page's own scr
 around it stood in for (a DOM made from the page's body, deck.gl's classes, the server behind fetch).
 """
 
+import base64
+import io
 import json
 import re
 import shutil
@@ -207,6 +209,8 @@ const ticks = (box) => box.querySelectorAll('.filter-value-item').map((label) =>
   label, box: label.querySelector('input'), name: label.querySelectorAll('span').map((x) => x.textContent).join(''),
 }));
 const tick = async (t, on) => { t.box.checked = on; t.box.fire('change'); await settle(); };
+const titleOf = (box) => box.querySelector('.color-legend').querySelector('h4');
+const until = async (done) => { for (let i = 0; i < 300 && !done(); i++) await settle(); assert.ok(done(), 'it never came'); };
 const TOP = [224, 41, 41, 230], DIM = [26, 26, 26, 31];
 """
 
@@ -224,15 +228,16 @@ assert.equal(byId('cells-title').textContent, 'Cells');
 assert.equal(byId('points-section').hidden, true);
 assert.equal(byId('layer-panel').querySelectorAll('.search-select').filter((b) => b.style.display !== 'none').length, 0);
 
-// Color by: Original and the dataset's categories; it opens on the categories, and the legend shows them.
+// Color by: None and the dataset's categories; it opens on the categories, and the legend shows them.
 const colorBy = byId('color-by-select');
-assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['category', 'Cell type (2)']]);
+assert.deepEqual(optionsOf(colorBy), [['original', 'None'], ['category', 'Cell type (2)']]);
 assert.equal(colorBy.value, 'category');
 assert.deepEqual(legendOf(cellsBox()), { title: 'Cell type', items: [['T cell', '#ff0000'], ['B cell', '#00ff00']] });
+assert.ok(!titleOf(cellsBox()).classList.contains('legend-name'));
 assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 115]);
 assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 255]);
 
-// Original: the layer's colour as an outline, no legend.
+// None: the layer's colour as an outline, no legend.
 await pick(colorBy, 'original');
 assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 136, 0, 0]);
 assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [255, 136, 0, 204]);
@@ -339,9 +344,9 @@ assert.equal(drawn(cellOf()), 1);                                   // the cells
 await pick(groups, '');
 assert.equal(drawn(spot('ACTB')), 1);
 
-// Color by: Original and one entry per store, the gene store first; no categories of features, so no Filter by.
+// Color by: None and one entry per store, the gene store first; no categories of features, so no Filter by.
 const colorBy = byId('color-by-select');
-assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['store:genes', 'Gene (range)'], ['store:proteins', 'Protein (range)']]);
+assert.deepEqual(optionsOf(colorBy), [['original', 'None'], ['store:genes', 'Gene (range)'], ['store:proteins', 'Protein (range)']]);
 assert.equal(colorBy.value, 'original');
 assert.equal(legendOf(cellsBox()), null);
 assert.equal(cellsBox().querySelector('.feature-filter-select'), null);
@@ -352,7 +357,7 @@ await pick(colorBy, 'store:genes');
 assert.equal(colourBox.style.display, '');
 assert.deepEqual(optionsOf(names), [['', 'Select gene…'], ['CD3E', 'CD3E'], ['ACTB', 'ACTB']]);
 assert.equal(env().cells.mode, 'value');
-assert.deepEqual(fill(cellOf()), [255, 136, 0, 0]);                 // no name yet: drawn as Original
+assert.deepEqual(fill(cellOf()), [255, 136, 0, 0]);                 // no name yet: drawn as with None
 assert.deepEqual(line(cellOf()), [255, 136, 0, 204]);
 await pick(colorBy, 'store:proteins');
 assert.deepEqual(optionsOf(names), [['', 'Select protein…'], ['CD45', 'CD45']]);
@@ -399,7 +404,7 @@ serveAs('B', [CELLS]);
 await openPage();
 
 const colorBy = byId('color-by-select');
-assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['inline:total', 'Total counts (range)'], ['inline:name', 'Gene (range)']]);
+assert.deepEqual(optionsOf(colorBy), [['original', 'None'], ['inline:total', 'Total counts (range)'], ['inline:name', 'Gene (range)']]);
 const range = cellsBox().querySelector('.color-by-range');
 assert.equal(range.style.display, 'none');
 
@@ -412,7 +417,9 @@ assert.equal(range.style.display, '');
 assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 300');
 assert.deepEqual(range.querySelectorAll('.filter-numeric-label').map((l) => l.textContent), ['≥', '≤']);
 assert.deepEqual(legendOf(cellsBox()), { title: 'Total counts',
-  items: [['0', '#2929e0'], ['4.69', '#29e0e0'], ['37.5', '#29e029'], ['127', '#e0e029'], ['300', '#e02929']] });
+  items: [['> 0', '#2929e0'], ['4.69', '#29e0e0'], ['37.5', '#29e029'], ['127', '#e0e029'], ['300', '#e02929'],
+          ['0 or no value', '#1a1a1a']] });
+assert.ok(!titleOf(cellsBox()).classList.contains('legend-name'));   // a title that is not a name
 assert.equal(cellsBox().querySelector('.search-select').style.display, 'none');
 
 // The range inputs: a value outside them is dim, and the legend says so.
@@ -420,14 +427,14 @@ const [low, high] = range.querySelectorAll('.filter-numeric-input');
 low.value = '200'; low.fire('change'); await settle();
 assert.deepEqual(fill(cellOf({ total_counts: 100 })), DIM);
 assert.deepEqual(fill(cellOf({ total_counts: 300 })), TOP);
-assert.deepEqual(legendOf(cellsBox()).items[5], ['out of range', '#1a1a1a']);
+assert.deepEqual(legendOf(cellsBox()).items[5], ['0, no value or out of range', '#1a1a1a']);
 high.value = '250'; high.fire('change'); await settle();
 assert.deepEqual(fill(cellOf({ total_counts: 300 })), DIM);
 low.value = ''; low.fire('change'); high.value = 'x'; high.fire('change'); await settle();
 assert.deepEqual(fill(cellOf({ total_counts: 100 })), [...fill(cellOf({ total_counts: 100 })).slice(0, 3), 230]);
-assert.equal(legendOf(cellsBox()).items.length, 5);
+assert.deepEqual(legendOf(cellsBox()).items[5], ['0 or no value', '#1a1a1a']);
 
-// A name carried in the tiles: the search box lists the dataset's names; until one is chosen, Original.
+// A name carried in the tiles: the search box lists the dataset's names; until one is chosen, as with None.
 await pick(colorBy, 'inline:name');
 assert.equal(range.style.display, 'none');
 assert.equal(legendOf(cellsBox()), null);
@@ -438,8 +445,9 @@ await pick(names, 'CD3E');
 assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}' })), TOP);
 assert.deepEqual(fill(cellOf({ expression: '{"ACTB":1}' })), DIM);
 assert.equal(legendOf(cellsBox()).title, 'CD3E');
+assert.ok(titleOf(cellsBox()).classList.contains('legend-name'));   // a name keeps its case
 assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 1');
-// No name again: Original, no legend.
+// No name again: as with None, no legend.
 await pick(names, '');
 assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}' })), [255, 136, 0, 0]);
 assert.equal(legendOf(cellsBox()), null);
@@ -468,6 +476,125 @@ console.log('ok');
     ids=["categories", "points-and-stores", "values"],
 )
 def test_the_layer_panel_sections(scenario):
+    _run(_page_module(), scenario)
+
+
+# ---- Stores read as the browser reads them: Parquet files, by HTTP range. A wide store (one column per name)
+# with a long gene store beside it in the same block.
+def _parquet(columns: dict) -> str:
+    """A small Parquet file as base64 text."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    sink = io.BytesIO()
+    pq.write_table(pa.table(columns), sink, compression="NONE")
+    return base64.b64encode(sink.getvalue()).decode()
+
+
+def _store_files() -> dict[str, str]:
+    ids = [str(i) for i in range(1, 201)]
+    # m_small: cell 1 has zero, cells 2..199 rise to 0.00995, cell 200 is one bright cell (0.5)
+    small = [0.0] + [i / 200 * 0.01 for i in range(2, 200)] + [0.5]
+    return {
+        "__WIDE__": _parquet({"cell_id": ids, "m_small": small, "m_big": [10.0 * i for i in range(1, 201)]}),
+        "__LONG__": _parquet({
+            "cell_id": ["1", "2", "3", "2"],
+            "gene": ["GENE_A", "GENE_A", "GENE_A", "GENE_B"],
+            "count": [5, 9, 2, 4],
+        }),
+        "__TERMS__": _parquet({"gene": ["GENE_A", "GENE_B"]}),
+    }
+
+
+_SECTIONS_STORE_FILES = _SECTIONS_PREAMBLE + r"""
+// Files of the server, read whole or by range.
+const files = new Map();
+const plainFetch = globalThis.fetch;
+globalThis.fetch = async (url, init = {}) => {
+  const bytes = files.get(String(url));
+  if (!bytes) return plainFetch(url, init);
+  requests.push(String(url));
+  if ((init.method || 'GET') === 'HEAD') return { ok: true, status: 200, headers: new Headers({ 'Content-Length': String(bytes.length) }) };
+  const range = /bytes=(\d+)-(\d*)/.exec(new Headers(init.headers || {}).get('Range') || '');
+  const a = range ? +range[1] : 0, b = range && range[2] !== '' ? +range[2] : bytes.length - 1;
+  const part = bytes.slice(a, b + 1);
+  return { ok: true, status: range ? 206 : 200, body: {}, headers: new Headers({ 'Content-Length': String(part.length) }),
+           arrayBuffer: async () => part.buffer };
+};
+const serveFile = (url, base64) => files.set(url, Uint8Array.from(Buffer.from(base64, 'base64')));
+
+datasets('W');
+const PARQUET = 'application/vnd.apache.parquet';
+serveAs('W', [CELLS], { top: { facets: { layer: 'cells', key: 'cell_id', storage: 'asset', layout: 'wide',
+  fields: { m_small: 'float', m_big: 'float' },
+  assets: [
+    { role: 'facets', name: 'markers', href: 'facets/markers.parquet', media_type: PARQUET, layout: 'wide', title: 'Stain' },
+    { role: 'facets', name: 'expression', href: 'facets/expression.parquet', media_type: PARQUET, layout: 'long', facet: 'gene',
+      key: 'cell_id', value: 'count', terms: { href: 'facets/expression_terms.parquet', key: 'gene' } },
+  ] } } });
+serveFile('/tiles2d/W/facets/markers.parquet', '__WIDE__');
+serveFile('/tiles2d/W/facets/expression.parquet', '__LONG__');
+serveFile('/tiles2d/W/facets/expression_terms.parquet', '__TERMS__');
+await openPage();
+
+// The long store of a wide block is offered too, the gene store first; the wide entry has the store's title.
+const colorBy = byId('color-by-select');
+assert.deepEqual(optionsOf(colorBy), [['original', 'None'], ['store:expression', 'Gene (range)'], ['wide', 'Stain (range)']]);
+const names = byId('color-by-name');
+const range = cellsBox().querySelector('.color-by-range');
+
+// The wide store. Its values are far below 1: the ramp ends at the 99th percentile of the positive ones, so
+// one bright cell does not flatten it and the others are not all the bottom colour.
+await pick(colorBy, 'wide');
+assert.deepEqual(optionsOf(names), [['', 'Select stain…'], ['m_big', 'm_big'], ['m_small', 'm_small']]);
+await pick(names, 'm_small');
+await until(() => env().cells.values);
+assert.ok(Math.abs(env().cells.max - 0.00995) < 1e-9, String(env().cells.max));
+assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 0.00995');
+assert.deepEqual(fill(cellOf({ cell_id: '199' })), TOP);
+assert.deepEqual(fill(cellOf({ cell_id: '200' })), TOP);            // the bright cell: past the top
+assert.deepEqual(fill(cellOf({ cell_id: '1' })), DIM);              // zero
+assert.deepEqual(fill(cellOf({ cell_id: 'none' })), DIM);           // no value
+const mid = fill(cellOf({ cell_id: '100' }));
+assert.notDeepEqual(mid, DIM); assert.notDeepEqual(mid, TOP);
+// The legend names what is not filled, and the name keeps its case.
+const legend = legendOf(cellsBox());
+assert.equal(legend.title, 'm_small');
+assert.ok(titleOf(cellsBox()).classList.contains('legend-name'));
+assert.deepEqual(legend.items.map((i) => i[0]), ['> 0', '0.000155', '0.00124', '0.0042', '0.00995', '0 or no value']);
+assert.deepEqual(legend.items[5], ['0 or no value', '#1a1a1a']);
+
+// The long gene store: its names come from its own table of names; counts end at the largest.
+await pick(colorBy, 'store:expression');
+await until(() => names.querySelectorAll('option').length > 1);
+assert.deepEqual(optionsOf(names), [['', 'Select gene…'], ['GENE_A', 'GENE_A'], ['GENE_B', 'GENE_B']]);
+await pick(names, 'GENE_A');
+await until(() => env().cells.values);
+assert.equal(env().cells.max, 9);
+assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 9');
+assert.deepEqual(fill(cellOf({ cell_id: '2' })), TOP);
+assert.deepEqual(fill(cellOf({ cell_id: '4' })), DIM);              // no row in the store
+// Hovering a cell shows the chosen name's value from the long store, in a wide block as in a long one.
+const hoverText = (id) => { vectorLayer().props.onHover({ object: cellOf({ cell_id: id }), index: -1 }); return byId('info-content').textContent; };
+assert.match(hoverText('2'), /GENE_A \(facet\): 9$/);   // a gene store's row is labelled so
+assert.match(hoverText('4'), /GENE_A \(facet\): 0$/);
+// With a column of the wide store chosen, no value of the gene store is shown (the wide store's values have a
+// row of their own, "markers", when the store is small enough to be read whole).
+await pick(colorBy, 'wide');
+await pick(names, 'm_big');
+await until(() => env().cells.values && env().cells.max > 100);
+assert.doesNotMatch(hoverText('2'), /GENE_A|\(facet\)/);        // nor the column as if it were a gene
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_cells_are_coloured_from_store_files():
+    scenario = _SECTIONS_STORE_FILES
+    for mark, content in _store_files().items():
+        assert scenario.count(mark) == 1, mark
+        scenario = scenario.replace(mark, content)
     _run(_page_module(), scenario)
 
 
@@ -542,8 +669,8 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=12"' in index
-    assert 'href="css/deck.css?v=5"' in index
+    assert 'src="js/deck/main.js?v=13"' in index
+    assert 'href="css/deck.css?v=6"' in index
     assert 'src="js/main.js?v=45"' in _text(V2 / "leaflet.html")
 
 
@@ -2055,3 +2182,44 @@ def test_the_leaflet_page_loads_a_dataset_with_a_per_plane_source_as_without_it(
     script = "\n".join(whole(n) for n in ("_sliceTok", "_vectorUrl", "_realLayers"))
     assert "vectors_planes" not in leaflet  # the Leaflet page reads the plain source only
     _run(script, _LEAFLET_PLANES, "leaflet.html")
+
+
+# ---- The channel rows at the top left have a label.
+_CHANNEL_LIST_LABEL = _PLANES_PREAMBLE + r"""
+datasets('S', 'M', 'P');
+serveAs('S', planesStack('S'));                                   // a stack with one channel
+serveAs('M', planesStack('M', (d) => {
+  d.rasters.push({ id: '488', name: 'Membrane', path: 'raster/488/{d}/{z}/{x}/{y}.png', image_size_px: [1024, 768],
+                   max_zoom: 2, tile_size: 256 });
+  return d;
+}));
+serve('P');                                                        // one plain image: no channel rows
+await openPage();
+
+// The channel rows (top left) are labelled as the image's row in the layer panel is.
+const slot = byId('channel-control');
+const title = () => slot.querySelector('.ch-title');
+const imageRow = () => byId('layer-toggles').querySelectorAll('.layer-toggle')[0].textContent;
+assert.equal(title().textContent, 'Image');
+assert.ok(imageRow().includes('Image'));
+// It stands over the rows it names, under the slice slider.
+const parts = () => slot.querySelector('.zslice-ctrl').childNodes.filter((n) => n.nodeType === 1);
+const at = (found) => parts().indexOf(found);
+assert.ok(at(byId('z-sl')) < at(title()) && at(title()) < at(slot.querySelector('.ch-rows')));
+
+choose('M'); await settle();
+assert.equal(title().textContent, 'Image channels');
+assert.ok(imageRow().includes('Image channels'));
+assert.equal(slot.querySelectorAll('.ch-title').length, 1);
+assert.equal(slot.querySelectorAll('.ch-row').length, 2);
+
+choose('P'); await settle();
+assert.equal(slot.querySelector('.ch-title'), null);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_the_channel_list_has_a_label():
+    _run(_page_module(), _CHANNEL_LIST_LABEL)
+    assert ".zslice-ctrl .ch-title {" in _text(V2 / "css" / "deck.css")   # it has a style of its own

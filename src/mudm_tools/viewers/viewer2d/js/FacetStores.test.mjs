@@ -111,6 +111,15 @@ test('the ramp of any other store ends at the 99th percentile of its positive va
   assert.equal(rampMax([], protein), 1);
 });
 
+test('a column of a wide store ends the same way, also when every value is below 1', () => {
+  const values = [0];
+  for (let i = 1; i <= 100; i++) values.push(i / 100000);   // 0.00001 .. 0.001
+  values.push(0.5);                                          // one bright cell
+  assert.equal(rampMax(values, {}), 100 / 100000);           // 101 positive values: the 100th smallest
+  assert.equal(rampMax([0, 0.002, 0.03], {}), 0.03);
+  assert.equal(rampMax([0, 0], {}), 1);
+});
+
 test('a stored value is shown divided by the store scale', () => {
   const [gene, protein] = longStores(twoStores);
   assert.equal(shownValue(125, protein), 12.5);

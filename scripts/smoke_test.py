@@ -41,4 +41,16 @@ if "--require-rust" in sys.argv:
     gen3d = StreamingTileGenerator(min_zoom=0, max_zoom=2)
     print("3D generator OK")
 
+# The bundled viewers: every file a page or a script of theirs names is in the installed package.
+from mudm_tools.serve import missing_viewer_files
+
+for kind in ("2d", "3d"):
+    missing = missing_viewer_files(kind)
+    if missing:
+        print(f"FAIL: the {kind} viewer names files the installed package does not hold:")
+        for entry in missing:
+            print(f"  {entry}")
+        sys.exit(1)
+    print(f"{kind} viewer files OK")
+
 print("All checks passed.")

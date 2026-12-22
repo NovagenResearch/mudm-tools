@@ -194,6 +194,120 @@ def _stamp_html(text: str, version: str) -> str:
     return _HTML_SCRIPT_RE.sub(fix, text)
 
 
+_HTML_LINK_RE = re.compile(r"""<link\b[^>]*?\shref\s*=\s*(["'])([^"'\n]+)\1""", re.IGNORECASE)
+_HTML_IMPORTMAP_RE = re.compile(
+    r"""<script\b[^>]*\btype\s*=\s*["']importmap["'][^>]*>(.*?)</script>""", re.IGNORECASE | re.DOTALL
+)
+_JS_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+# A module asked for while the page runs: `import('./x.js')`, also through the viewer's `withVersion(`.
+_JS_DYNAMIC_RE = re.compile(r"""\bimport\s*\(\s*(?:withVersion\s*\(\s*)?(['"])(\.{1,2}/[^'"\n]+)\1""")
+# A file addressed beside the script (a worker) or beside the page.
+_JS_URL_RE = re.compile(
+    r"""\bnew\s+URL\s*\(\s*(?:withVersion\s*\(\s*)?(['"])([^'"\n]+)\1[^\n;]*?\b(import\.meta\.url|document\.baseURI)"""
+)
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _local_path(ref: str) -> str | None:
+    """The file part of a reference a page or script makes to a file of the viewer, or None when it
+    points elsewhere (another site, a data URL, an address from the site's root)."""
+    if not ref or ref.startswith(("/", "#")) or _SCHEME_RE.match(ref):
+        return None
+    return ref.split("?", 1)[0].split("#", 1)[0] or None
+
+
+def missing_viewer_files(kind: str, root: str | Path | None = None) -> list[str]:
+    """Return the local files the bundled viewer `kind` ('3d' or '2d') names but does not hold.
+
+    An empty list means the viewer is complete. A viewer with a file missing still serves its page;
+    it fails in the browser, so a packaging check calls this (the release smoke test does). `root`
+    checks a copy of the viewer in another folder instead of the bundled one.
+
+    Looked at: in every `*.html` of the viewer's folder the script `src` values, the `<link href>`
+    values and the targets of the import map; in every `.js`/`.mjs` file (unit tests `*.test.mjs`
+    left out) the static imports and re-exports, `import('./x.js')`, and `new URL('x', import.meta.url)`
+    or `new URL('x', document.baseURI)`. A name that is not a path (`three`) is looked up in the
+    page's import map. References to other sites and query strings are ignored.
+
+    Each entry reads `<file>: <reference>`, both relative to the viewer's folder, with
+    ` -> <file>` after a name that the import map resolves, and `(not in the page's import map)`
+    after one it does not. The list is sorted.
+    """
+    base = Path(root) if root is not None else get_viewer_dir(kind)
+    base = base.resolve()
+    missing: set[str] = set()
+    imports: dict[str, str] = {}
+
+    def rel(path: Path) -> str:
+        try:
+            return path.resolve().relative_to(base).as_posix()
+        except ValueError:
+            return path.as_posix()
+
+    for page in sorted(base.glob("*.html")):
+        html = page.read_text(encoding="utf-8")
+        refs = [m.group(3) for m in _HTML_SCRIPT_RE.finditer(html)]
+        refs += [m.group(2) for m in _HTML_LINK_RE.finditer(html)]
+        for ref in refs:
+            local = _local_path(ref)
+            if local is not None and not (base / local).is_file():
+                missing.add(f"{page.name}: {local}")
+        for block in _HTML_IMPORTMAP_RE.finditer(html):
+            try:
+                mapped = json.loads(block.group(1)).get("imports", {})
+            except (ValueError, AttributeError):
+                continue
+            for name, target in mapped.items():
+                local = _local_path(str(target))
+                if local is None:
+                    continue
+                local = local[2:] if local.startswith("./") else local
+                imports[name] = local
+                there = (base / local).is_dir() if name.endswith("/") else (base / local).is_file()
+                if not there:
+                    missing.add(f"{page.name}: {local}")
+
+    def mapped_file(spec: str) -> str | None:
+        if spec in imports:
+            return imports[spec]
+        prefixes = [k for k in imports if k.endswith("/") and spec.startswith(k)]
+        if not prefixes:
+            return None
+        key = max(prefixes, key=len)
+        return imports[key] + spec[len(key) :]
+
+    for script in sorted(p for p in base.rglob("*") if p.suffix in (".js", ".mjs")):
+        if script.name.endswith(".test.mjs") or not script.is_file():
+            continue
+        text = _JS_BLOCK_COMMENT_RE.sub("", script.read_text(encoding="utf-8", errors="replace"))
+        here = rel(script)
+        specs = [m.group(3) for m in _JS_FROM_RE.finditer(text)] + [m.group(3) for m in _JS_BARE_RE.finditer(text)]
+        for found in _JS_DYNAMIC_RE.finditer(text):
+            line = text[text.rfind("\n", 0, found.start()) + 1 : found.start()]
+            if "//" not in line:
+                specs.append(found.group(2))
+        for spec in specs:
+            if spec.startswith(("./", "../")):
+                local = _local_path(spec)
+                if local is not None and not (script.parent / local).is_file():
+                    missing.add(f"{here}: {local}")
+            elif _local_path(spec) is not None:  # a bare name: the page's import map says where it is
+                target = mapped_file(spec.split("?", 1)[0])
+                if target is None:
+                    missing.add(f"{here}: {spec} (not in the page's import map)")
+                elif not (base / target).is_file():
+                    missing.add(f"{here}: {spec} -> {target}")
+        for found in _JS_URL_RE.finditer(text):
+            line = text[text.rfind("\n", 0, found.start()) + 1 : found.start()]
+            local = _local_path(found.group(2))
+            if "//" in line or local is None:
+                continue
+            folder = script.parent if found.group(3) == "import.meta.url" else base
+            if not (folder / local).is_file():
+                missing.add(f"{here}: {local}")
+    return sorted(missing)
+
+
 def export_viewer(kind: str, dest: str | Path, version: str | None = None) -> Path:
     """Copy the bundled viewer `kind` ('3d' or '2d') to `dest` for publishing; return the file list's path.
 

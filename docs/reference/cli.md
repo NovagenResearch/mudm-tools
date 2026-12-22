@@ -501,6 +501,10 @@ The serve entry point and viewer resolver are documented below.
     options:
       show_root_heading: true
 
+::: mudm_tools.serve.missing_viewer_files
+    options:
+      show_root_heading: true
+
 ::: mudm_tools.converters.cli
     options:
       show_root_heading: true

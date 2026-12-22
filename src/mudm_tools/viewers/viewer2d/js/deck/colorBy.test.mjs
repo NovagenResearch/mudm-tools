@@ -82,18 +82,18 @@ const GENES = { role: 'facets', facet: 'gene', href: 'genes.parquet', media_type
 const PROTEINS = { role: 'facets', facet: 'protein', href: 'proteins.parquet', media_type: 'application/vnd.apache.parquet',
                    name: 'proteins', value: 'intensity', value_scale: 100 };
 
-test('Color by offers Original, the categories, and one entry per store', () => {
+test('Color by offers None (the layer as it is), the categories, and one entry per store', () => {
     const none = colorByEntries(meta([cells]), []);
-    assert.deepEqual(none.map((e) => [e.key, e.label, e.mode]), [['original', 'Original', 'original']]);
+    assert.deepEqual(none.map((e) => [e.key, e.label, e.mode]), [['original', 'None', 'original']]);
 
     const typed = colorByEntries(meta([cells]), [{ name: 'T cell' }, { name: 'B cell' }], 'Cell type');
     assert.deepEqual(typed.map((e) => [e.key, e.label, e.mode]),
-        [['original', 'Original', 'original'], ['category', 'Cell type (2)', 'category']]);
+        [['original', 'None', 'original'], ['category', 'Cell type (2)', 'category']]);
 
     // long stores: the gene store first, whatever the order of the assets
     const long = colorByEntries(meta([cells], { facets: { layer: 'cells', layout: 'long', assets: [PROTEINS, GENES] } }), []);
     assert.deepEqual(long.map((e) => [e.key, e.label, e.mode]),
-        [['original', 'Original', 'original'], ['store:genes', 'Gene (range)', 'value'], ['store:proteins', 'Protein (range)', 'value']]);
+        [['original', 'None', 'original'], ['store:genes', 'Gene (range)', 'value'], ['store:proteins', 'Protein (range)', 'value']]);
     assert.equal(long[1].store.name, 'genes');
     assert.equal(long[1].primary, true);
     assert.equal(long[2].store.scale, 100);
@@ -101,17 +101,34 @@ test('Color by offers Original, the categories, and one entry per store', () => 
 
     // a wide store: one entry, its names are the columns
     const wide = colorByEntries(meta([cells], { facets: { layer: 'cells', layout: 'wide', fields: { CD8: 'float', CD4: 'float' } } }), []);
-    assert.deepEqual(wide.map((e) => [e.key, e.label]), [['original', 'Original'], ['wide', 'Marker (range)']]);
+    assert.deepEqual(wide.map((e) => [e.key, e.label]), [['original', 'None'], ['wide', 'Marker (range)']]);
     assert.deepEqual(wide[1].names, ['CD4', 'CD8']);
     assert.equal(wide[1].nameLabel, 'marker');
     // a wide store without columns has nothing to colour by
     assert.equal(colorByEntries(meta([cells], { facets: { layout: 'wide', fields: {} } }), []).length, 1);
+    // the wide store's own title names its entry
+    const PARQUET = 'application/vnd.apache.parquet';
+    const titled = colorByEntries(meta([cells], { facets: { layer: 'cells', layout: 'wide', fields: { CD8: 'float' },
+        assets: [{ role: 'facets', name: 'markers', href: 'markers.parquet', media_type: PARQUET, layout: 'wide', title: 'Stain' }] } }), []);
+    assert.deepEqual(titled.map((e) => [e.key, e.label]), [['original', 'None'], ['wide', 'Stain (range)']]);
+    assert.equal(titled[1].nameLabel, 'stain');
+    // a wide block that also has long stores offers them too: the gene store first, then the wide one, then the others
+    const mixed = colorByEntries(meta([cells], { facets: { layer: 'cells', layout: 'wide', fields: { CD8: 'float' }, assets: [
+        { role: 'facets', name: 'markers', href: 'markers.parquet', media_type: PARQUET, layout: 'wide' },
+        { role: 'facets', name: 'proteins', href: 'proteins.parquet', media_type: PARQUET, layout: 'long', facet: 'protein', value: 'intensity' },
+        { role: 'facets', name: 'expression', href: 'expression.parquet', media_type: PARQUET, layout: 'long', facet: 'gene' },
+        { role: 'facets', name: 'terms', href: 'terms.parquet', media_type: PARQUET, layout: 'wide', key: 'gene', facet: 'gene' },
+    ] } }), []);
+    assert.deepEqual(mixed.map((e) => [e.key, e.label]),
+        [['original', 'None'], ['store:expression', 'Gene (range)'], ['wide', 'Marker (range)'], ['store:proteins', 'Protein (range)']]);
+    assert.equal(mixed[1].primary, true);
+    assert.equal(mixed[1].store.href, 'expression.parquet');
 });
 
 test('the inline layouts offer the total and the names carried in the tiles', () => {
     const legacy = colorByEntries(meta([cells], { expression_lod: { enabled: true } }), []);
     assert.deepEqual(legacy.map((e) => [e.key, e.label, e.mode]),
-        [['original', 'Original', 'original'], ['inline:total', 'Total counts (range)', 'value'], ['inline:name', 'Gene (range)', 'value']]);
+        [['original', 'None', 'original'], ['inline:total', 'Total counts (range)', 'value'], ['inline:name', 'Gene (range)', 'value']]);
     assert.equal(legacy[1].total, true);
     assert.equal(legacy[2].inline, true);
     const inline = colorByEntries(meta([cells], { facets: { storage: 'inline' } }), []);
@@ -119,19 +136,24 @@ test('the inline layouts offer the total and the names carried in the tiles', ()
     assert.equal(colorByEntries(meta([cells], { expression_lod: { enabled: false } }), []).length, 1);
 });
 
-test('a dataset opens on its categories when it has them, else on Original', () => {
+test('a dataset opens on its categories when it has them, else on None', () => {
     assert.equal(firstEntry(colorByEntries(meta([cells]), [{ name: 'T cell' }], 'Cell type')).key, 'category');
     assert.equal(firstEntry(colorByEntries(meta([cells], { facets: { layout: 'long', assets: [GENES] } }), [])).key, 'original');
 });
 
 test('the legend of a value shows five stops of the ramp, as the cells are coloured', () => {
+    // Five stops of the ramp, then what is not filled: a cell with zero or without a value (and, while a range
+    // is typed, one outside it). The lowest stop is the colour just above zero, so it is not labelled 0.
     const items = valueLegend(64, {});
-    assert.deepEqual(items.map((i) => i.label), ['0', '1', '8', '27', '64']);          // the cube of the ramp position
-    assert.deepEqual(items.map((i) => i.color), [0, 0.25, 0.5, 0.75, 1].map(rampHex));
-    assert.deepEqual(valueLegend(6400, { scale: 100 }).map((i) => i.label), ['0', '1', '8', '27', '64']);
+    assert.deepEqual(items.map((i) => i.label), ['> 0', '1', '8', '27', '64', '0 or no value']);
+    assert.deepEqual(items.map((i) => i.color), ['#2929e0', '#29e0e0', '#29e029', '#e0e029', '#e02929', '#1a1a1a']);
+    assert.deepEqual(valueLegend(6400, { scale: 100 }).map((i) => i.label), ['> 0', '1', '8', '27', '64', '0 or no value']);
+    // values below 1 keep three digits
+    assert.deepEqual(valueLegend(0.0064, {}).map((i) => i.label), ['> 0', '0.0001', '0.0008', '0.0027', '0.0064', '0 or no value']);
     const ranged = valueLegend(64, { lo: 2 });
-    assert.deepEqual(ranged[5], { label: 'out of range', color: '#1a1a1a' });
-    assert.equal(valueLegend(64, { hi: 2 }).length, 6);
+    assert.deepEqual(ranged[5], { label: '0, no value or out of range', color: '#1a1a1a' });
+    assert.equal(ranged.length, 6);
+    assert.equal(valueLegend(64, { hi: 2 })[5].label, '0, no value or out of range');
 });
 
 test('a number is shown short', () => {
