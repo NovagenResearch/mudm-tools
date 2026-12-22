@@ -2,7 +2,7 @@
 //
 // What the layer panel's sections offer for a dataset: which layer the Cells section draws, what "Color by"
 // lists, which names "Filter by" lists, and what the legend shows. The wording and the behaviour are the 3D
-// viewer's ("Color by": Original first, then one entry per thing to colour by; "Filter by": nothing ticked shows
+// viewer's ("Color by": the uncoloured entry first, then one entry per thing to colour by; "Filter by": nothing ticked shows
 // everything, ticked names show only themselves).
 //
 // Pure functions, no DOM and no fetch.
@@ -74,7 +74,7 @@ export function groupLabel(metadata, colorMap) {
 }
 
 /**
- * The entries of "Color by" for the Cells section, in the order shown: Original, the categories when the
+ * The entries of "Color by" for the Cells section, in the order shown: None, the categories when the
  * dataset has them, then one per store. An entry is {key, label, mode} and, for a store, what names it and reads
  * it: `store` (a long store; `primary` for the one whose names are the dataset's name list), `wide` with
  * `names`, `total` (the inline total), `inline` (a name carried in the tiles); `nameLabel` is the word for one
@@ -82,26 +82,33 @@ export function groupLabel(metadata, colorMap) {
  */
 export function colorByEntries(metadata, features, label = 'Cell type') {
     const m = metadata || {};
-    const entries = [{ key: 'original', label: 'Original', mode: 'original' }];
+    // The first entry colours nothing: the layer as it is, its cells outlines in the layer's colour. (The 3D viewer
+    // calls its first entry "Original": a 3D feature has a colour of its own to go back to.)
+    const entries = [{ key: 'original', label: 'None', mode: 'original' }];
     if (features && features.length) {
         entries.push({ key: 'category', label: `${label} (${features.length})`, mode: 'category' });
     }
     const facets = m.facets;
     const nameWord = (_featureLabel(m) || 'Gene');
     if (facets && facets.storage !== 'inline') {
+        // An asset says its own layout, so a wide block can hold long stores too: the gene store comes first,
+        // then the wide store, then the other long stores.
+        const stores = longStores(facets);
+        const primary = primaryStore(stores);
+        const storeEntry = (store) => ({
+            key: 'store:' + store.name, label: store.label + ' (range)', mode: 'value', store,
+            primary: store === primary, nameLabel: store.label.toLowerCase(),
+        });
+        if (primary) entries.push(storeEntry(primary));
         if (facets.layout === 'wide') {
             const names = Object.keys(facets.fields || {}).sort();
-            if (names.length) entries.push({ key: 'wide', label: 'Marker (range)', mode: 'value', wide: true, names, nameLabel: 'marker' });
-        } else {
-            const stores = longStores(facets);
-            const primary = primaryStore(stores);
-            for (const store of (primary ? [primary] : []).concat(furtherStores(stores))) {
-                entries.push({
-                    key: 'store:' + store.name, label: store.label + ' (range)', mode: 'value', store,
-                    primary: store === primary, nameLabel: store.label.toLowerCase(),
-                });
+            const asset = (facets.assets || []).find((a) => a && a.layout === 'wide');   // the store facets.js reads
+            const title = (asset && asset.title) || 'Marker';
+            if (names.length) {
+                entries.push({ key: 'wide', label: title + ' (range)', mode: 'value', wide: true, names, nameLabel: title.toLowerCase() });
             }
         }
+        for (const store of furtherStores(stores)) entries.push(storeEntry(store));
     } else if (facets || (m.expression_lod && m.expression_lod.enabled)) {
         entries.push({ key: 'inline:total', label: 'Total counts (range)', mode: 'value', total: true });
         entries.push({ key: 'inline:name', label: nameWord + ' (range)', mode: 'value', inline: true, nameLabel: nameWord.toLowerCase() });
@@ -109,7 +116,7 @@ export function colorByEntries(metadata, features, label = 'Cell type') {
     return entries;
 }
 
-/** The entry a dataset opens on: its categories when it has them (the first view is by cell type), else Original. */
+/** The entry a dataset opens on: its categories when it has them (the first view is by cell type), else None. */
 export function firstEntry(entries) {
     return entries.find((e) => e.mode === 'category') || entries[0];
 }
@@ -130,9 +137,11 @@ export function valueLegend(max, { lo = null, hi = null, scale = null } = {}) {
     for (let i = 0; i <= 4; i++) {
         const t = i / 4;
         const v = max * t * t * t;
-        items.push({ label: shownNumber(scale ? v / scale : v), color: rampHex(t) });
+        // the lowest stop is the colour just above zero: a cell with zero itself is not filled
+        items.push({ label: i === 0 ? '> 0' : shownNumber(scale ? v / scale : v), color: rampHex(t) });
     }
-    if (lo != null || hi != null) items.push({ label: 'out of range', color: DIM_HEX });
+    const ranged = lo != null || hi != null;
+    items.push({ label: ranged ? '0, no value or out of range' : '0 or no value', color: DIM_HEX });
     return items;
 }
 

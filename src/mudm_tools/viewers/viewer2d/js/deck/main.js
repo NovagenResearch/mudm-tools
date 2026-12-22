@@ -13,7 +13,7 @@
 // model matrix instead (visgl/deck.gl#9355, #10265). With a deck.gl release that does this itself, the
 // `modelMatrix` and `coordinateOrigin` lines of _vectorSubLayer go.
 
-import { LayerPanel } from '../LayerPanel.js';
+import { LayerPanel, _rasterLabel } from '../LayerPanel.js';
 import { InfoPanel } from '../InfoPanel.js';
 import { PropertiesPanel } from '../PropertiesPanel.js';
 import { activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, loadDescriptor } from '../descriptor.js';
@@ -786,6 +786,7 @@ function _initChannels(m, id, stores) {
             _stepSlice();
         });
     }
+    _el('div', 'ch-title', box).textContent = _rasterLabel(m);   // the rows' label: the image row's in the layer panel
     const limit = _el('div', 'ch-limit', box);   // says why a seventh store channel was refused
     limit.hidden = true;
     const rows = _el('div', 'ch-rows', box);
@@ -1051,8 +1052,9 @@ function _setupSections(datasetId, colorMap) {
             },
             names(entry) {
                 if (entry.names) return Promise.resolve(entry.names);
-                if (entry.store && (entry.store.names || !entry.primary)) return facetStoreNames(datasetId, entry.store);
-                return names;   // the gene store without a list of its own, and the inline tags
+                // a store's names: its list, else its own table of names
+                if (entry.store && (entry.store.names || entry.store.terms || !entry.primary)) return facetStoreNames(datasetId, entry.store);
+                return names;   // the gene store with neither, and the inline tags
             },
             // Read the name's values before the cells are recoloured, so they change in one pass; they become the
             // shown ones only if this load is still the latest.
@@ -1072,7 +1074,7 @@ function _setupSections(datasetId, colorMap) {
                         max = rampMax(values.values(), entry.store);
                     } else if (entry.wide) {
                         values = await facetWideMap(datasetId, facets, name);
-                        values.forEach((v) => { if (v > max) max = v; });
+                        max = rampMax(values.values(), {});   // as an intensity: a marker's values can all be far below 1
                     } else if (entry.inline) {
                         max = _geneMaxInline(name);
                     } else {

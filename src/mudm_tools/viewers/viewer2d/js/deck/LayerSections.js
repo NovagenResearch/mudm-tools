@@ -55,10 +55,11 @@ function legend(parent) {
     box.style.display = 'none';
     return {
         element: box,
-        show(title, items) {
+        // `name`: the title is a name of the data (a gene, a marker), shown as it is written.
+        show(title, items, name = false) {
             empty(box);
             if (!items || !items.length) { box.style.display = 'none'; return; }
-            el('h4', '', box, title);
+            el('h4', name ? 'legend-name' : '', box, title);
             for (const item of items) {
                 const row = el('div', 'legend-item', box);
                 el('span', 'legend-swatch', row).style.background = item.color;
@@ -216,7 +217,7 @@ function colorBy(parent, { entries, first, categories, on }) {
     }
 
     // The values on show: the range inputs with what the ramp spans, and the legend.
-    function values(title, got) {
+    function values(title, got, name = false) {
         const scale = got.scale || null;
         empty(range);
         const row = el('div', 'filter-numeric-row', range);
@@ -233,12 +234,12 @@ function colorBy(parent, { entries, first, categories, on }) {
         const apply = () => {
             const lo = rangeValue(low.value, scale), hi = rangeValue(high.value, scale);
             on.range(lo, hi);
-            key.show(title, valueLegend(got.max, { lo, hi, scale }));
+            key.show(title, valueLegend(got.max, { lo, hi, scale }), name);
         };
         low.addEventListener('change', apply);
         high.addEventListener('change', apply);
         range.style.display = '';
-        key.show(title, valueLegend(got.max, { scale }));
+        key.show(title, valueLegend(got.max, { scale }), name);
     }
 
     async function choose(next) {
@@ -273,7 +274,7 @@ function colorBy(parent, { entries, first, categories, on }) {
         range.style.display = 'none';
         key.show(null, null);
         const got = await on.name(entry, name);
-        if (mine === turn && name && got) values(name, got);
+        if (mine === turn && name && got) values(name, got, true);
     });
 
     choose(first);

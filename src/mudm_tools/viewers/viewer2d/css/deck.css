@@ -91,6 +91,9 @@ body.without-webgl2 #info-panel { display: none; }
     border-radius: 4px;
     font: 12px sans-serif;
 }
+/* The rows' label, in the style of the layer panel's section titles. */
+.zslice-ctrl .ch-title { margin-top: 6px; font-size: 11px; color: #999; text-transform: uppercase; letter-spacing: 0.5px; }
+.zslice-ctrl .ch-title:first-child { margin-top: 0; }
 .zslice-ctrl .ch-row { display: flex; align-items: center; gap: 5px; margin-top: 4px; }
 .zslice-ctrl .ch-swatch {
     display: inline-block;
@@ -222,6 +225,7 @@ body.without-webgl2 #info-panel { display: none; }
     font-size: 11px; color: #999; text-transform: uppercase;
     letter-spacing: 0.5px; margin: 0 0 4px; font-weight: 600;
   }
+  .color-legend h4.legend-name { text-transform: none; letter-spacing: 0; }   /* a name of the data keeps its case */
   .legend-item {
     display: flex; align-items: center; gap: 6px;
     padding: 1px 0; white-space: nowrap;

@@ -161,9 +161,9 @@ export function withFacets(props, sel) {
     if (!f || !props || props.cell_id == null || props.layer_type !== f.layer) return props;
     const cid = String(props.cell_id);
     const out = Object.assign({}, props);
-    if (f.layout === 'wide') {
-        _withMarkers(out, sel.metadata, sel.datasetId, cid);
-    } else if (sel.gene && sameSelection(sel.valuesOf, sel.datasetId, sel.store, sel.gene)) {
+    if (f.layout === 'wide') _withMarkers(out, sel.metadata, sel.datasetId, cid);
+    // The chosen name's value: of a long store (a wide block can hold one too), or of the inline tags.
+    if ((sel.store || f.layout !== 'wide') && sel.gene && sameSelection(sel.valuesOf, sel.datasetId, sel.store, sel.gene)) {
         // Only from values loaded for this very selection: none while it loads or after a switch.
         const v = sel.values.get(cid);
         if (sel.store) out[hoverLabel(sel.store, sel.gene)] = shownValue(v, sel.store);
