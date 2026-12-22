@@ -33,6 +33,9 @@
   #pyramid-selector select:focus { border-color: #6fdfaf; outline: none; }
 
   /* Sidebar sections: details elements with the heading as the summary (see the markup). */
+  /* shared-panel-controls:begin
+     The folding sections and the filter, colour and opacity controls of the layer panel. The same text stands in
+     viewer3d/index.html and in viewer2d/css/deck.css, so the two viewers look alike; a test compares the two. */
   details.section {
     flex-shrink: 0;
     padding: 6px 12px 8px;
@@ -53,6 +56,100 @@
   details.section[open] > summary::before { transform: rotate(90deg); }
   details.section > summary:hover { color: #ccc; }
   details.section[open] > summary { margin-bottom: 6px; }
+
+  /* "Filter by" and "Color by": a select, then the chosen attribute's own control */
+  .feature-filter-select, .color-by-select {
+    width: 100%; padding: 5px 8px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 12px; cursor: pointer; outline: none;
+  }
+  .feature-filter-select:focus, .color-by-select:focus { border-color: #6fdfaf; }
+  .feature-filter-select option, .color-by-select option { background: #1e1e3a; color: #eee; }
+  .feature-filter-values {
+    margin-top: 4px;
+  }
+  .filter-value-item {
+    display: flex; align-items: center; gap: 3px;
+    font-size: 11px; color: #ccc; cursor: pointer;
+    white-space: nowrap;
+  }
+  .filter-value-item input[type="checkbox"] { accent-color: #6fdfaf; }
+  .filter-value-search {
+    width: 100%; padding: 3px 6px; border-radius: 3px; margin-bottom: 4px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 11px; outline: none;
+  }
+  .filter-value-search:focus { border-color: #6fdfaf; }
+  .filter-value-search::placeholder { color: #666; }
+  .filter-btn-row {
+    display: flex; gap: 6px; margin-bottom: 4px;
+  }
+  .filter-toggle-btn {
+    padding: 2px 10px; border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #ccc;
+    font-size: 10px; cursor: pointer;
+  }
+  .filter-toggle-btn:hover { background: rgba(255,255,255,0.12); }
+  .filter-value-list {
+    display: flex; flex-wrap: wrap; gap: 2px 8px;
+    max-height: 80px; overflow-y: auto;
+  }
+  .filter-value-list::-webkit-scrollbar { width: 4px; }
+  .filter-value-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 2px; }
+
+  .filter-numeric-row {
+    display: flex; align-items: center; gap: 4px; margin-top: 4px;
+  }
+  .filter-numeric-label {
+    color: #999; font-size: 13px; flex-shrink: 0;
+  }
+  .filter-numeric-input {
+    width: 80px; padding: 3px 6px; border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 11px; outline: none;
+  }
+  .filter-numeric-input:focus { border-color: #6fdfaf; }
+  .filter-numeric-input::placeholder { color: #666; }
+  .filter-range-hint {
+    color: #666; font-size: 10px; margin-top: 2px;
+  }
+
+  /* The legend of the "Color by" choice: in the panel, under the control, read-only */
+  .color-legend {
+    margin-top: 8px; color: #ddd;
+    font-size: 11px; line-height: 1.6;
+    max-height: 30vh; overflow-y: auto;
+  }
+  .color-legend::-webkit-scrollbar { width: 4px; }
+  .color-legend::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 2px; }
+  .color-legend h4 {
+    font-size: 11px; color: #999; text-transform: uppercase;
+    letter-spacing: 0.5px; margin: 0 0 4px; font-weight: 600;
+  }
+  .legend-item {
+    display: flex; align-items: center; gap: 6px;
+    padding: 1px 0; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .legend-swatch {
+    display: inline-block; width: 10px; height: 10px;
+    border-radius: 2px; flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.2);
+  }
+  .legend-label { overflow: hidden; text-overflow: ellipsis; }
+
+  .opacity-row {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .opacity-slider {
+    flex: 1; min-width: 0; height: 4px; accent-color: #6fdfaf; cursor: pointer;
+  }
+  .opacity-label { color: #6fdfaf; font-weight: 600; min-width: 36px; text-align: right; }
+  /* shared-panel-controls:end */
   /* The feature list fills the sidebar's remaining height while its section is open (and scrolls inside).
      A details element's content sits in a ::details-content box (display: block), so that box is made a flex
      column too, or the chain breaks and the list spills over the sections below. The list grows from a height
@@ -114,103 +211,8 @@
   .feature-filter-row {
     padding: 4px 12px 6px; flex-shrink: 0;
   }
-  .feature-filter-select {
-    width: 100%; padding: 4px 8px; border-radius: 4px;
-    border: 1px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.06); color: #eee;
-    font-size: 12px; cursor: pointer; outline: none;
-  }
-  .feature-filter-select:focus { border-color: #6fdfaf; }
-  .feature-filter-values {
-    margin-top: 4px;
-  }
-  .filter-value-item {
-    display: flex; align-items: center; gap: 3px;
-    font-size: 11px; color: #ccc; cursor: pointer;
-    white-space: nowrap;
-  }
-  .filter-value-item input[type="checkbox"] { accent-color: #6fdfaf; }
-  .filter-value-search {
-    width: 100%; padding: 3px 6px; border-radius: 3px; margin-bottom: 4px;
-    border: 1px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.06); color: #eee;
-    font-size: 11px; outline: none;
-  }
-  .filter-value-search:focus { border-color: #6fdfaf; }
-  .filter-value-search::placeholder { color: #666; }
-  .filter-btn-row {
-    display: flex; gap: 6px; margin-bottom: 4px;
-  }
-  .filter-toggle-btn {
-    padding: 2px 10px; border-radius: 3px;
-    border: 1px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.06); color: #ccc;
-    font-size: 10px; cursor: pointer;
-  }
-  .filter-toggle-btn:hover { background: rgba(255,255,255,0.12); }
-  .filter-value-list {
-    display: flex; flex-wrap: wrap; gap: 2px 8px;
-    max-height: 80px; overflow-y: auto;
-  }
-  .filter-value-list::-webkit-scrollbar { width: 4px; }
-  .filter-value-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 2px; }
 
-  .filter-numeric-row {
-    display: flex; align-items: center; gap: 4px; margin-top: 4px;
-  }
-  .filter-numeric-label {
-    color: #999; font-size: 13px; flex-shrink: 0;
-  }
-  .filter-numeric-input {
-    width: 80px; padding: 3px 6px; border-radius: 3px;
-    border: 1px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.06); color: #eee;
-    font-size: 11px; outline: none;
-  }
-  .filter-numeric-input:focus { border-color: #6fdfaf; }
-  .filter-numeric-input::placeholder { color: #666; }
-  .filter-range-hint {
-    color: #666; font-size: 10px; margin-top: 2px;
-  }
-
-  /* Color By Controls */
-  #color-by-select {
-    width: 100%; padding: 5px 8px; border-radius: 4px;
-    border: 1px solid rgba(255,255,255,0.15);
-    background: rgba(255,255,255,0.06); color: #eee;
-    font-size: 12px; cursor: pointer; outline: none;
-  }
-  #color-by-select:focus { border-color: #6fdfaf; }
   #sidebar select option { background: #1e1e3a; color: #eee; }
-
-  /* Color Legend */
-  #color-legend {
-    position: fixed; top: 12px; left: 312px;
-    background: rgba(0,0,0,0.75); color: #ddd;
-    padding: 10px 14px; border-radius: 6px;
-    font-size: 11px; line-height: 1.6;
-    z-index: 10; display: none;
-    max-height: 50vh; overflow-y: auto;
-    min-width: 140px; max-width: 260px;
-    border: 1px solid rgba(255,255,255,0.1);
-  }
-  #color-legend::-webkit-scrollbar { width: 4px; }
-  #color-legend::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 2px; }
-  #color-legend h4 {
-    font-size: 11px; color: #999; text-transform: uppercase;
-    letter-spacing: 0.5px; margin-bottom: 6px;
-  }
-  .legend-item {
-    display: flex; align-items: center; gap: 6px;
-    padding: 1px 0; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis;
-  }
-  .legend-swatch {
-    display: inline-block; width: 10px; height: 10px;
-    border-radius: 2px; flex-shrink: 0;
-    border: 1px solid rgba(255,255,255,0.2);
-  }
-  .legend-label { overflow: hidden; text-overflow: ellipsis; }
 
   /* Background Controls */
   .bg-options {
@@ -293,15 +295,6 @@
   #zoom-distribution {
     margin-top: 6px; color: #777; font-size: 11px;
   }
-  /* Opacity Controls */
-  #opacity-slider-row {
-    display: flex; align-items: center; gap: 8px;
-  }
-  #opacity-slider {
-    flex: 1; height: 4px; accent-color: #6fdfaf; cursor: pointer;
-  }
-  #opacity-label { color: #6fdfaf; font-weight: 600; min-width: 36px; text-align: right; }
-
   /* Stats */
   #stats {
     position: fixed; bottom: 12px; left: 312px;
@@ -475,14 +468,16 @@
   </details>
   <details class="section" id="color-by-controls" data-section="color-by">
     <summary>Color by</summary>
-    <select id="color-by-select"><option value="">Original</option></select>
+    <select id="color-by-select" class="color-by-select"><option value="">Original</option></select>
     <div id="color-by-range" style="display:none;margin-top:6px;"></div>
+    <!-- The legend of the choice: in the section, under the control (as in the 2D viewer) -->
+    <div id="color-legend" class="color-legend" style="display:none;"></div>
   </details>
   <details class="section" id="opacity-controls" data-section="opacity">
     <summary>Opacity</summary>
-    <div id="opacity-slider-row">
-      <input type="range" id="opacity-slider" min="0" max="100" step="1" value="100">
-      <span id="opacity-label">100%</span>
+    <div id="opacity-slider-row" class="opacity-row">
+      <input type="range" id="opacity-slider" class="opacity-slider" min="0" max="100" step="1" value="100">
+      <span id="opacity-label" class="opacity-label">100%</span>
     </div>
   </details>
   <div id="screenshot-controls">
@@ -565,7 +560,6 @@
   </div>
 </div>
 
-<div id="color-legend"></div>
 
 <div id="info-panel">
   <h3 id="info-title">Region</h3>

@@ -5,6 +5,7 @@
 // import), the legend's text is escaped, so a value is never read as HTML, and a facet column that answers after a
 // dataset switch is dropped.
 import { fieldLabel } from './fieldLabels.js';
+import { rampHex } from './ValueRamp.js';
 import { asyncBufferFromUrl, parquetMetadataAsync, parquetReadObjects } from './vendor/hyparquet.min.js';
 
 // 20 visually distinct colors for categorical palettes
@@ -110,10 +111,8 @@ function buildPalette(values) {
     return palette;
 }
 
-// Continuous value ramp for numeric color-by: blue (low) -> red (high). Replaces the old binary
-// in-range/out-of-range highlight, which painted every mesh one flat color at full range so
-// "color by a numeric feature" looked like it did nothing.
-function _rampColor(t) { t = Math.max(0, Math.min(1, t)); return `hsl(${((1 - t) * 240).toFixed(0)}, 75%, 52%)`; }
+// A number is coloured on the ramp the 2D viewer uses too (ValueRamp.js): blue (low) to red (high).
+function _rampColor(t) { return rampHex(t); }
 
 /** `text` with the characters HTML gives a meaning to written as entities. */
 function escapeHtml(text) {

@@ -9,6 +9,7 @@ import { TileManager } from './TileManager.js';
 import { FeatureSelector } from './FeatureSelector.js';
 import { InfoPanel } from './InfoPanel.js';
 import { fieldLabel } from './fieldLabels.js';
+import { rampHex } from './ValueRamp.js';
 import { PyramidSelector } from './PyramidSelector.js';
 import { SlicePlanePanel } from './SlicePlanePanel.js';
 import { VolumeSet } from './VolumeSet.js';
@@ -307,10 +308,8 @@ let _colorByFromSchema = false;   // true when the dropdown was built from the d
 const colorByRangeContainer = document.getElementById('color-by-range');
 const COLOR_MATCH = '#6fdfaf';
 const COLOR_NO_MATCH = '#444444';
-// Continuous value ramp for numeric color-by: blue (low) -> red (high). Replaces the old binary
-// in-range/out-of-range highlight, which painted every mesh one flat color at full range so
-// "color by a numeric feature" looked like it did nothing.
-function _rampColor(t) { t = Math.max(0, Math.min(1, t)); return `hsl(${((1 - t) * 240).toFixed(0)}, 75%, 52%)`; }
+// A number is coloured on the ramp the 2D viewer uses too (ValueRamp.js): blue (low) to red (high).
+function _rampColor(t) { return rampHex(t); }
 
 function showColorByRange(attrInfo) {
     colorByRangeContainer.innerHTML = '';
@@ -772,7 +771,6 @@ function onResize() {
     if (statsEl) statsEl.style.left = (sidebarWidth + 12) + 'px';
     const scaleEl = document.getElementById('scale-bar');
     if (scaleEl) scaleEl.style.left = (sidebarWidth + 12) + 'px';
-    if (colorLegend) colorLegend.style.left = (sidebarWidth + 12) + 'px';
 
     overviewPanel.resize();
 }

@@ -2,9 +2,10 @@
 
 import { searchSelect } from "./SearchSelect.js";
 
+// A row is the whole layer (its outlines, fills and points), so it is named by what the layer holds.
 const LAYER_LABELS = {
-    cells: "Cell Boundaries",
-    nuclei: "Nucleus Boundaries",
+    cells: "Cells",
+    nuclei: "Nuclei",
     transcripts: "Transcripts",
 };
 
@@ -20,7 +21,9 @@ export function _rasterLabel(m){
 }
 
 export const LayerPanel = {
-    init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId, pointSize = null) {
+    // `options.filters` false: the page has its own name filter and legend (the deck.gl page's sections), so
+    // this panel leaves `#gene-filter` and `#color-legend` alone.
+    init(metadata, rasterLayer, vectorGridLayer, hiddenLayers, datasetId, pointSize = null, options = {}) {
         const _fl = (metadata.vectors && metadata.vectors.feature_label) || "Gene";
         window._featureLabel = _fl;
         window._featureLabelPlural = (metadata.vectors && metadata.vectors.feature_label_plural) || (_fl.toLowerCase()+"s");
@@ -89,6 +92,8 @@ export const LayerPanel = {
             row.appendChild(shown);
             container.appendChild(row);
         }
+
+        if (options.filters === false) return;
 
         // Gene filter — load from sidecar or collect from hover events
         this._setupGeneFilter(vectorGridLayer, datasetId);

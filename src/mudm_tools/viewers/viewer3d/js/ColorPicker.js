@@ -29,7 +29,7 @@ export function closeColorPicker() {
     if (_open) _open.close();
 }
 
-const _MARK = "2px solid #63b3ed";
+const _MARK = "2px solid #6fdfaf";
 
 /**
  * Opens the pop-over under `anchor` (a channel's swatch), or closes it when it is this swatch's own.

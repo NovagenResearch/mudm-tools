@@ -211,3 +211,19 @@ def test_worker_constructor_call_is_versioned():
     assert args, "GpuTileLoader.js constructs no worker"
     for arg in args:
         assert "withVersion('./GpuTileWorker.js'" in arg, arg
+
+
+def test_the_legend_is_in_the_colour_by_section_and_the_ramp_is_the_common_one():
+    html = _text(VIEWER / "index.html")
+    assert html.count('id="color-legend"') == 1
+    section = html[html.index('data-section="color-by"') :]
+    section = section[: section.index("</details>")]
+    assert 'id="color-legend" class="color-legend"' in section
+    # it is part of the sidebar: neither renderer moves it when the sidebar folds
+    assert "'color-legend'" not in _text(JS / "GpuMain.js")
+    assert "colorLegend.style.left" not in _text(JS / "main.js")
+    # numbers are coloured on the ramp the 2D viewer uses too
+    for name in ("main.js", "GpuColorBy.js"):
+        text = _text(JS / name)
+        assert "import { rampHex } from './ValueRamp.js';" in text, name
+        assert "function _rampColor(t) { return rampHex(t); }" in text, name

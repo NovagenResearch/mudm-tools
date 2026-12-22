@@ -2623,12 +2623,13 @@ function makeHyparquet(rows) {
 }
 
 async function colourByChecks() {
-    const KEYS = ['document', 'fieldLabel', 'asyncBufferFromUrl', 'parquetMetadataAsync', 'parquetReadObjects'];
+    const KEYS = ['document', 'fieldLabel', 'rampHex', 'asyncBufferFromUrl', 'parquetMetadataAsync', 'parquetReadObjects'];
     const saved = KEYS.map(k => [k, k in globalThis, globalThis[k]]);
     let NEW = null, fieldLabel = null, parseColor = null, SECTION = '', loadError = null;
     try {
         fieldLabel = loadModule('fieldLabels.js').fieldLabel;
         globalThis.fieldLabel = fieldLabel;
+        globalThis.rampHex = loadModule('ValueRamp.js').rampHex;   // both colour-by codes import the two viewers' common ramp
         parseColor = loadModule('GpuFeatureTable.js').parseColor;
         SECTION = mainJsBetween('// --- Color By ---', '// --- Attribution label ---');
         NEW = loadModule('GpuColorBy.js', ['facetContext', 'discoverAttributes', 'discoverAttributesFromSchema', 'buildPalette', '_rampColor']);
@@ -2680,12 +2681,12 @@ async function colourByChecks() {
             check('colour-by-palette', diffs.length === 0 && unread.length === 0 && [...NEW.buildPalette(['a', 'b'])].join() === 'a,#e6194b,b,#3cb44b',
                 JSON.stringify({ diffs, unread: unread.slice(0, 3) }));
         });
-        // _rampColor: main.js's numeric ramp, blue (240) at the low end to red (0) at the high end, clamped
+        // _rampColor: the numeric ramp of both viewers (ValueRamp.js), blue at the low end to red at the high end, clamped
         await ctest('colour-by-ramp', async () => {
             const O = pureOld();
             const ts = [-1, 0, 0.1, 0.25, 1 / 3, 0.5, 0.75, 0.9, 1, 2];
             const a = ts.map(O._rampColor), b = ts.map(NEW._rampColor);
-            check('colour-by-ramp', a.join('|') === b.join('|') && b[0] === 'hsl(240, 75%, 52%)' && b[8] === 'hsl(0, 75%, 52%)' && b.every(c => !!parseColor(c)),
+            check('colour-by-ramp', a.join('|') === b.join('|') && b[0] === '#2929e0' && b[1] === '#2929e0' && b[5] === '#29e029' && b[8] === '#e02929' && b[9] === '#e02929' && b.every(c => !!parseColor(c)),
                 JSON.stringify({ a, b }));
         });
         // attribute discovery: from the feature index (id fields, colour, tiles, acronym, objects, nulls and single-valued

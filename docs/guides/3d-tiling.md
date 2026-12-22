@@ -619,7 +619,7 @@ The server serves `.glb` tiles with on-the-fly Brotli (quality 5) or gzip (compr
 - **Level of detail (two modes):** a `dynamic` mode (screen-space-error per-feature zoom) and a `forced` mode where a zoom slider picks a single level (0..maxZoom). Each feature is shown at exactly one zoom; old tiles stay visible during transitions.
 - **GPU memory budget slider:** 256–16384 MB, with LRU + stale-tile eviction so the scene respects the budget.
 - **Feature selection:** a searchable, filterable checkbox list (from `features.json`) with select-all / clear and per-attribute categorical/numeric filters.
-- **Color by attributes:** dropdown auto-discovered from feature properties; categorical (color palette) or numeric (min/max range), with a color legend overlay. "Original" restores per-feature colors.
+- **Color by attributes:** dropdown auto-discovered from feature properties; categorical (color palette) or numeric (a blue-to-red ramp with min/max inputs), with the legend under the control, in the sidebar. "Original" restores per-feature colors. The 2D viewer's layer panel has the same controls with the same look.
 - **Slice plane:** a global renderer clipping plane with selectable axis (x/y/z) and a flip toggle for examining internal structure.
 - **Orbit camera:** Z-up `OrbitControls` with damping.
 - **Axis gizmo:** inset X=red, Y=green, Z=blue arrows.

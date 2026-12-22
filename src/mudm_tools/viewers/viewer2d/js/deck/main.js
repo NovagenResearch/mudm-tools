@@ -23,13 +23,15 @@ import { decompress } from '../vendor/fzstd.mjs';
 import { TileLoadCounter } from '../TileLoadCounter.mjs';
 import { LoadingIndicator } from '../LoadingIndicator.js';
 import { POINT_RADIUS, pointRadius, startsHidden } from '../PointDensity.mjs';
-import { longStores, primaryStore, furtherStores, rampMax, latestOnly } from '../FacetStores.mjs';
+import { rampMax, latestOnly } from '../FacetStores.mjs';
 import { imageBox, tileBox, tileIndices, padBox, fitZoom, limitCenter, tileUrl, scaleBar } from './tiles.mjs';
 import * as S from './style.mjs';
 import { layerKeys, ownProperties } from './mvtKeys.mjs';
 import { TileFeaturesLayer } from './featureLayer.js';
 import { compactNumeric, numericOf, tileBytes } from './numericProps.mjs';
 import { facetLongMap, facetStoreNames, facetWideMap, facetPrefetchAll, withFacets } from './facets.js';
+import { sectionLayer, pointLayer, splitCategories, categoryLabel, groupLabel, colorByEntries, firstEntry, hiddenNames } from './colorBy.mjs';
+import { rememberSections, buildCells, buildPoints } from './LayerSections.js';
 import { STORE_TILE, loadStoreTile, storeShade, tileImage, storeValueAt } from './zarrTiles.js';
 import { hasWebGL2, noWebGL2Note } from './webgl.mjs';
 import { closeColorPicker, toggleColorPicker } from '../ColorPicker.js';
@@ -57,12 +59,11 @@ let loads = 0;                 // numbers every loadDataset; no number is used t
 let datasetLoad = 0;           // the load asked for last: a load that is no longer it drops its results
 let frame = null;              // the dataset drawn, set by loadDataset: its id, its load and its numbers
 const hiddenLayers = new Set();
-const hoverListeners = [];     // LayerPanel's fallback gene list listens to hovers
 
 // What the style rules read (style.mjs). The accessors keep this one object; a change bumps a version below.
 const env = {
     hidden: hiddenLayers, filterValue: '', colors: null, defaultRgb: [136, 136, 136], hiddenCats: null,
-    catOf: null, pointRadius: POINT_RADIUS.initial, expr: null, hoverLine: null,
+    catOf: null, pointRadius: POINT_RADIUS.initial, cells: null, hoverLine: null,
 };
 let filterVersion = 0;         // which features are drawn
 let colorVersion = 0;          // their colours
@@ -454,7 +455,7 @@ function _pickedProps(info) {
 }
 function _facetSelection() {
     return { metadata, datasetId: frame.id, gene: _selGene, store: _selStore,
-             values: env.expr ? env.expr.values : null, valuesOf: _valuesOf, debug: DEBUG };
+             values: env.cells ? env.cells.values : null, valuesOf: _valuesOf, debug: DEBUG };
 }
 function _setHoverLine(next) {
     const a = env.hoverLine, same = (!a && !next) || (a && next && a.layer === next.layer && String(a.featureId) === String(next.featureId));
@@ -482,7 +483,6 @@ function _onHover(info, source) {
     InfoPanel.show(_cardProps(props, def), def);
     // Every part of a line feature lights up together: the tiler splits a line into parts that share a feature_id.
     _setHoverLine(def.type === 'line' && props.feature_id != null ? { layer: def.id, featureId: props.feature_id } : null);
-    hoverListeners.forEach((cb) => cb({ layer: { properties: props } }));
 }
 function _onClick(info, source) {
     const props = _pickedProps(info);
@@ -685,7 +685,7 @@ function _updateZoomUI() {
     document.querySelectorAll('.layer-badge').forEach((b) => {
         const active = z >= parseInt(b.dataset.minZoom || '0', 10);
         b.style.opacity = active ? '1' : '0.4';
-        b.style.color = active ? '#63b3ed' : '#718096';
+        b.style.color = active ? '#6fdfaf' : '#718096';
     });
 }
 const _scaleEl = document.getElementById('scale-bar');
@@ -895,13 +895,8 @@ const _rasterHandle = {
 };
 // What the layer panel asks of the vector layer: restyle after a toggle or a filter change.
 const _vectorHandle = {
-    restyleAll() {
-        env.filterValue = document.getElementById('gene-filter').value;
-        env.hiddenCats = window._hiddenGeneCategories || null;
-        env.catOf = window._geneCategoryMap || null;
-        restyle(env.expr && env.expr.on ? 'all' : 'filter');
-    },
-    on(type, cb) { if (type === 'mouseover') hoverListeners.push(cb); },
+    restyleAll() { restyle('filter'); },
+    on() {},
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -996,17 +991,19 @@ function _setPlaneMode(id, mode) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Cell Expression: the cells of the facet layer filled by the selected name's value, read from the dataset's
-// facet store and joined by cell_id. It is a second fill of the vector layer's own geometry, so switching it
-// on asks for no tile.
+// The Cells and the points sections of the layer panel (LayerSections.js makes the controls, colorBy.mjs says
+// what a dataset offers). "Color by" draws the section's layer as Original, by the dataset's categories, or by
+// the values of a store, read from the dataset's facet store and joined by cell_id; that is a fill of the vector
+// layer's own geometry, so choosing it asks for no tile. "Filter by" hides names; the points' name filter is
+// the gene filter.
 const _exprLatest = latestOnly();   // the values of a selection are shown only while its load is the latest
 let _selGene = '';                  // the selection: a name ...
 let _selStore = null;               // ... of this store (null for a wide store and the inline layout)
 let _valuesOf = null;               // { datasetId, store, name } of the values on show
-let _geneFilterHandler = null;
-function _dropExpression() {
+let _opacityTimer = null;
+function _dropSections() {
     _exprLatest.next();
-    env.expr = null; _selGene = ''; _selStore = null; _valuesOf = null;
+    env.cells = null; _selGene = ''; _selStore = null; _valuesOf = null;
 }
 function _geneMaxInline(g) {
     let mx = 1;
@@ -1019,130 +1016,101 @@ function _geneMaxInline(g) {
     }
     return mx;
 }
-function _setupExpression(datasetId) {
-    _dropExpression();
-    // The store dropdowns belong to one dataset: drop the previous dataset's, and its listener on the gene filter.
-    const panel = document.getElementById('layer-panel');
-    if (panel) panel.querySelectorAll('.facet-store-control').forEach((el) => { el.remove(); });
-    const gf = document.getElementById('gene-filter');
-    if (_geneFilterHandler && gf) gf.removeEventListener('change', _geneFilterHandler);
-    _geneFilterHandler = null;
-
+function _setupSections(datasetId, colorMap) {
+    _dropSections();
+    const load = datasetLoad;
+    const current = () => load === datasetLoad;   // the dataset these controls were made for is still the one asked for
+    const byId = (id) => document.getElementById(id);
+    const layer = sectionLayer(metadata), points = pointLayer(metadata);
+    const split = splitCategories(colorMap, !!layer);
     const facets = metadata.facets;
-    const legacyInline = !facets && metadata.expression_lod && metadata.expression_lod.enabled;
-    if (!facets && !legacyInline) return;
-    const layer = (facets && facets.layer) || (metadata.expression_lod && metadata.expression_lod.layer) || 'cells';
-    const isStore = !!facets && facets.storage !== 'inline';
-    // WIDE stores (one column per marker) get a marker dropdown of their own; the feature filter holds cell
-    // types there. LONG stores: the gene store follows the feature filter, every further store gets a dropdown.
-    const isWide = !!(facets && facets.layout === 'wide');
-    const stores = (isStore && !isWide) ? longStores(facets) : [];
-    const geneStore = primaryStore(stores);
-    const further = furtherStores(stores);
-    // The overlay's floor: the facet layer's first zoom, at least 3, but never past the data.
-    const ld = (metadata.vectors.layers || []).find((l) => l.id === layer) || {};
-    const floor = Math.min(frame.vectorMaxZoom, Math.max(3, ld.min_zoom || 0));
-    const expr = env.expr = { on: false, layer, floor, gene: '', store: isStore, values: null, max: 1 };
-    let cb = null;   // the Cell Expression tick box
+    const lists = [];   // what "Filter by" lists, with its ticks: the two sections' lists hide together
+    const filter = () => { env.hiddenCats = hiddenNames(lists); restyle('filter'); };
 
-    // Read the selection's values before the cells are recoloured, so they change in one pass. The values
-    // become the shown ones only if this load is still the latest.
-    async function loadSelection() {
-        const number = _exprLatest.next();
-        const name = _selGene, st = _selStore;
-        let values = null, max = 1;
-        if (name && isStore) {
-            if (isWide) {
-                values = await facetWideMap(datasetId, facets, name);
-                values.forEach((v) => { if (v > max) max = v; });
-            } else if (st) {
-                values = await facetLongMap(datasetId, st, name);
-                max = rampMax(values.values(), st);
-            } else {
-                values = new Map();
-            }
-        }
-        if (!_exprLatest.isLatest(number)) return false;
-        expr.gene = name;
-        if (name && isStore) { expr.values = values; expr.max = max; _valuesOf = { datasetId, store: st, name }; }
-        else if (name) { expr.max = _geneMaxInline(name); }
-        return true;
-    }
-    async function show() {
-        if (datasetId !== currentDatasetId || env.expr !== expr || !cb || !cb.checked) return;
-        let shown = false;
-        try { shown = await loadSelection(); } catch (e) { console.warn('The facet store could not be read:', e); return; }
-        if (!shown || !cb.checked || datasetId !== currentDatasetId || env.expr !== expr) return;
-        expr.on = true;
-        restyle('all');
+    // The dataset's names: the points' name filter, and the names of a gene store or of the inline tags.
+    const names = !(layer || points) ? Promise.resolve([])
+        : fetch(`${BASE_URL}/tiles2d/${datasetId}/gene_list.json`)
+            .then((r) => (r.ok ? r.json() : [])).then((list) => (Array.isArray(list) ? list : [])).catch(() => []);
+
+    const entries = layer ? colorByEntries(metadata, split.features, categoryLabel(metadata)) : [];
+    const first = layer ? firstEntry(entries) : null;
+    const cells = env.cells = !layer ? null : {
+        layer: layer.id, outlines: true, opacity: 1, mode: first.mode,
+        gene: '', store: true, total: false, values: null, max: 1, lo: null, hi: null,
+    };
+    const noValues = { gene: '', total: false, values: null, max: 1, lo: null, hi: null };
+    buildCells({ section: byId('cells-section'), title: byId('cells-title'), body: byId('cells-controls') }, {
+        layer, entries, first, lists,
+        categories: { label: categoryLabel(metadata), values: split.features },
+        on: {
+            colorBy(entry) {
+                _exprLatest.next();   // a load in flight was for another choice
+                _selGene = ''; _selStore = null; _valuesOf = null;
+                Object.assign(cells, noValues, { mode: entry.mode });
+                restyle('color');
+            },
+            names(entry) {
+                if (entry.names) return Promise.resolve(entry.names);
+                if (entry.store && (entry.store.names || !entry.primary)) return facetStoreNames(datasetId, entry.store);
+                return names;   // the gene store without a list of its own, and the inline tags
+            },
+            // Read the name's values before the cells are recoloured, so they change in one pass; they become the
+            // shown ones only if this load is still the latest.
+            async name(entry, name) {
+                const number = _exprLatest.next();
+                _selGene = name; _selStore = entry.store || null;
+                if (!name && !entry.total) {
+                    _valuesOf = null;
+                    Object.assign(cells, noValues);
+                    restyle('color');
+                    return null;
+                }
+                let values = null, max = 1;
+                try {
+                    if (entry.store) {
+                        values = await facetLongMap(datasetId, entry.store, name);
+                        max = rampMax(values.values(), entry.store);
+                    } else if (entry.wide) {
+                        values = await facetWideMap(datasetId, facets, name);
+                        values.forEach((v) => { if (v > max) max = v; });
+                    } else if (entry.inline) {
+                        max = _geneMaxInline(name);
+                    } else {
+                        max = S.CELL_EXPR_MAX;
+                    }
+                } catch (e) { console.warn('The facet store could not be read:', e); return null; }
+                if (!_exprLatest.isLatest(number) || !current() || env.cells !== cells) return null;
+                Object.assign(cells, noValues, { gene: name, store: !!values, total: !!entry.total, values, max });
+                _valuesOf = values ? { datasetId, store: entry.store || null, name } : null;
+                restyle('color');
+                return { max, scale: entry.store ? entry.store.scale : null };
+            },
+            range(lo, hi) { cells.lo = lo; cells.hi = hi; restyle('color'); },
+            outlines(on) { cells.outlines = on; restyle('color'); },
+            // The slider moves in many steps and every step recolours the loaded tiles: the last one in a
+            // short while is drawn.
+            opacity(share) {
+                cells.opacity = share;
+                clearTimeout(_opacityTimer);
+                _opacityTimer = setTimeout(() => { if (env.cells === cells) restyle('color'); }, 80);
+            },
+            filter,
+        },
+    });
+    // The hover panel reads the whole wide store: it must be there before the first hover.
+    if (layer && facets && facets.storage !== 'inline' && facets.layout === 'wide' && facets.prefetch) {
+        facetPrefetchAll(datasetId, facets).catch((e) => { console.warn('The facet store could not be read:', e); });
     }
 
-    const furtherSelects = [];
-    let mf = null;   // the marker dropdown of a wide store
-    // What colours the cells now. WIDE: the marker dropdown. LONG: a further store's dropdown with a selection,
-    // else the feature filter on the gene store.
-    function useSource() {
-        if (isWide) { _selStore = null; _selGene = (mf && mf.value) || ''; return; }
-        const chosen = furtherSelects.find((o) => o.sel.value);
-        if (chosen) { _selStore = chosen.store; _selGene = chosen.sel.value; return; }
-        _selStore = geneStore;
-        _selGene = ((isStore && !geneStore) ? '' : (gf && gf.value)) || '';
-    }
-
-    if (!isWide && gf) {
-        _geneFilterHandler = () => {
-            const store = _selStore, name = _selGene;
-            useSource();   // no repaint while a further store colours the cells: the gene then only filters points
-            if (_selStore !== store || _selGene !== name) show();
-        };
-        gf.addEventListener('change', _geneFilterHandler);
-    }
-    if (panel) further.forEach((st) => {
-        _el('div', 'panel-divider facet-store-control', panel);
-        const title = _el('div', 'panel-title facet-store-control', panel);
-        title.textContent = st.label + ' (Cell Expression)';
-        const sel = _el('select', 'facet-store-filter facet-store-control', panel);
-        sel.dataset.store = st.name;
-        const first = _el('option', '', sel);
-        first.value = ''; first.textContent = 'Select ' + st.label.toLowerCase() + '…';
-        facetStoreNames(datasetId, st).then((names) => {
-            names.slice().sort().forEach((n) => { const o = _el('option', '', sel); o.value = n; o.textContent = n; });
-        }).catch((e) => { console.warn('names of the ' + st.name + ' store could not be read', e); });
-        sel.addEventListener('change', () => {
-            if (sel.value) furtherSelects.forEach((o) => { if (o.sel !== sel) o.sel.value = ''; });
-            useSource(); show();
+    const plural = (metadata.vectors && metadata.vectors.feature_label_plural) || 'genes';
+    const pointsSection = buildPoints(
+        { section: byId('points-section'), title: byId('points-title'), body: byId('points-controls'), select: byId('gene-filter') },
+        {
+            layer: points, all: 'All ' + plural, lists,
+            groups: { label: groupLabel(metadata, colorMap), values: points ? split.groups : [] },
+            on: { nameFilter(name) { env.filterValue = name; restyle('filter'); }, filter },
         });
-        furtherSelects.push({ sel, store: st });
-    });
-    if (isWide) {
-        const names = Object.keys(facets.fields || {}).slice().sort();
-        if (names.length && panel) {
-            _el('div', 'panel-divider facet-store-control', panel);
-            const t = _el('div', 'panel-title facet-store-control', panel);
-            t.textContent = 'Marker (Cell Expression)';
-            mf = _el('select', 'facet-store-control', panel);
-            mf.id = 'marker-filter';
-            const first = _el('option', '', mf);
-            first.value = ''; first.textContent = 'Select marker…';
-            names.forEach((n) => { const o = _el('option', '', mf); o.value = n; o.textContent = n; });
-            mf.addEventListener('change', () => { useSource(); show(); });
-        }
-        // The hover panel reads the whole store: it must be there before the first hover.
-        if (facets.prefetch) facetPrefetchAll(datasetId, facets).catch((e) => { console.warn('The facet store could not be read:', e); });
-    }
-
-    const toggles = document.getElementById('layer-toggles');
-    if (!toggles) return;
-    const w = _el('label', 'layer-toggle', toggles);
-    cb = _el('input', '', w);
-    cb.type = 'checkbox'; cb.checked = false;
-    cb.addEventListener('change', () => {
-        if (cb.checked) { useSource(); show(); }
-        else if (env.expr === expr) { expr.on = false; restyle('all'); }   // a load still in flight keeps its values; show adds nothing
-    });
-    const sw = _el('span', 'layer-swatch', w);
-    sw.style.background = 'linear-gradient(90deg,#00007f,#0000ff,#00ffff,#00ff00,#ffff00,#ff0000,#7f0000)';
-    w.appendChild(document.createTextNode('Cell Expression'));
+    if (points) names.then((list) => { if (current()) pointsSection.names(list); });
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1217,14 +1185,12 @@ async function loadDataset(datasetId) {
     InfoPanel.unpin();
     _readoutEl.textContent = '—';
     _dropStack();
-    _dropExpression();
+    _dropSections();
     _rasterOpts = null;
     _curZ = _shownZ = 0; window.__curZ = 0;
     _vectorTiles.clear();
     hiddenLayers.clear();
-    hoverListeners.length = 0;
     env.hoverLine = null; env.filterValue = ''; env.hiddenCats = null; env.catOf = null; env.colors = null;
-    window._hiddenGeneCategories = null; window._geneCategoryMap = null;
     render();
     _resetLoading();
 
@@ -1235,16 +1201,17 @@ async function loadDataset(datasetId) {
         const cmResp = await fetch(`${BASE_URL}/tiles2d/${datasetId}/gene_colormap.json`);
         if (cmResp.ok) {
             const cm = await cmResp.json();
-            const colors = new Map();
-            for (const catDef of Object.values(cm.categories)) {
+            const colors = new Map(), catOf = {};
+            for (const [category, catDef] of Object.entries(cm.categories)) {
                 const c = S.rgb(catDef.color) || S.DEFAULT_RGB;
-                for (const gene of catDef.genes) colors.set(gene, c);
+                for (const gene of catDef.genes) { colors.set(gene, c); catOf[gene] = category; }
             }
-            colorMap = { colors, defaultRgb: S.rgb(cm.default_color || '#888888') || [136, 136, 136] };
+            // `json` is the map as the dataset gives it: the sections list its categories (colorBy.mjs).
+            colorMap = { colors, catOf, defaultRgb: S.rgb(cm.default_color || '#888888') || [136, 136, 136], json: cm };
         }
     } catch (_) { /* no colour map */ }
     if (load !== datasetLoad) return;
-    if (colorMap) { env.colors = colorMap.colors; env.defaultRgb = colorMap.defaultRgb; }
+    if (colorMap) { env.colors = colorMap.colors; env.catOf = colorMap.catOf; env.defaultRgb = colorMap.defaultRgb; }
 
     const umPerPx = metadata.um_per_px;
     const r0 = _rasterOf(metadata);
@@ -1301,14 +1268,14 @@ async function loadDataset(datasetId) {
             render();
             return env.pointRadius;
         },
-    });
+    }, { filters: false });   // the name filter and the legend are the sections' (LayerSections.js)
     LayerPanel.carrierSwitch(metadata.raster_carriers, _carrier, (kind) => {
         if (load === datasetLoad) _setCarrier(kind);
     });
     _planeSwitches(load);
     _initStackView(metadata);
     _buildRaster(datasetId);   // at once for tiles; a store is opened first, and the rest does not wait for it
-    _setupExpression(datasetId);
+    _setupSections(datasetId, colorMap ? colorMap.json : null);
     _updateZoomUI();
     _updateScaleBar();
     render();
@@ -1356,6 +1323,7 @@ function initMap() {
 // links to the Leaflet page (webgl.mjs), and the controls, which would do nothing, are not shown (css/deck.css).
 // `onError` above stays a console line: it also fires for a single tile.
 if (hasWebGL2(document)) {
+    rememberSections(document.getElementById('layer-panel'));
     initMap();
     loadDatasets();
 } else {

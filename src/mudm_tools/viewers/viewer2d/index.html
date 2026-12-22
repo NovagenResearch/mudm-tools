@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>muDM 2D Viewer</title>
-    <link rel="stylesheet" href="css/style.css?v=30" />
-    <link rel="stylesheet" href="css/deck.css?v=4" />
+    <link rel="stylesheet" href="css/style.css?v=31" />
+    <link rel="stylesheet" href="css/deck.css?v=5" />
 </head>
 <body>
     <div id="map"></div>
@@ -30,16 +30,25 @@
         <select id="dataset-select"></select>
     </div>
 
-    <!-- Layer panel -->
+    <!-- Layer panel: folding sections, as in the 3D viewer (each remembers whether it is open). The Cells and
+         the points sections are filled per dataset (js/deck/LayerSections.js) and hidden without their layer. -->
     <div id="layer-panel">
-        <div class="panel-title">Layers</div>
-        <div id="layer-toggles"></div>
-        <div class="panel-divider"></div>
-        <div class="panel-title" id="gene-filter-title">Gene Filter</div>
-        <select id="gene-filter" aria-labelledby="gene-filter-title">
-            <option value="">All genes</option>
-        </select>
-        <div id="color-legend"></div>
+        <details class="section" data-section="layers" open>
+            <summary>Layers</summary>
+            <div id="layer-toggles"></div>
+        </details>
+        <details class="section" id="cells-section" data-section="cells" open hidden>
+            <summary id="cells-title">Cells</summary>
+            <div id="cells-controls"></div>
+        </details>
+        <details class="section" id="points-section" data-section="points" open hidden>
+            <summary id="points-title">Transcripts</summary>
+            <div id="points-controls">
+                <select id="gene-filter" aria-labelledby="points-title">
+                    <option value="">All genes</option>
+                </select>
+            </div>
+        </details>
     </div>
 
     <!-- Info panel -->
@@ -64,6 +73,6 @@
 
     <script src="js/vendor/deck.gl.min.js"></script>
     <script src="js/vendor/pmtiles.js"></script>
-    <script type="module" src="js/deck/main.js?v=11"></script>
+    <script type="module" src="js/deck/main.js?v=12"></script>
 </body>
 </html>

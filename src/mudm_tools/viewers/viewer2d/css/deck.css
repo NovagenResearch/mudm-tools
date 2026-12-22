@@ -17,7 +17,7 @@
     font-size: 0.72rem;
     cursor: pointer;
 }
-.plane-switch button[aria-pressed="true"] { background: #63b3ed; border-color: #63b3ed; color: #1a202c; }
+.plane-switch button[aria-pressed="true"] { background: #6fdfaf; border-color: #6fdfaf; color: #1a202c; }
 
 #map canvas { outline: none; }
 
@@ -42,7 +42,7 @@
 .no-webgl2 a {
     display: inline-block;
     margin-top: 8px;
-    color: #63b3ed;
+    color: #6fdfaf;
 }
 /* The page without WebGL2 (a class on body): its controls would do nothing, so only the message is shown. */
 body.without-webgl2 #dataset-selector,
@@ -122,3 +122,145 @@ body.without-webgl2 #info-panel { display: none; }
     border-radius: 4px;
     font: 12px sans-serif;
 }
+
+/* ---------------------------------------------------------------------------------------------------------
+   The layer panel: folding sections with the 3D viewer's controls (js/deck/LayerSections.js). */
+  /* shared-panel-controls:begin
+     The folding sections and the filter, colour and opacity controls of the layer panel. The same text stands in
+     viewer3d/index.html and in viewer2d/css/deck.css, so the two viewers look alike; a test compares the two. */
+  details.section {
+    flex-shrink: 0;
+    padding: 6px 12px 8px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+  }
+  details.section[hidden] { display: none; }
+  details.section > summary {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 0; cursor: pointer; user-select: none; list-style: none;
+    font-size: 11px; color: #999; text-transform: uppercase; letter-spacing: 0.5px;
+  }
+  details.section > summary::-webkit-details-marker { display: none; }
+  details.section > summary::before {
+    content: '\25B8'; color: #6fdfaf; font-size: 10px; flex: none;
+    transition: transform 0.15s;
+  }
+  details.section[open] > summary::before { transform: rotate(90deg); }
+  details.section > summary:hover { color: #ccc; }
+  details.section[open] > summary { margin-bottom: 6px; }
+
+  /* "Filter by" and "Color by": a select, then the chosen attribute's own control */
+  .feature-filter-select, .color-by-select {
+    width: 100%; padding: 5px 8px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 12px; cursor: pointer; outline: none;
+  }
+  .feature-filter-select:focus, .color-by-select:focus { border-color: #6fdfaf; }
+  .feature-filter-select option, .color-by-select option { background: #1e1e3a; color: #eee; }
+  .feature-filter-values {
+    margin-top: 4px;
+  }
+  .filter-value-item {
+    display: flex; align-items: center; gap: 3px;
+    font-size: 11px; color: #ccc; cursor: pointer;
+    white-space: nowrap;
+  }
+  .filter-value-item input[type="checkbox"] { accent-color: #6fdfaf; }
+  .filter-value-search {
+    width: 100%; padding: 3px 6px; border-radius: 3px; margin-bottom: 4px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 11px; outline: none;
+  }
+  .filter-value-search:focus { border-color: #6fdfaf; }
+  .filter-value-search::placeholder { color: #666; }
+  .filter-btn-row {
+    display: flex; gap: 6px; margin-bottom: 4px;
+  }
+  .filter-toggle-btn {
+    padding: 2px 10px; border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #ccc;
+    font-size: 10px; cursor: pointer;
+  }
+  .filter-toggle-btn:hover { background: rgba(255,255,255,0.12); }
+  .filter-value-list {
+    display: flex; flex-wrap: wrap; gap: 2px 8px;
+    max-height: 80px; overflow-y: auto;
+  }
+  .filter-value-list::-webkit-scrollbar { width: 4px; }
+  .filter-value-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 2px; }
+
+  .filter-numeric-row {
+    display: flex; align-items: center; gap: 4px; margin-top: 4px;
+  }
+  .filter-numeric-label {
+    color: #999; font-size: 13px; flex-shrink: 0;
+  }
+  .filter-numeric-input {
+    width: 80px; padding: 3px 6px; border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06); color: #eee;
+    font-size: 11px; outline: none;
+  }
+  .filter-numeric-input:focus { border-color: #6fdfaf; }
+  .filter-numeric-input::placeholder { color: #666; }
+  .filter-range-hint {
+    color: #666; font-size: 10px; margin-top: 2px;
+  }
+
+  /* The legend of the "Color by" choice: in the panel, under the control, read-only */
+  .color-legend {
+    margin-top: 8px; color: #ddd;
+    font-size: 11px; line-height: 1.6;
+    max-height: 30vh; overflow-y: auto;
+  }
+  .color-legend::-webkit-scrollbar { width: 4px; }
+  .color-legend::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 2px; }
+  .color-legend h4 {
+    font-size: 11px; color: #999; text-transform: uppercase;
+    letter-spacing: 0.5px; margin: 0 0 4px; font-weight: 600;
+  }
+  .legend-item {
+    display: flex; align-items: center; gap: 6px;
+    padding: 1px 0; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .legend-swatch {
+    display: inline-block; width: 10px; height: 10px;
+    border-radius: 2px; flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.2);
+  }
+  .legend-label { overflow: hidden; text-overflow: ellipsis; }
+
+  .opacity-row {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .opacity-slider {
+    flex: 1; min-width: 0; height: 4px; accent-color: #6fdfaf; cursor: pointer;
+  }
+  .opacity-label { color: #6fdfaf; font-weight: 600; min-width: 36px; text-align: right; }
+  /* shared-panel-controls:end */
+
+/* What is the 2D panel's own: its frame is a floating box, not a sidebar. */
+#layer-panel {
+    padding: 2px 4px 4px;
+    width: 250px;
+    max-height: calc(100vh - 96px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin; scrollbar-color: #718096 transparent;
+}
+#layer-panel details.section:first-child { border-top: none; }
+#layer-panel .control-label { color: #999; font-size: 11px; margin: 8px 0 3px; }
+#layer-panel .outline-toggle { font-size: 12px; margin-bottom: 0; }
+#layer-panel .outline-toggle input { accent-color: #6fdfaf; }
+#layer-panel .feature-filter-row { margin-top: 8px; }
+#layer-panel .color-by .search-select { margin-top: 6px; }
+#layer-panel .color-by-range { margin-top: 2px; }
+#layer-panel .filter-numeric-input { width: 70px; }
+#layer-panel .filter-value-list { max-height: 132px; }
+#layer-panel .opacity-row { margin-top: 8px; }
+#layer-panel .opacity-row .control-label { margin: 0; }
+#points-controls .search-select { margin-bottom: 2px; }

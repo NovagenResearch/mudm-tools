@@ -166,12 +166,354 @@ console.log('ok');
 """
 
 
-@pytest.mark.parametrize("page", ["index.html", "leaflet.html"])
-def test_the_gene_filter_is_a_search_box_in_front_of_its_select(page):
+def test_the_shared_panel_puts_a_search_box_in_front_of_the_gene_filter():
+    """The panel both pages share still makes the name filter of a page that asks it to (the Leaflet page)."""
     assert 'import { searchSelect } from "./SearchSelect.js";' in _text(JS / "LayerPanel.js")
-    assert 'href="css/style.css?v=30"' in _text(V2 / page)
     assert ".search-select-list" in _text(V2 / "css" / "style.css")
-    _run("", _GENE_SEARCH, page)
+    _run("", _GENE_SEARCH, "leaflet.html")
+
+
+# ---- The layer panel's sections (deck.gl page): "Color by", "Filter by", the legend, Outlines, Opacity.
+_SECTIONS_PREAMBLE = r"""
+const CELLS = { id: 'cells', name: 'Cells', type: 'polygon', min_zoom: 0, max_zoom: 2, color: '#ff8800' };
+const NUCLEI = { id: 'nuclei', name: 'Nuclei', type: 'polygon', min_zoom: 0, max_zoom: 2, color: '#0088ff' };
+const SPOTS = { id: 'transcripts', name: 'Transcripts', type: 'point', min_zoom: 0, max_zoom: 2, color: '#ff4444' };
+const serveAs = (id, layers, more = {}) => answers.set(`/tiles2d/${id}/metadata.json`, async () => found(Object.assign({
+  name: 'Dataset ' + id, um_per_px: 0.5, raster: { image_size_px: [1024, 768], max_zoom: 2, tile_size: 256 },
+  vectors: Object.assign({ path: 'vectors/{z}/{x}/{y}.pbf', layers }, more.vectors || {}),
+}, more.top || {})));
+const colourMap = (id, map) => answers.set(`/tiles2d/${id}/gene_colormap.json`, async () => found(map));
+const nameList = (id, names) => answers.set(`/tiles2d/${id}/gene_list.json`, async () => found(names));
+const TYPES = { categories: { 'T cell': { color: '#ff0000', genes: ['T cell'] }, 'B cell': { color: '#00ff00', genes: ['B cell'] } } };
+const GROUPS = { default_color: '#777777', categories: { Immune: { color: '#ff0000', genes: ['CD3E', 'CD4'] },
+                                                         Stroma: { color: '#0000ff', genes: ['COL1A1'] } } };
+const tileOf = (z = 2) => vectorLayer().props.renderSubLayers({
+  data: {}, tile: { index: { x: 0, y: 0, z }, bbox: { left: 0, top: 0, right: 32, bottom: 32 } },
+}).props;
+const cellOf = (more = {}) => ({ properties: Object.assign({ layerName: 'cells', cell_id: 7 }, more) });
+const spot = (gene) => ({ properties: { layerName: 'transcripts', gene_name: gene } });
+const fill = (f) => tileOf().getFillColor(f), line = (f) => tileOf().getLineColor(f), drawn = (f) => tileOf().getFilterValue(f);
+const env = () => globalThis._deckViewer.env;
+const cellsBox = () => byId('cells-controls'), pointsBox = () => byId('points-controls');
+const optionsOf = (select) => select.querySelectorAll('option').map((o) => [o.value, o.textContent]);
+const pick = async (select, value) => { select.value = value; select.fire('change'); await settle(); };
+const legendOf = (box) => {
+  const l = box.querySelector('.color-legend');
+  if (!l || l.style.display === 'none') return null;
+  return { title: l.querySelector('h4').textContent,
+           items: l.querySelectorAll('.legend-item').map((i) => [i.querySelector('.legend-label').textContent, i.querySelector('.legend-swatch').style.background]) };
+};
+const ticks = (box) => box.querySelectorAll('.filter-value-item').map((label) => ({
+  label, box: label.querySelector('input'), name: label.querySelectorAll('span').map((x) => x.textContent).join(''),
+}));
+const tick = async (t, on) => { t.box.checked = on; t.box.fire('change'); await settle(); };
+const TOP = [224, 41, 41, 230], DIM = [26, 26, 26, 31];
+"""
+
+_SECTIONS_CATEGORIES = _SECTIONS_PREAMBLE + r"""
+datasets('A');
+serveAs('A', [CELLS, NUCLEI], { vectors: { feature_label: 'Cell type' } });
+colourMap('A', TYPES);
+await openPage();
+
+// The rows are the layers; the Cells section draws the cells, and a dataset without points has no points section.
+// (each vector row ends in its badge: the zoom its layer is drawn from)
+assert.deepEqual(byId('layer-toggles').querySelectorAll('.layer-toggle').map((r) => r.textContent), ['Image', 'Cellsz0+', 'Nucleiz0+']);
+assert.equal(byId('cells-section').hidden, false);
+assert.equal(byId('cells-title').textContent, 'Cells');
+assert.equal(byId('points-section').hidden, true);
+assert.equal(byId('layer-panel').querySelectorAll('.search-select').filter((b) => b.style.display !== 'none').length, 0);
+
+// Color by: Original and the dataset's categories; it opens on the categories, and the legend shows them.
+const colorBy = byId('color-by-select');
+assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['category', 'Cell type (2)']]);
+assert.equal(colorBy.value, 'category');
+assert.deepEqual(legendOf(cellsBox()), { title: 'Cell type', items: [['T cell', '#ff0000'], ['B cell', '#00ff00']] });
+assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 115]);
+assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 255]);
+
+// Original: the layer's colour as an outline, no legend.
+await pick(colorBy, 'original');
+assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 136, 0, 0]);
+assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [255, 136, 0, 204]);
+assert.equal(legendOf(cellsBox()), null);
+// Another polygon layer keeps its own drawing.
+assert.deepEqual(fill({ properties: { layerName: 'nuclei', cell_type: 'T cell' } }), [255, 0, 0, 115]);
+
+// Filter by, under every colouring: nothing ticked shows everything, a ticked name shows only itself.
+const filterBy = cellsBox().querySelector('.feature-filter-select');
+assert.deepEqual(optionsOf(filterBy), [['', 'Filter by...'], ['category', 'Cell type (2)']]);
+assert.equal(ticks(cellsBox()).length, 0);
+await pick(filterBy, 'category');
+assert.deepEqual(ticks(cellsBox()).map((t) => [t.name, t.box.checked]), [['T cell', false], ['B cell', false]]);
+assert.deepEqual(ticks(cellsBox()).map((t) => t.label.querySelector('.legend-swatch').style.background), ['#ff0000', '#00ff00']);
+assert.equal(drawn(cellOf({ cell_type: 'B cell' })), 1);
+await tick(ticks(cellsBox())[0], true);
+assert.equal(drawn(cellOf({ cell_type: 'T cell' })), 1);
+assert.equal(drawn(cellOf({ cell_type: 'B cell' })), 0);
+await pick(colorBy, 'category');                                  // the filter stays when the colouring changes
+assert.equal(drawn(cellOf({ cell_type: 'B cell' })), 0);
+const buttons = cellsBox().querySelectorAll('.filter-toggle-btn');
+assert.deepEqual(buttons.map((b) => b.textContent), ['All', 'Clear']);
+buttons[1].fire('click'); await settle();                          // Clear
+assert.deepEqual(ticks(cellsBox()).map((t) => t.box.checked), [false, false]);
+assert.equal(drawn(cellOf({ cell_type: 'B cell' })), 1);
+// All ticks what the search shows.
+const search = cellsBox().querySelector('.filter-value-search');
+assert.equal(search.placeholder, 'Search cell type...');
+search.value = 'b c'; search.fire('input');
+assert.deepEqual(ticks(cellsBox()).map((t) => t.label.style.display), ['none', '']);
+buttons[0].fire('click'); await settle();                          // All
+assert.deepEqual(ticks(cellsBox()).map((t) => t.box.checked), [false, true]);
+assert.equal(drawn(cellOf({ cell_type: 'T cell' })), 0);
+// Back to no filter: everything is shown again.
+await pick(filterBy, '');
+assert.equal(ticks(cellsBox()).length, 0);
+assert.equal(drawn(cellOf({ cell_type: 'T cell' })), 1);
+
+// Outlines is its own switch.
+const outlines = cellsBox().querySelector('.outline-toggle').querySelector('input');
+assert.equal(outlines.checked, true);
+outlines.checked = false; outlines.fire('change'); await settle();
+assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [0, 0, 0, 0]);
+assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 115]);
+outlines.checked = true; outlines.fire('change'); await settle();
+
+// Opacity scales the layer's fill and outline; the last step of a drag is drawn.
+const slider = cellsBox().querySelector('.opacity-slider');
+assert.equal(slider.value, '100');
+slider.value = '70'; slider.fire('input');
+slider.value = '50'; slider.fire('input');
+assert.equal(cellsBox().querySelector('.opacity-label').textContent, '50%');
+await new Promise((r) => setTimeout(r, 150));
+assert.deepEqual(fill(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 58]);
+assert.deepEqual(line(cellOf({ cell_type: 'T cell' })), [255, 0, 0, 128]);
+
+// The row hides the whole layer.
+toggleCells(); await settle();
+assert.equal(drawn(cellOf({ cell_type: 'T cell' })), 0);
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+_SECTIONS_POINTS = _SECTIONS_PREAMBLE + r"""
+const store = (facet, more = {}) => Object.assign({ role: 'facets', facet, href: facet + 's.parquet', name: facet + 's',
+                                                    media_type: 'application/vnd.apache.parquet' }, more);
+datasets('A', 'B', 'C');
+serveAs('A', [CELLS, SPOTS], { vectors: { feature_label: 'Gene' }, top: { facets: {
+  layer: 'cells', layout: 'long', storage: 'asset', fieldenums: { gene: ['CD3E', 'ACTB'], protein: ['CD45'] },
+  assets: [store('protein', { value: 'intensity' }), store('gene')] } } });
+colourMap('A', GROUPS);
+nameList('A', ['ACTB', 'CD3E', 'COL1A1']);
+serveAs('B', [CELLS]);                       // cells only, no colour map, no store
+answers.set('/tiles2d/C/metadata.json', async () => found({
+  name: 'Dataset C', um_per_px: 0.5, raster: { image_size_px: [1024, 768], max_zoom: 2, tile_size: 256 }, vectors: { layers: [] } }));
+await openPage();
+
+// The points section: the name filter is the gene filter, a search box over its select.
+assert.equal(byId('points-section').hidden, false);
+assert.equal(byId('points-title').textContent, 'Transcripts');
+const filter = byId('gene-filter');
+assert.deepEqual(optionsOf(filter), [['', 'All genes'], ['ACTB', 'ACTB'], ['CD3E', 'CD3E'], ['COL1A1', 'COL1A1']]);
+const nameBox = pointsBox().querySelector('.search-select');
+assert.equal(nameBox.style.display, '');
+assert.equal(filter.style.display, 'none');
+await pick(filter, 'CD3E');
+assert.equal(drawn(spot('CD3E')), 1);
+assert.equal(drawn(spot('ACTB')), 0);
+assert.equal(env().cells.gene, '');                                // the name filter does not colour the cells
+assert.equal(env().cells.mode, 'original');
+await pick(filter, '');
+
+// The groups of names: Filter by and a legend, with "Other" for a name in no group.
+const groups = pointsBox().querySelector('.feature-filter-select');
+assert.deepEqual(optionsOf(groups), [['', 'Filter by...'], ['group', 'Gene group (3)']]);
+assert.deepEqual(legendOf(pointsBox()), { title: 'Gene group', items: [['Immune', '#ff0000'], ['Stroma', '#0000ff'], ['Other', '#777777']] });
+await pick(groups, 'group');
+await tick(ticks(pointsBox()).find((t) => t.name === 'Immune'), true);
+assert.equal(drawn(spot('CD3E')), 1);
+assert.equal(drawn(spot('COL1A1')), 0);
+assert.equal(drawn(spot('ACTB')), 0);                               // Other
+assert.equal(drawn(cellOf()), 1);                                   // the cells are not a group of names
+await pick(groups, '');
+assert.equal(drawn(spot('ACTB')), 1);
+
+// Color by: Original and one entry per store, the gene store first; no categories of features, so no Filter by.
+const colorBy = byId('color-by-select');
+assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['store:genes', 'Gene (range)'], ['store:proteins', 'Protein (range)']]);
+assert.equal(colorBy.value, 'original');
+assert.equal(legendOf(cellsBox()), null);
+assert.equal(cellsBox().querySelector('.feature-filter-select'), null);
+const names = byId('color-by-name');
+const colourBox = cellsBox().querySelector('.search-select');
+assert.equal(colourBox.style.display, 'none');
+await pick(colorBy, 'store:genes');
+assert.equal(colourBox.style.display, '');
+assert.deepEqual(optionsOf(names), [['', 'Select gene…'], ['CD3E', 'CD3E'], ['ACTB', 'ACTB']]);
+assert.equal(env().cells.mode, 'value');
+assert.deepEqual(fill(cellOf()), [255, 136, 0, 0]);                 // no name yet: drawn as Original
+assert.deepEqual(line(cellOf()), [255, 136, 0, 204]);
+await pick(colorBy, 'store:proteins');
+assert.deepEqual(optionsOf(names), [['', 'Select protein…'], ['CD45', 'CD45']]);
+await pick(colorBy, 'original');
+assert.equal(colourBox.style.display, 'none');
+assert.equal(env().cells.mode, 'original');
+
+// Another dataset: its own sections. Cells without anything to choose: no Color by, no Filter by, no points section.
+choose('B'); await settle();
+assert.equal(byId('cells-section').hidden, false);
+assert.equal(byId('color-by-select'), null);
+assert.equal(cellsBox().querySelector('.feature-filter-select'), null);
+assert.ok(cellsBox().querySelector('.outline-toggle'));
+assert.ok(cellsBox().querySelector('.opacity-slider'));
+assert.equal(byId('points-section').hidden, true);
+assert.deepEqual(optionsOf(filter), [['', 'All genes']]);
+assert.equal(pointsBox().querySelectorAll('.feature-filter-select').length, 0);
+assert.equal(env().cells.layer, 'cells');
+assert.equal(env().filterValue, '');
+assert.equal(env().hiddenCats, null);
+
+// An image without vector layers: neither section.
+choose('C'); await settle();
+assert.equal(byId('cells-section').hidden, true);
+assert.equal(byId('points-section').hidden, true);
+assert.equal(env().cells, null);
+assert.equal(byId('layer-panel').querySelectorAll('.search-select').filter((b) => b.style.display !== 'none').length, 0);
+
+// Back: one search box per select, however often a dataset is shown.
+choose('A'); await settle();
+assert.equal(pointsBox().querySelectorAll('.search-select').length, 1);
+assert.equal(pointsBox().querySelectorAll('.feature-filter-select').length, 1);
+assert.equal(pointsBox().querySelectorAll('.color-legend').length, 1);
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+_SECTIONS_VALUES = _SECTIONS_PREAMBLE + r"""
+datasets('A', 'B');
+serveAs('A', [CELLS], { top: { expression_lod: { enabled: true, layer: 'cells' } } });
+nameList('A', ['CD3E', 'ACTB']);
+serveAs('B', [CELLS]);
+await openPage();
+
+const colorBy = byId('color-by-select');
+assert.deepEqual(optionsOf(colorBy), [['original', 'Original'], ['inline:total', 'Total counts (range)'], ['inline:name', 'Gene (range)']]);
+const range = cellsBox().querySelector('.color-by-range');
+assert.equal(range.style.display, 'none');
+
+// The total: no name to choose; the range inputs and the legend come with the values.
+await pick(colorBy, 'inline:total');
+assert.deepEqual(fill(cellOf({ total_counts: 300 })), TOP);
+assert.deepEqual(fill(cellOf({ total_counts: 0 })), DIM);
+assert.deepEqual(line(cellOf({ total_counts: 300 })), [255, 136, 0, 204]);
+assert.equal(range.style.display, '');
+assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 300');
+assert.deepEqual(range.querySelectorAll('.filter-numeric-label').map((l) => l.textContent), ['≥', '≤']);
+assert.deepEqual(legendOf(cellsBox()), { title: 'Total counts',
+  items: [['0', '#2929e0'], ['4.69', '#29e0e0'], ['37.5', '#29e029'], ['127', '#e0e029'], ['300', '#e02929']] });
+assert.equal(cellsBox().querySelector('.search-select').style.display, 'none');
+
+// The range inputs: a value outside them is dim, and the legend says so.
+const [low, high] = range.querySelectorAll('.filter-numeric-input');
+low.value = '200'; low.fire('change'); await settle();
+assert.deepEqual(fill(cellOf({ total_counts: 100 })), DIM);
+assert.deepEqual(fill(cellOf({ total_counts: 300 })), TOP);
+assert.deepEqual(legendOf(cellsBox()).items[5], ['out of range', '#1a1a1a']);
+high.value = '250'; high.fire('change'); await settle();
+assert.deepEqual(fill(cellOf({ total_counts: 300 })), DIM);
+low.value = ''; low.fire('change'); high.value = 'x'; high.fire('change'); await settle();
+assert.deepEqual(fill(cellOf({ total_counts: 100 })), [...fill(cellOf({ total_counts: 100 })).slice(0, 3), 230]);
+assert.equal(legendOf(cellsBox()).items.length, 5);
+
+// A name carried in the tiles: the search box lists the dataset's names; until one is chosen, Original.
+await pick(colorBy, 'inline:name');
+assert.equal(range.style.display, 'none');
+assert.equal(legendOf(cellsBox()), null);
+const names = byId('color-by-name');
+assert.deepEqual(optionsOf(names), [['', 'Select gene…'], ['CD3E', 'CD3E'], ['ACTB', 'ACTB']]);
+assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}', total_counts: 300 })), [255, 136, 0, 0]);
+await pick(names, 'CD3E');
+assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}' })), TOP);
+assert.deepEqual(fill(cellOf({ expression: '{"ACTB":1}' })), DIM);
+assert.equal(legendOf(cellsBox()).title, 'CD3E');
+assert.equal(range.querySelector('.filter-range-hint').textContent, 'Range: 0 – 1');
+// No name again: Original, no legend.
+await pick(names, '');
+assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}' })), [255, 136, 0, 0]);
+assert.equal(legendOf(cellsBox()), null);
+assert.equal(range.style.display, 'none');
+
+// Another dataset starts from its own first choice; nothing of the earlier colouring stays.
+await pick(names, 'CD3E');
+let release; const gate = new Promise((r) => { release = r; });
+answers.set('/tiles2d/B/gene_colormap.json', async () => { await gate; return missing(); });
+choose('B'); await settle();
+assert.equal(env().cells, null);                 // while B's own files load, nothing of A's colouring is left
+release(); await settle();
+assert.equal(env().cells.mode, 'original');
+assert.equal(env().cells.gene, '');
+assert.deepEqual(fill(cellOf({ expression: '{"CD3E":1}', total_counts: 300 })), [255, 136, 0, 0]);
+assert.equal(byId('color-by-select'), null);
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [_SECTIONS_CATEGORIES, _SECTIONS_POINTS, _SECTIONS_VALUES],
+    ids=["categories", "points-and-stores", "values"],
+)
+def test_the_layer_panel_sections(scenario):
+    _run(_page_module(), scenario)
+
+
+def test_the_layer_panel_is_made_of_folding_sections():
+    html = _text(V2 / "index.html")
+    for part in (
+        '<details class="section" data-section="layers" open>',
+        '<details class="section" id="cells-section" data-section="cells" open hidden>',
+        '<details class="section" id="points-section" data-section="points" open hidden>',
+        '<select id="gene-filter" aria-labelledby="points-title">',
+    ):
+        assert part in html, part
+    assert 'id="color-legend"' not in html and "gene-filter-title" not in html
+    main = _text(DECK / "main.js")
+    assert "rememberSections(document.getElementById('layer-panel'));" in main
+    assert "{ filters: false }" in main
+    assert "window._hiddenGeneCategories" not in main and "Cell Expression" not in main
+
+
+def test_colour_by_unit_tests():
+    for name in ("colorBy.test.mjs",):
+        r = subprocess.run([_node(), "--test", str(DECK / name)], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run([_node(), "--test", str(JS / "ValueRamp.test.mjs")], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+_SHARED_BLOCK = re.compile(r"[ \t]*/\* shared-panel-controls:begin.*?shared-panel-controls:end \*/", re.S)
+
+
+def test_the_two_viewers_share_their_panel_styles_ramp_and_picker():
+    """One look in 2D and 3D: the same rules for the shared controls, the same ramp, the same colour picker."""
+    v3 = V2.parent / "viewer3d"
+    block3 = _SHARED_BLOCK.search(_text(v3 / "index.html"))
+    block2 = _SHARED_BLOCK.search(_text(V2 / "css" / "deck.css"))
+    assert block3 and block2
+    assert block3.group(0) == block2.group(0)
+    for rule in ("details.section {", ".color-by-select", ".filter-value-list {", ".color-legend {", ".opacity-row {"):
+        assert rule in block3.group(0), rule
+    assert (JS / "ValueRamp.js").read_bytes() == (v3 / "js" / "ValueRamp.js").read_bytes()
+    assert (JS / "ColorPicker.js").read_bytes() == (v3 / "js" / "ColorPicker.js").read_bytes()
+    for page in ("index.html", "leaflet.html"):
+        assert 'href="css/style.css?v=31"' in _text(V2 / page), page
+    # one accent in both
+    for sheet in ("css/style.css", "css/deck.css"):
+        assert "#63b3ed" not in _text(V2 / sheet), sheet
 
 
 @pytest.mark.parametrize("script", ["js/deck/main.js", "js/main.js"])
@@ -200,8 +542,8 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=11"' in index
-    assert 'href="css/deck.css?v=4"' in index
+    assert 'src="js/deck/main.js?v=12"' in index
+    assert 'href="css/deck.css?v=5"' in index
     assert 'src="js/main.js?v=45"' in _text(V2 / "leaflet.html")
 
 
@@ -524,7 +866,7 @@ async function tileRequests() {
 // A click on the cell layer's box in the layer panel: the page draws its layers again.
 function toggleCells() {
   const row = byId('layer-toggles').querySelectorAll('.layer-toggle')
-    .find((r) => r.textContent.includes('Cell Boundaries'));
+    .find((r) => r.textContent.includes('Cells'));
   const box = row.querySelector('input');
   box.checked = !box.checked;
   box.fire('change');

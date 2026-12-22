@@ -1,7 +1,8 @@
 // viewer2d/js/deck/style.mjs
 //
-// How a vector feature is drawn: the Leaflet viewer's style rule (main.js, setupVectorLayer and the Cell
-// Expression overlay), split into the parts deck.gl asks for one at a time. Whether a feature is drawn at all
+// How a vector feature is drawn, split into the parts deck.gl asks for one at a time. One layer (the Cells
+// section's) is drawn as the section says: Original, by category, or by a store's values; every other layer
+// by its own colour, or the colour map's where it has one. Whether a feature is drawn at all
 // is one number per feature (`shown`, read by the data filter on the GPU), so a layer toggle or a filter
 // change recomputes that number only; the colours are recomputed when a colour map or a selection changes.
 //
@@ -16,8 +17,12 @@
 //   hiddenCats  Set of unticked legend categories, or null
 //   catOf       {gene: category} from the colour map, or null
 //   pointRadius the point size slider's value
-//   expr        the Cell Expression overlay: {on, layer, floor, gene, store, values, max}, or null
+//   cells       how the Cells section draws the features of its layer, or null (no section):
+//               {layer, outlines, opacity, mode: 'original' | 'category' | 'value',
+//                gene, store, total, values, max, lo, hi}  (the last seven: a store colouring)
 //   hoverLine   the line feature under the pointer: {layer, featureId}, or null
+
+import { rampRgb } from '../ValueRamp.js';
 
 /** Leaflet's path colour: what a layer without a colour of its own is drawn in. */
 export const DEFAULT_RGB = [51, 136, 255];
@@ -41,12 +46,12 @@ export function rgb(v) {
     return null;
 }
 
-/** The expression ramp (jet over the cube root of t): dark blue, blue, cyan, green, yellow, red, dark red. */
-export function exprRamp(t) {
-    t = Math.max(0, Math.min(1, Math.cbrt(t)));
-    const s = [[0, 0, 143], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0], [255, 0, 0], [128, 0, 0]];
-    const f = t * (s.length - 1), i = Math.min(Math.floor(f), s.length - 2), g = f - i, a = s[i], b = s[i + 1];
-    return [Math.round(a[0] + (b[0] - a[0]) * g), Math.round(a[1] + (b[1] - a[1]) * g), Math.round(a[2] + (b[2] - a[2]) * g)];
+/**
+ * The colour of a value at share t of the ramp's top (0..1): the common ramp (ValueRamp.js) at the cube root of
+ * t, so that low counts keep apart.
+ */
+export function valueRgb(t) {
+    return rampRgb(Math.cbrt(Math.max(0, Math.min(1, Number(t) || 0))));
 }
 
 /** One gene's count from a sparse `{"GENE":n,...}` expression tag, without parsing all of it (the legacy inline layout). */
@@ -64,7 +69,7 @@ function _category(p) {
     return p.cell_type || p.cluster || p.class || p.category;
 }
 
-/** Is the feature drawn by the layer's own style (not counting the expression overlay)? */
+/** Is the feature drawn? The layer's floor, its row, the name filter and the names Filter by hides, under every colouring. */
 export function baseShown(p, def, z, env) {
     if (z < (def.min_zoom || 0)) return false;   // the layer's display floor
     if (env.hidden.has(def.id)) return false;
@@ -94,29 +99,39 @@ export function baseShown(p, def, z, env) {
     return true;
 }
 
-/**
- * The Cell Expression overlay's colour of a feature, or null where the overlay does not draw it: another
- * layer, a tile below the overlay's floor, the overlay switched off.
- */
-export function exprColor(p, def, z, env) {
-    const e = env.expr;
-    if (!e || !e.on || def.id !== e.layer || z < e.floor) return null;
-    if (e.gene) {
-        let v;
-        if (e.store) v = (e.values && p.cell_id != null) ? e.values.get(String(p.cell_id)) : undefined;
-        else v = p.expression != null ? geneCountInline(p.expression, e.gene) : undefined;
-        if (v == null || v === 0) return DIM;
-        const c = exprRamp(v / e.max);
-        return [c[0], c[1], c[2], 230];
-    }
-    if (p.total_counts == null) return null;   // 'all genes' without the inline total: nothing to show
-    const c = exprRamp((+p.total_counts) / CELL_EXPR_MAX);
-    return [c[0], c[1], c[2], 217];
+// The section that draws this layer, or null.
+function _section(def, env) {
+    const c = env.cells;
+    return (c && c.layer === def.id) ? c : null;
 }
 
-/** 1 when the feature is drawn, by its own style or by the overlay; 0 when it is not (and cannot be hovered). */
+/**
+ * The store colouring's colour of a feature, or null where it gives none: another layer, another colouring, no
+ * name chosen yet, a tile without the inline total. A feature without a value, with zero, or outside the range
+ * inputs is dim.
+ */
+export function valueColor(p, def, env) {
+    const c = _section(def, env);
+    if (!c || c.mode !== 'value') return null;
+    let v;
+    if (c.gene) {
+        if (c.store) v = (c.values && p.cell_id != null) ? c.values.get(String(p.cell_id)) : undefined;
+        else v = p.expression != null ? geneCountInline(p.expression, c.gene) : undefined;
+    } else if (c.total) {
+        if (p.total_counts == null) return null;
+        v = +p.total_counts;
+    } else {
+        return null;
+    }
+    if (v == null || v === 0) return DIM;
+    if ((c.lo != null && v < c.lo) || (c.hi != null && v > c.hi)) return DIM;
+    const rgbv = valueRgb(v / c.max);
+    return [rgbv[0], rgbv[1], rgbv[2], 230];
+}
+
+/** 1 when the feature is drawn, 0 when it is not (and cannot be hovered). */
 export function shown(p, def, z, env) {
-    return (baseShown(p, def, z, env) || exprColor(p, def, z, env) !== null) ? 1 : 0;
+    return baseShown(p, def, z, env) ? 1 : 0;
 }
 
 // The colour a colour map gives the feature, or null: a point by its gene, anything else by its category.
@@ -127,35 +142,42 @@ function _mapped(p, def, env) {
     return (c && env.colors.get(c)) || null;
 }
 
-function _isMappedPoint(p, def, env) {
-    return !!env.colors && def.type === 'point' && !!p.gene_name;
+// The colour map's colour as this layer is drawn: the section's layer takes it only under a category colouring.
+function _drawnMap(p, def, env) {
+    const c = _section(def, env);
+    return (c && c.mode !== 'category') ? null : _mapped(p, def, env);
+}
+
+function _alpha(a, def, env) {
+    const c = _section(def, env);
+    return c ? Math.round(a * c.opacity) : a;
 }
 
 export function fillColor(p, def, z, env) {
-    const ex = exprColor(p, def, z, env);
-    if (ex) return ex;
     if (def.type === 'line') return NONE;
-    const m = _mapped(p, def, env);
-    if (m) return [m[0], m[1], m[2], _isMappedPoint(p, def, env) ? 179 : 115];   // 0.7, 0.45
+    const v = valueColor(p, def, env);
+    if (v) return [v[0], v[1], v[2], _alpha(v[3], def, env)];
+    const m = _drawnMap(p, def, env);
+    const point = def.type === 'point';
+    if (m) return [m[0], m[1], m[2], _alpha(point ? 179 : 115, def, env)];   // 0.7, 0.45
     const c = def.rgb;
-    return [c[0], c[1], c[2], def.type === 'point' ? 179 : 0];   // a polygon is an outline; it is still hovered inside
+    return [c[0], c[1], c[2], _alpha(point ? 179 : 0, def, env)];   // a polygon is an outline; it is still hovered inside
 }
 
 export function lineColor(p, def, z, env) {
-    // The overlay draws a cell that its own layer does not: fill only.
-    const e = env.expr;
-    if (e && e.on && def.id === e.layer && !baseShown(p, def, z, env)) return NONE;
-    const m = _mapped(p, def, env);
-    if (m) return [m[0], m[1], m[2], 255];
+    const section = _section(def, env);
+    if (section && !section.outlines) return NONE;
+    const m = _drawnMap(p, def, env);
+    if (m) return [m[0], m[1], m[2], _alpha(255, def, env)];
     const c = def.rgb;
     if (def.type === 'line') return [c[0], c[1], c[2], _isHoverLine(p, def, env) ? 255 : 230];
-    return [c[0], c[1], c[2], def.type === 'polygon' ? 204 : 255];
+    return [c[0], c[1], c[2], _alpha(def.type === 'polygon' ? 204 : 255, def, env)];
 }
 
 /** The outline width in screen pixels. */
 export function lineWidth(p, def, env) {
     if (def.type === 'line' && _isHoverLine(p, def, env)) return 4;
-    if (_mapped(p, def, env)) return 1;
+    if (_drawnMap(p, def, env)) return 1;
     if (def.type === 'line') return 2;
     if (def.type === 'polygon') return 1;
     return env.pointRadius < 3 ? 1 : 2;   // under 3 px a point's outline is at most 1 px

@@ -609,7 +609,7 @@ function onResize() {
     if (infoEl) infoEl.style.right = (OVERVIEW_WIDTH + 12) + 'px';
     const attrEl = document.getElementById('attribution');
     if (attrEl) attrEl.style.right = (OVERVIEW_WIDTH + 12) + 'px';
-    for (const id of ['stats', 'scale-bar', 'color-legend']) {
+    for (const id of ['stats', 'scale-bar']) {   // the legend is in the sidebar's Color by section
         const el = document.getElementById(id);
         if (el) el.style.left = (SIDEBAR_WIDTH + 12) + 'px';
     }

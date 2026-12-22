@@ -86,7 +86,7 @@ body {
     color: #a0aec0;
     margin: 2px 0 6px;
 }
-.point-size input { flex: 1; min-width: 0; accent-color: #63b3ed; }
+.point-size input { flex: 1; min-width: 0; accent-color: #6fdfaf; }
 .point-size-value { min-width: 3.2em; text-align: right; white-space: nowrap; }
 
 .layer-swatch {
@@ -123,7 +123,7 @@ body {
     font-size: 0.72rem;
     cursor: pointer;
 }
-.raster-carrier button[aria-pressed="true"] { background: #63b3ed; border-color: #63b3ed; color: #1a202c; }
+.raster-carrier button[aria-pressed="true"] { background: #6fdfaf; border-color: #6fdfaf; color: #1a202c; }
 
 /* Store channels are canvases: single pixels stay sharp when the map enlarges them past the finest level. */
 .ch-layer canvas { image-rendering: pixelated; }
@@ -187,7 +187,7 @@ body {
     outline: none;
 }
 .search-select-input::placeholder { color: #a0aec0; opacity: 1; }
-.search-select-input:focus { border-color: #63b3ed; }
+.search-select-input:focus { border-color: #6fdfaf; }
 .search-select-clear {
     position: absolute;
     top: 0;
@@ -234,7 +234,7 @@ body {
 }
 .search-select-option:hover { background: #374357; }
 .search-select-option.active { background: #4a5568; }
-.search-select-option b { color: #63b3ed; font-weight: 600; }
+.search-select-option b { color: #6fdfaf; font-weight: 600; }
 .search-select-more { padding: 3px 8px; color: #a0aec0; font-style: italic; }
 
 #info-panel {
@@ -324,7 +324,7 @@ body {
 .loading-pill[hidden] { display: none; }
 .loading-pill__spinner {
     width: 12px; height: 12px; border-radius: 50%;
-    border: 2px solid #4a5568; border-top-color: #63b3ed;
+    border: 2px solid #4a5568; border-top-color: #6fdfaf;
     animation: loading-pill-spin 0.8s linear infinite;
 }
 @keyframes loading-pill-spin { to { transform: rotate(360deg); } }

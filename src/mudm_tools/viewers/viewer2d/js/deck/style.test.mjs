@@ -1,7 +1,8 @@
 // Run: node --test src/mudm_tools/viewers/viewer2d/js/deck/style.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rgb, exprRamp, geneCountInline, baseShown, exprColor, shown, fillColor, lineColor, lineWidth, DEFAULT_RGB } from './style.mjs';
+import { rgb, valueRgb, geneCountInline, baseShown, valueColor, shown, fillColor, lineColor, lineWidth, DEFAULT_RGB } from './style.mjs';
+import { rampRgb } from '../ValueRamp.js';
 
 const cells = { id: 'cells', type: 'polygon', min_zoom: 3, rgb: [10, 20, 30] };
 const nuclei = { id: 'nuclei', type: 'polygon', min_zoom: 3, rgb: [40, 50, 60] };
@@ -11,7 +12,7 @@ const fibres = { id: 'fibres', type: 'line', min_zoom: 0, rgb: [1, 2, 3] };
 function env(over = {}) {
     return Object.assign({
         hidden: new Set(), filterValue: '', colors: null, defaultRgb: [136, 136, 136], hiddenCats: null,
-        catOf: null, pointRadius: 2, expr: null, hoverLine: null,
+        catOf: null, pointRadius: 2, cells: null, hoverLine: null,
     }, over);
 }
 
@@ -25,11 +26,12 @@ test('colours are read from hex and rgb() text', () => {
     assert.deepEqual(DEFAULT_RGB, [51, 136, 255]);
 });
 
-test('the expression ramp runs from dark blue to dark red', () => {
-    assert.deepEqual(exprRamp(0), [0, 0, 143]);
-    assert.deepEqual(exprRamp(1), [128, 0, 0]);
-    assert.deepEqual(exprRamp(5), [128, 0, 0]);
-    assert.deepEqual(exprRamp(-1), [0, 0, 143]);
+test('a number is coloured on the common ramp, at the cube root of its share of the top', () => {
+    assert.deepEqual(valueRgb(0), rampRgb(0));
+    assert.deepEqual(valueRgb(1), rampRgb(1));
+    assert.deepEqual(valueRgb(1 / 8), rampRgb(0.5));   // low counts keep apart
+    assert.deepEqual(valueRgb(5), rampRgb(1));
+    assert.deepEqual(valueRgb(-1), rampRgb(0));
 });
 
 test('one gene is read from an inline expression tag', () => {
@@ -114,33 +116,106 @@ test('a colour map colours transcripts by gene and cells by category', () => {
     assert.equal(lineWidth({ gene_name: 'CD3E' }, transcripts, env({ colors, pointRadius: 5 })), 1);
 });
 
-test('the overlay colours cells of its layer from the selected values', () => {
-    const expr = { on: true, layer: 'cells', floor: 3, gene: 'CD3E', store: true, values: new Map([['7', 8]]), max: 8 };
-    const e = env({ expr });
-    assert.deepEqual(exprColor({ cell_id: 7 }, cells, 5, e), [128, 0, 0, 230]);
-    assert.deepEqual(exprColor({ cell_id: 8 }, cells, 5, e), [26, 26, 26, 31]);   // no count: dimmed
-    assert.equal(exprColor({ cell_id: 7 }, nuclei, 5, e), null);                  // another layer
-    assert.equal(exprColor({ cell_id: 7 }, cells, 2, e), null);                   // below the overlay floor
-    assert.deepEqual(fillColor({ cell_id: 7 }, cells, 5, e), [128, 0, 0, 230]);
+// The Cells section: how the features of one layer are drawn (style.mjs, `env.cells`).
+function section(over = {}) {
+    return Object.assign({ layer: 'cells', outlines: true, opacity: 1, mode: 'original', gene: '', store: true,
+                           total: false, values: null, max: 1, lo: null, hi: null }, over);
+}
+const typeColors = new Map([['T cell', [0, 255, 0]]]);
+const TOP = [...rampRgb(1), 230], DIM = [26, 26, 26, 31];
+
+test('Original draws the layer colour as an outline, also for a cell the colour map knows', () => {
+    const e = env({ colors: typeColors, cells: section() });
+    assert.deepEqual(fillColor({ cell_type: 'T cell' }, cells, 5, e), [10, 20, 30, 0]);
+    assert.deepEqual(lineColor({ cell_type: 'T cell' }, cells, 5, e), [10, 20, 30, 204]);
 });
 
-test('without a selection the overlay colours cells by their total count', () => {
-    const e = env({ expr: { on: true, layer: 'cells', floor: 3, gene: '', store: true, values: null, max: 1 } });
-    assert.deepEqual(exprColor({ total_counts: 300 }, cells, 5, e), [128, 0, 0, 217]);
-    assert.equal(exprColor({ cell_id: 1 }, cells, 5, e), null);
+test('a category colouring fills and outlines a cell in its category colour', () => {
+    const e = env({ colors: typeColors, cells: section({ mode: 'category' }) });
+    assert.deepEqual(fillColor({ cell_type: 'T cell' }, cells, 5, e), [0, 255, 0, 115]);
+    assert.deepEqual(lineColor({ cell_type: 'T cell' }, cells, 5, e), [0, 255, 0, 255]);
+    assert.deepEqual(fillColor({ cell_type: 'B cell' }, cells, 5, e), [10, 20, 30, 0]);   // not in the map
+    assert.deepEqual(lineColor({ cell_type: 'B cell' }, cells, 5, e), [10, 20, 30, 204]);
 });
 
-test('the inline layout reads the count from the feature itself', () => {
-    const e = env({ expr: { on: true, layer: 'cells', floor: 3, gene: 'CD3E', store: false, values: null, max: 4 } });
-    assert.deepEqual(exprColor({ expression: '{"CD3E":4}' }, cells, 5, e), [128, 0, 0, 230]);
-    assert.deepEqual(exprColor({ expression: '{"ACTB":4}' }, cells, 5, e), [26, 26, 26, 31]);
+test('a store colouring fills the cells of its layer from the chosen name, with the layer colour as outline', () => {
+    const e = env({ colors: typeColors, cells: section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8 }) });
+    assert.deepEqual(valueColor({ cell_id: 7 }, cells, e), TOP);
+    assert.deepEqual(valueColor({ cell_id: 8 }, cells, e), DIM);                  // no value: dim
+    assert.equal(valueColor({ cell_id: 7 }, nuclei, e), null);                    // another layer
+    assert.deepEqual(fillColor({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), TOP);
+    assert.deepEqual(lineColor({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), [10, 20, 30, 204]);
+    assert.deepEqual(fillColor({ cell_id: 7, cell_type: 'T cell' }, nuclei, 5, e), [0, 255, 0, 115]);   // as before
 });
 
-test('the overlay still draws a cell whose layer is unticked, as a fill without an outline', () => {
-    const expr = { on: true, layer: 'cells', floor: 3, gene: 'CD3E', store: true, values: new Map([['7', 8]]), max: 8 };
-    const e = env({ expr, hidden: new Set(['cells']) });
-    assert.equal(shown({ cell_id: 7 }, cells, 5, e), 1);
-    assert.deepEqual(lineColor({ cell_id: 7 }, cells, 5, e), [0, 0, 0, 0]);
-    assert.equal(shown({ cell_id: 7 }, cells, 5, env({ hidden: new Set(['cells']) })), 0);
-    assert.equal(shown({ cell_id: 7 }, cells, 5, env()), 1);
+test('a store colouring without a chosen name draws the cells as Original', () => {
+    const e = env({ colors: typeColors, cells: section({ mode: 'value' }) });
+    assert.equal(valueColor({ cell_id: 7, total_counts: 300 }, cells, e), null);
+    assert.deepEqual(fillColor({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), [10, 20, 30, 0]);
+    assert.deepEqual(lineColor({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), [10, 20, 30, 204]);
+});
+
+test('the inline layout reads the count from the feature itself, and its total for Total counts', () => {
+    const gene = env({ cells: section({ mode: 'value', gene: 'CD3E', store: false, max: 4 }) });
+    assert.deepEqual(valueColor({ expression: '{"CD3E":4}' }, cells, gene), TOP);
+    assert.deepEqual(valueColor({ expression: '{"ACTB":4}' }, cells, gene), DIM);
+    const total = env({ cells: section({ mode: 'value', store: false, total: true, max: 300 }) });
+    assert.deepEqual(valueColor({ total_counts: 300 }, cells, total), TOP);
+    assert.deepEqual(valueColor({ total_counts: 0 }, cells, total), DIM);
+    assert.equal(valueColor({ cell_id: 1 }, cells, total), null);                 // a tile without the total
+});
+
+test('a value outside the range inputs is dim', () => {
+    const values = new Map([['1', 2], ['2', 5], ['3', 9]]);
+    const e = env({ cells: section({ mode: 'value', gene: 'CD3E', values, max: 10, lo: 3, hi: 8 }) });
+    assert.deepEqual(valueColor({ cell_id: 1 }, cells, e), DIM);
+    assert.deepEqual(valueColor({ cell_id: 2 }, cells, e), [...valueRgb(0.5), 230]);
+    assert.deepEqual(valueColor({ cell_id: 3 }, cells, e), DIM);
+    const low = env({ cells: section({ mode: 'value', gene: 'CD3E', values, max: 10, lo: 3 }) });
+    assert.deepEqual(valueColor({ cell_id: 3 }, cells, low), [...valueRgb(0.9), 230]);
+});
+
+test('the row hides the whole layer under every colouring', () => {
+    const value = section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8 });
+    for (const c of [section(), section({ mode: 'category' }), value]) {
+        assert.equal(shown({ cell_id: 7 }, cells, 5, env({ cells: c, hidden: new Set(['cells']) })), 0);
+        assert.equal(shown({ cell_id: 7 }, cells, 5, env({ cells: c })), 1);
+        assert.equal(shown({ cell_id: 7 }, cells, 2, env({ cells: c })), 0);   // below the layer's floor
+    }
+});
+
+test('a category that Filter by hides is hidden under every colouring', () => {
+    const value = section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8 });
+    for (const c of [section(), section({ mode: 'category' }), value]) {
+        const e = env({ colors: typeColors, hiddenCats: new Set(['T cell']), cells: c });
+        assert.equal(shown({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), 0);
+        assert.equal(shown({ cell_id: 7, cell_type: 'B cell' }, cells, 5, e), 1);
+    }
+});
+
+test('Outlines off draws no outline of the section layer, under every colouring', () => {
+    const value = section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8, outlines: false });
+    for (const c of [section({ outlines: false }), section({ mode: 'category', outlines: false }), value]) {
+        const e = env({ colors: typeColors, cells: c });
+        assert.deepEqual(lineColor({ cell_id: 7, cell_type: 'T cell' }, cells, 5, e), [0, 0, 0, 0]);
+        assert.deepEqual(lineColor({ cell_type: 'T cell' }, nuclei, 5, e), [0, 255, 0, 255]);   // another layer keeps its own
+    }
+    assert.deepEqual(fillColor({ cell_id: 7 }, cells, 5, env({ cells: value })), TOP);
+});
+
+test('Opacity scales the fill and the outline of the section layer only', () => {
+    const e = env({ colors: typeColors, cells: section({ mode: 'category', opacity: 0.5 }) });
+    assert.deepEqual(fillColor({ cell_type: 'T cell' }, cells, 5, e), [0, 255, 0, 58]);
+    assert.deepEqual(lineColor({ cell_type: 'T cell' }, cells, 5, e), [0, 255, 0, 128]);
+    assert.deepEqual(fillColor({ cell_type: 'T cell' }, nuclei, 5, e), [0, 255, 0, 115]);
+    const value = env({ cells: section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8, opacity: 0.5 }) });
+    assert.deepEqual(fillColor({ cell_id: 7 }, cells, 5, value), [...rampRgb(1), 115]);
+    assert.deepEqual(lineColor({ cell_id: 7 }, cells, 5, value), [10, 20, 30, 102]);
+});
+
+test('a point layer as the section layer keeps its filled points', () => {
+    const spots = { id: 'cells', type: 'point', min_zoom: 0, rgb: [9, 9, 9] };
+    assert.deepEqual(fillColor({ cell_id: 7 }, spots, 5, env({ cells: section() })), [9, 9, 9, 179]);
+    const value = env({ cells: section({ mode: 'value', gene: 'CD3E', values: new Map([['7', 8]]), max: 8 }) });
+    assert.deepEqual(fillColor({ cell_id: 7 }, spots, 5, value), TOP);
 });
