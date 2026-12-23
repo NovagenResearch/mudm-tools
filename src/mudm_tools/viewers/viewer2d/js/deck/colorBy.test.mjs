@@ -82,6 +82,22 @@ const GENES = { role: 'facets', facet: 'gene', href: 'genes.parquet', media_type
 const PROTEINS = { role: 'facets', facet: 'protein', href: 'proteins.parquet', media_type: 'application/vnd.apache.parquet',
                    name: 'proteins', value: 'intensity', value_scale: 100 };
 
+test('a layer has one section: cells drawn as points are not the points section too', () => {
+    const cellPoints = { id: 'cells', type: 'point', min_zoom: 0, max_zoom: 2 };
+    const spots = { id: 'transcripts', type: 'point', min_zoom: 0, max_zoom: 2 };
+    const facets = { facets: { layer: 'cells', layout: 'long', storage: 'asset' } };
+    // the facets' layer is the Cells section's layer whatever its type; the points section takes another point layer
+    assert.equal(sectionLayer(meta([cellPoints], facets)).id, 'cells');
+    assert.equal(pointLayer(meta([cellPoints], facets)), null);
+    assert.equal(pointLayer(meta([cellPoints, spots], facets)).id, 'transcripts');
+    assert.equal(pointLayer(meta([spots, cellPoints], facets)).id, 'transcripts');
+    // points alone, no facets: no Cells section, and the points section is theirs as before
+    assert.equal(sectionLayer(meta([cellPoints])), null);
+    assert.equal(pointLayer(meta([cellPoints])).id, 'cells');
+    // without a points section the categories are called by the dataset's own word
+    assert.equal(categoryLabel({ vectors: { layers: [cellPoints], feature_label: 'Cluster' }, facets: facets.facets }), 'Cluster');
+});
+
 test('Color by offers None (the layer as it is), the categories, and one entry per store', () => {
     const none = colorByEntries(meta([cells]), []);
     assert.deepEqual(none.map((e) => [e.key, e.label, e.mode]), [['original', 'None', 'original']]);

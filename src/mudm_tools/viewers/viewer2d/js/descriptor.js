@@ -40,8 +40,10 @@ export function tileModelToMetadata(tj) {
             tile_size: a.tile_size || 256, is_default: !!a.is_default,
             description: a.description,  // the importer's per-channel detail (shown in the channel rows)
         };
-        // The channel's colour, when the asset names one (white for a true-colour image); else the page picks.
+        // The channel's colour, when the asset names one; else the page picks.
         if (a["mudm:color"] !== undefined) r.color = a["mudm:color"];
+        // What a pixel of the tiles is, when the asset says: "rgb" for a colour picture (see isColourPicture).
+        if (a["mudm:color_model"] !== undefined) r.color_model = a["mudm:color_model"];
         return r;
     });
     // A store asset's index on the store's channel axis: its `mudm:channel_index`, else its position among
@@ -179,6 +181,13 @@ export function activeCarrier(meta, wanted) {
     const listed = carriersOf(meta);
     if (wanted && listed.includes(wanted)) return wanted;
     return listed.length ? listed[0] : null;
+}
+
+// Are a tile entry's tiles a colour picture (`color_model` "rgb": a stained section, a photograph)? Such tiles are
+// drawn as stored. Anything else is one intensity per pixel, drawn in the channel's colour. White as the
+// channel's colour is not this: it says how to draw, not what the tiles are.
+export function isColourPicture(entry) {
+    return !!entry && typeof entry.color_model === "string" && entry.color_model.toLowerCase() === "rgb";
 }
 
 // The channels of a carrier: the tile assets or the store assets, in descriptor order.

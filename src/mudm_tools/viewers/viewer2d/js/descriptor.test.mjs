@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, hasTileRaster, loadDescriptor, metadataToViewModel,
   tileModelToMetadata,
+  isColourPicture,
 } from './descriptor.js';
 import { readPlanes } from './deck/planes.mjs';
 
@@ -67,6 +68,20 @@ test('a tile entry carries its colour, and none when the asset names none', () =
   const meta = tileModelToMetadata(model([vector, tile('alpha', true), stained]));
   assert.equal(meta.rasters[1].color, '#ffffff');
   assert.equal('color' in meta.rasters[0], false);
+});
+
+test('a tile entry says when its tiles are a colour picture', () => {
+  const picture = { ...tile('stain', false), 'mudm:color_model': 'rgb', 'mudm:color': 'ff00ff' };
+  const meta = tileModelToMetadata(model([vector, tile('alpha', true), picture]));
+  assert.equal(meta.rasters[1].color_model, 'rgb');
+  assert.equal('color_model' in meta.rasters[0], false);
+  // a colour picture is drawn as stored; anything else is one intensity per pixel, drawn in the channel's colour
+  assert.equal(isColourPicture(meta.rasters[1]), true);
+  assert.equal(isColourPicture(meta.rasters[0]), false);
+  assert.equal(isColourPicture({ color_model: 'RGB' }), true);
+  assert.equal(isColourPicture({ color_model: 'cmyk' }), false);
+  assert.equal(isColourPicture({ color: 'ffffff' }), false);          // white is a colour, not the marker
+  assert.equal(isColourPicture(null), false);
 });
 
 test('a store entry carries the members the viewer draws with', () => {

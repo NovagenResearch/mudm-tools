@@ -103,6 +103,11 @@ body.without-webgl2 #info-panel { display: none; }
     cursor: pointer;
     border: 1px solid rgba(255, 255, 255, 0.6);
 }
+/* A colour picture among the channels has no colour to choose: three stripes in the swatch's place. */
+.zslice-ctrl .ch-swatch.ch-colour-picture {
+    background: linear-gradient(90deg, #e04848 0 33.3%, #48c048 33.3% 66.6%, #4880ff 66.6% 100%);
+    cursor: default;
+}
 .zslice-ctrl .ch-desc { color: #a0aec0; white-space: nowrap; }
 .zslice-ctrl .ch-op { width: 70px; }
 

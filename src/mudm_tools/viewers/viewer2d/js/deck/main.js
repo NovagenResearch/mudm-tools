@@ -16,7 +16,7 @@
 import { LayerPanel, _rasterLabel } from '../LayerPanel.js';
 import { InfoPanel } from '../InfoPanel.js';
 import { PropertiesPanel } from '../PropertiesPanel.js';
-import { activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, loadDescriptor } from '../descriptor.js';
+import { activeCarrier, channelsOf, dataMaxZoom, frameSizeFromBounds, loadDescriptor, isColourPicture } from '../descriptor.js';
 import { ChunkCache, openStore } from '../ZarrStore.js';
 import { displayWindow, windowRange } from '../ZarrImage.js';
 import { decompress } from '../vendor/fzstd.mjs';
@@ -759,14 +759,16 @@ function _initChannels(m, id, stores) {
     let rank = 0;
     _stack = { id, m };
     // Colours: the asset's, else the store's omero colour, else white for the first channel that opens and the
-    // palette in order for the others.
+    // palette in order for the others. Tiles that are a colour picture are drawn as stored (white leaves them as
+    // they are), whatever colour the entry names, and take no colour of the palette.
     _chans = rs.map((r, i) => {
         const store = _carrier === 'store' ? stores.get(r.href) : null;
         const omero = store && store.omero ? store.omero[r.channel_index] : null;
-        let color = _hexColor(r.color) || _hexColor(omero && omero.color);
+        const picture = !store && isColourPicture(r);
+        let color = picture ? _TINTS[0] : (_hexColor(r.color) || _hexColor(omero && omero.color));
         if (!color) color = i === starts[0] ? _TINTS[0] : _TINTS[1 + (rank++ % (_TINTS.length - 1))];
         const window = store ? displayWindow({ 'mudm:window': r.window }, omero, store.table.dtype) : null;
-        return { on: starts.indexOf(i) >= 0, color, opacity: 100, asset: r, store, window,
+        return { on: starts.indexOf(i) >= 0, color, picture, opacity: 100, asset: r, store, window,
                  shade: store ? storeShade(store, window) : null };
     });
     const box = _el('div', 'zslice-ctrl', _channelSlot);
@@ -811,8 +813,13 @@ function _chRow(r, i) {
     const on = _el('input', 'ch-on', row);
     on.type = 'checkbox'; on.checked = c.on;
     const sw = _el('span', 'ch-swatch', row);
-    sw.title = 'Click to choose the colour';
-    sw.style.background = c.color;
+    if (c.picture) {   // no colour to choose: a mark in the swatch's place
+        sw.classList.add('ch-colour-picture');
+        sw.title = 'A colour picture: drawn as stored';
+    } else {
+        sw.title = 'Click to choose the colour';
+        sw.style.background = c.color;
+    }
     const name = _el('span', 'ch-name', row);
     name.textContent = r.name != null ? r.name : String(i);   // descriptor text: never as HTML
     const desc = typeof r.description === 'string' ? r.description.trim() : '';
@@ -837,7 +844,7 @@ function _chRow(r, i) {
         _landIfReady();   // the step in flight may have been waiting for this channel only
     });
     sw.addEventListener('click', () => {
-        if (!live()) return;
+        if (!live() || c.picture) return;
         toggleColorPicker(sw, _TINTS, c.color, (color) => {
             if (!live()) return;
             c.color = color;

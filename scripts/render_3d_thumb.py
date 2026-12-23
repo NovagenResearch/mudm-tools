@@ -5,9 +5,15 @@ Reads per-feature colors from features.json and vertices from the OBJ meshes
 (in parallel), projects to XY (top) and XZ (side) orthographic views side by
 side, and saves a dark-background PNG matching the viewer's per-neuron coloring.
 
-    render_3d_thumb.py <meshes_dir> <features.json> <out.png> [max_neurons]
+    render_3d_thumb.py <meshes_dir> <features.json> <out.png> [max_neurons] [--y-up]
+
+The data's frame decides which way a panel's vertical axis runs. Image coordinates
+have Y down, and that is the default: Y runs down the XY panel. A mesh in a Y-up
+frame is drawn with `--y-up`, which leaves Y pointing up in the XY panel (without
+it such a mesh stands on its head). The XZ panel has Z running down in both cases;
+for a Y-up frame that is the view from above with X to the right.
 """
-import sys
+import argparse
 import glob
 import json
 import random
@@ -15,9 +21,6 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 
 BG = "#080810"
 CAP_VERTS = 1500  # subsample per neuron
@@ -39,9 +42,32 @@ def _read_one(args):
     return v, color
 
 
-def main():
-    meshes_dir, features_json, out_png = sys.argv[1:4]
-    max_neurons = int(sys.argv[4]) if len(sys.argv) > 4 else 1000
+def panels(y_up=False):
+    """The two panels, each as (horizontal axis, vertical axis, vertical axis drawn downwards).
+
+    XY: Y runs down the image for image coordinates, up for a Y-up frame. XZ: Z runs down in both.
+    """
+    return ((0, 1, not y_up), (0, 2, True))
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Render an XY + XZ projection thumbnail for a 3D pyramid.")
+    ap.add_argument("meshes_dir", help="folder of OBJ meshes")
+    ap.add_argument("features_json", help="features.json with the per-feature colours")
+    ap.add_argument("out_png", help="the PNG to write")
+    ap.add_argument("max_neurons", nargs="?", type=int, default=1000, help="draw at most this many meshes (default: 1000)")
+    ap.add_argument("--y-up", action="store_true",
+                    help="the data's Y axis points up (a mesh frame, not image coordinates): draw the XY panel with Y up")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    args = parse_args(argv)
+    meshes_dir, features_json, out_png, max_neurons = args.meshes_dir, args.features_json, args.out_png, args.max_neurons
 
     feats = json.load(open(features_json)).get("features", [])
     # key colors by body_id (connectomes) AND feature id (HRA organs = OBJ stem)
@@ -72,14 +98,15 @@ def main():
     print(f"  {len(objs)} neurons, {len(P):,} points")
 
     fig, axs = plt.subplots(1, 2, figsize=(8, 4), facecolor=BG)
-    for ax, (i, j) in zip(axs, ((0, 1), (0, 2))):  # XY, XZ
+    for ax, (i, j, down) in zip(axs, panels(args.y_up)):  # XY, XZ
         order = np.random.default_rng(0).permutation(len(P))  # avoid draw-order color bias
         ax.scatter(P[order, i], P[order, j], c=cols[order], s=1.1, alpha=0.6,
                    marker=".", linewidths=0, rasterized=True)
         ax.set_aspect("equal")
         ax.axis("off")
         ax.set_facecolor(BG)
-        ax.invert_yaxis()
+        if down:
+            ax.invert_yaxis()
     plt.subplots_adjust(left=0, right=1, top=1, bottom=0, wspace=0.015)
     fig.savefig(out_png, dpi=110, facecolor=BG)
     print(f"  wrote {out_png}")

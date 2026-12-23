@@ -158,12 +158,14 @@ export function buildCells(host, { layer, entries, first, categories, lists, on 
     if (!layer) return;
     host.title.textContent = SECTION_TITLES[layer.id] || layer.id;
 
-    const outlines = el('label', 'layer-toggle outline-toggle', host.body);
-    const outlineBox = el('input', '', outlines);
-    outlineBox.type = 'checkbox';
-    outlineBox.checked = true;
-    outlines.appendChild(document.createTextNode('Outlines'));
-    outlineBox.addEventListener('change', () => { on.outlines(outlineBox.checked); });
+    if (layer.type !== 'point') {   // a point has no outline to switch off: the layer's row shows and hides it
+        const outlines = el('label', 'layer-toggle outline-toggle', host.body);
+        const outlineBox = el('input', '', outlines);
+        outlineBox.type = 'checkbox';
+        outlineBox.checked = true;
+        outlines.appendChild(document.createTextNode('Outlines'));
+        outlineBox.addEventListener('change', () => { on.outlines(outlineBox.checked); });
+    }
 
     if (entries.length > 1) colorBy(host.body, { entries, first, categories, on });
 

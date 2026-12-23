@@ -470,10 +470,64 @@ console.log('ok');
 """
 
 
+# ---- Cells drawn as points (their centres) that carry the dataset's facets: one layer, one section.
+_SECTIONS_POINT_CELLS = _SECTIONS_PREAMBLE + r"""
+const CELL_POINTS = { id: 'cells', name: 'Cells', type: 'point', min_zoom: 0, max_zoom: 2, color: '#ff8800' };
+const labels = { feature_label: 'Cell type', feature_label_plural: 'cell types' };
+datasets('P', 'Q', 'R');
+serveAs('P', [CELL_POINTS], { vectors: labels, top: { facets: {
+  layer: 'cells', layout: 'long', storage: 'asset', fieldenums: { gene: ['CD3E'] },
+  assets: [{ role: 'facets', facet: 'gene', href: 'genes.parquet', name: 'genes', media_type: 'application/vnd.apache.parquet' }] } } });
+colourMap('P', TYPES); nameList('P', ['B cell', 'T cell']);
+serveAs('Q', [CELL_POINTS], { vectors: labels });   // points alone, no facets
+colourMap('Q', TYPES); nameList('Q', ['B cell', 'T cell']);
+serveAs('R', [CELLS]);                              // cells as polygons
+await openPage();
+const point = (type) => ({ properties: { layerName: 'cells', cell_id: 7, gene_name: type } });
+
+// One section for the layer: the Cells section. No second one with the name filter.
+assert.deepEqual(byId('layer-toggles').querySelectorAll('.layer-toggle').map((r) => r.textContent), ['Image', 'Cellsz0+']);
+assert.equal(byId('cells-section').hidden, false);
+assert.equal(byId('cells-title').textContent, 'Cells');
+assert.equal(byId('points-section').hidden, true);
+assert.equal(byId('layer-panel').querySelectorAll('.search-select').filter((b) => b.style.display !== 'none').length, 0);
+// A point has no outline to switch off.
+assert.equal(cellsBox().querySelector('.outline-toggle'), null);
+// Its controls work on the points: the categories colour them, "Filter by" shows the ticked ones.
+const colorBy = byId('color-by-select');
+assert.deepEqual(optionsOf(colorBy), [['original', 'None'], ['category', 'Cell type (2)'], ['store:genes', 'Gene (range)']]);
+assert.equal(colorBy.value, 'category');
+assert.deepEqual(fill(point('T cell')), [255, 0, 0, 179]);
+const filterBy = cellsBox().querySelector('.feature-filter-select');
+assert.deepEqual(optionsOf(filterBy), [['', 'Filter by...'], ['category', 'Cell type (2)']]);
+await pick(filterBy, 'category');
+await tick(ticks(cellsBox()).find((t) => t.name === 'B cell'), true);
+assert.equal(drawn(point('B cell')), 1);
+assert.equal(drawn(point('T cell')), 0);
+await pick(colorBy, 'original');
+assert.deepEqual(fill(point('B cell')), [255, 136, 0, 179]);        // None: the layer's colour
+
+// Points alone: no Cells section, and the points section with its name filter, as before.
+choose('Q'); await settle();
+assert.equal(byId('cells-section').hidden, true);
+assert.equal(byId('points-section').hidden, false);
+assert.equal(byId('points-title').textContent, 'Cells');
+assert.deepEqual(optionsOf(byId('gene-filter')).map((o) => o[1]), ['All cell types', 'B cell', 'T cell']);
+
+// Cells as polygons keep their Outlines switch.
+choose('R'); await settle();
+assert.equal(byId('cells-section').hidden, false);
+assert.notEqual(cellsBox().querySelector('.outline-toggle'), null);
+assert.deepEqual(warnings, []);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
 @pytest.mark.parametrize(
     "scenario",
-    [_SECTIONS_CATEGORIES, _SECTIONS_POINTS, _SECTIONS_VALUES],
-    ids=["categories", "points-and-stores", "values"],
+    [_SECTIONS_CATEGORIES, _SECTIONS_POINTS, _SECTIONS_VALUES, _SECTIONS_POINT_CELLS],
+    ids=["categories", "points-and-stores", "values", "cells-as-points"],
 )
 def test_the_layer_panel_sections(scenario):
     _run(_page_module(), scenario)
@@ -669,8 +723,8 @@ def test_the_worker_is_named_relative_to_the_page():
 
 def test_the_pages_name_the_new_versions():
     index = _text(V2 / "index.html")
-    assert 'src="js/deck/main.js?v=13"' in index
-    assert 'href="css/deck.css?v=6"' in index
+    assert 'src="js/deck/main.js?v=14"' in index
+    assert 'href="css/deck.css?v=7"' in index
     assert 'src="js/main.js?v=45"' in _text(V2 / "leaflet.html")
 
 
@@ -2223,3 +2277,75 @@ console.log('ok');
 def test_the_channel_list_has_a_label():
     _run(_page_module(), _CHANNEL_LIST_LABEL)
     assert ".zslice-ctrl .ch-title {" in _text(V2 / "css" / "deck.css")   # it has a style of its own
+
+
+# ---- A colour picture (a stained section, say) among an image's channels: drawn as stored, not in a channel's colour.
+_COLOUR_PICTURE = r"""
+const raster = (id, name, more = {}) => Object.assign({
+  id, name, path: `raster/${id}/{z}/{x}/{y}.png`, image_size_px: [1024, 768], max_zoom: 2, tile_size: 256 }, more);
+datasets('A', 'B');
+answers.set('/tiles2d/A/metadata.json', async () => found({
+  name: 'Dataset A', um_per_px: 0.5,
+  rasters: [
+    raster('dapi', 'Nuclei', { is_default: true }),
+    raster('stain', 'Stain', { color_model: 'rgb', color: 'ff00ff' }),   // its colour does not count
+    raster('mem', 'Membrane'),
+  ],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: [] },
+}));
+// B: the same three channels, none of them a colour picture.
+answers.set('/tiles2d/B/metadata.json', async () => found({
+  name: 'Dataset B', um_per_px: 0.5,
+  rasters: [raster('dapi', 'Nuclei', { is_default: true }), raster('stain', 'Stain'), raster('mem', 'Membrane')],
+  vectors: { path: 'vectors/{z}/{x}/{y}.pbf', layers: [] },
+}));
+await openPage();
+
+const rows = () => byId('channel-control').querySelectorAll('.ch-row');
+const row = (i) => rows().find((r) => r.dataset.ch === String(i));
+const swatch = (i) => row(i).querySelector('.ch-swatch');
+const turnOn = async (i) => { row(i).querySelector('.ch-on').checked = true; row(i).querySelector('.ch-on').fire('change'); await settle(); };
+const tint = (i) => {
+  const layer = layers().find((l) => l.props.id.startsWith(`ch-${select().value}-tiles-${i}-`));
+  assert.ok(layer, ids().join());
+  return layer.props.renderSubLayers({ id: 'tile', data: {}, tile: { bbox: { left: 0, top: 0, right: 256, bottom: 256 } } }).props.tintColor;
+};
+const pickerOpen = () => document.body.querySelectorAll('.color-pop').length > 0;
+
+assert.deepEqual(rows().map((r) => r.querySelector('.ch-name').textContent), ['Nuclei', 'Stain', 'Membrane']);
+// The colour picture has a mark where the colour swatch is, with no colour to choose.
+assert.ok(swatch(1).classList.contains('ch-colour-picture'));
+assert.equal(swatch(1).title, 'A colour picture: drawn as stored');
+assert.equal(swatch(1).style.background || '', '');
+assert.ok(!swatch(0).classList.contains('ch-colour-picture'));
+swatch(1).fire('click');                     // nothing opens (the picker would throw in this DOM)
+assert.equal(pickerOpen(), false);
+// It takes no colour of the palette: the other channels have the colours they would have without it.
+assert.equal(swatch(0).style.background, '#ffffff');
+assert.equal(swatch(2).style.background, '#00ffff');
+// Drawn as stored: white, whatever colour its entry names, and its opacity dims it as it dims any channel.
+await turnOn(1); await turnOn(2);
+assert.deepEqual(tint(1), [255, 255, 255]);
+assert.deepEqual(tint(2), [0, 255, 255]);
+const slider = row(1).querySelector('.ch-op');
+slider.value = '50'; slider.fire('input'); await settle();
+assert.deepEqual(tint(1), [128, 128, 128]);
+// An ordinary channel still has its colours to choose from (this DOM cannot open the picker itself).
+assert.equal(swatch(2).title, 'Click to choose the colour');
+
+// Without the marker the same channel is one of intensities: a palette colour, and a swatch to change it.
+choose('B'); await settle();
+assert.ok(!swatch(1).classList.contains('ch-colour-picture'));
+assert.equal(swatch(1).style.background, '#00ffff');
+assert.equal(swatch(2).style.background, '#ff00ff');
+await turnOn(1);
+assert.deepEqual(tint(1), [0, 255, 255]);
+assert.deepEqual(rejections, []);
+console.log('ok');
+"""
+
+
+def test_a_colour_picture_among_the_channels_is_drawn_as_stored():
+    _run(_page_module(), _COLOUR_PICTURE)
+    css = _text(V2 / "css" / "deck.css")
+    assert ".zslice-ctrl .ch-swatch.ch-colour-picture {" in css

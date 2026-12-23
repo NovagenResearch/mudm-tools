@@ -29,9 +29,13 @@ export function sectionLayer(metadata) {
     return layers.find((l) => l.id === named) || polygons.find((l) => l.id === 'cells') || polygons[0] || null;
 }
 
-/** The layer the points section filters, or null: the first point layer that can show. */
+/**
+ * The layer the points section filters, or null: the first point layer that can show and is not the Cells
+ * section's own. A layer has one section: cells drawn as points that carry the facets are the Cells section's.
+ */
 export function pointLayer(metadata) {
-    return _layers(metadata).find((l) => l.type === 'point') || null;
+    const own = sectionLayer(metadata);
+    return _layers(metadata).find((l) => l.type === 'point' && l !== own) || null;
 }
 
 /**
